@@ -44,6 +44,9 @@ func (h *handler) handleOfflineCacheCommand(ctx context.Context, commandType com
 
 	switch commandType {
 	case commands.CMD_DOWNLOAD_PLAYLIST_ITEM:
+		if _, displayed := args[displayedSelectorArg]; displayed {
+			return h.handleDownloadDisplayedItem(ctx, args)
+		}
 		return h.handleDownloadPlaylistItem(ctx, args)
 	case commands.CMD_DOWNLOAD_PLAYLIST:
 		return h.handleDownloadPlaylist(ctx, args)
@@ -659,9 +662,10 @@ func parseStatusRequest(args map[string]any) (offlinecache.StatusRequest, map[st
 // resolveOfflineCachePlaylist mirrors the playlistUrl/dp1_call resolution
 // Process already does for CMD_DISPLAY_PLAYLIST, but with minimal=false: a
 // download request wants the whole playlist (up to dp1.MAX_PLAYLIST_ITEMS_LIMIT
-// items), not the minimal first batch a live display uses. Kept as its own
-// helper (rather than sharing displayPlaylist's inline switch) so the
-// display-integration todo can evolve that path independently.
+// items of download work), not the CAST_PLAYLIST_ITEMS_LIMIT-bounded list a
+// live display request carries. Kept as its own helper (rather than sharing
+// displayPlaylist's inline switch) so the display-integration todo can evolve
+// that path independently.
 //
 // The ceiling in that first sentence bounds the download WORK, and it is
 // applied where that work is scheduled — Service.DownloadPlaylist's maxQueued
@@ -737,6 +741,7 @@ func (h *handler) resolveOfflineCachePlaylist(ctx context.Context, args map[stri
 			return nil, nil, fmt.Errorf("failed to marshal playlist: %w", err)
 		}
 
+		dp1.AuditDocumentAsync(h.logger, "dp1_call", playlistBytes)
 		var playlist *dp1.Playlist
 		if err := h.json.Unmarshal(playlistBytes, &playlist); err != nil {
 			return nil, nil, fmt.Errorf("failed to unmarshal playlist: %w", err)
