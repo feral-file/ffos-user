@@ -19,6 +19,10 @@ manual component/player package builds, pacman repo push) and may dispatch a
 explicit user confirmation (AGENTS.md "Release guardrail: ISO image builds",
 enforced by `scripts/agent-iso-build-guard.sh`).
 
+Once the update is available on its release channel, follow the
+[post-release device health check](docs/post-release-health-check.md) and record
+the results in the private issue tracker.
+
 ## 3.2.0 — full-image Staging build request
 
 The `feral-display` package replaces the native development player in the full image. Its matching daemons and session scripts ship together.

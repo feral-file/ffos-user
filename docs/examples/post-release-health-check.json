@@ -1,0 +1,29 @@
+{
+  "release": {
+    "kind": "app",
+    "version": "1.2.3",
+    "hash": "0123456789abcdef0123456789abcdef01234567",
+    "store_builds": {"ios": "456", "android": "789"},
+    "record": "https://github.com/feral-file/ff-app/releases/tag/1.2.3"
+  },
+  "devices": {
+    "house-1": {
+      "alias": "house-east",
+      "app": {"version": "1.2.3", "platform": "ios", "store_build": "456", "hash": "0123456789abcdef0123456789abcdef01234567"},
+      "ffos": {"version": "3.2.0", "hash": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"},
+      "checks": {"daily": "replace-me", "thumbnails": "replace-me", "cast": "replace-me"}
+    },
+    "house-2": {
+      "alias": "house-west",
+      "app": {"version": "1.2.3", "platform": "android", "store_build": "789", "hash": "0123456789abcdef0123456789abcdef01234567"},
+      "ffos": {"version": "3.2.0", "hash": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"},
+      "checks": {"daily": "replace-me", "thumbnails": "replace-me", "cast": "replace-me"}
+    },
+    "partner": {
+      "alias": "partner-studio",
+      "app": {"version": "1.2.3", "platform": "ios", "store_build": "456", "hash": "0123456789abcdef0123456789abcdef01234567"},
+      "ffos": {"version": "3.2.0", "hash": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"},
+      "checks": {"daily": "replace-me", "thumbnails": "replace-me", "cast": "replace-me"}
+    }
+  }
+}

@@ -171,6 +171,8 @@ ffos-user/develop → ffos build → R2/{develop}/
 
 This repository has active GitHub Actions for component lint and test coverage. Build orchestration for full FFOS images still lives in the FFOS repository, but component source and user-data contracts are verified here.
 
+After an app or FFOS release, follow the [post-release device health check](docs/post-release-health-check.md) to record Daily, thumbnail, and cast results from two house FF1s and one partner FF1.
+
 Run the repo-wide local verification path from the repository root:
 
 ```bash

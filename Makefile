@@ -63,9 +63,7 @@ verify-go-component-test:
 
 # verify-scripts pins the user-session shell contracts that ship only on the
 # full-image rail (native display and headless startup contracts),
-# plus the agent ISO build guard (AGENTS.md "Release guardrail: ISO image
-# builds"). These have no cargo/go test to run them, so they are their own
-# verify target.
+# the agent release guards, and the post-release device report contract.
 .PHONY: verify-scripts
 verify-scripts:
 	@./scripts/test-headless-startup-contract.sh
@@ -76,3 +74,4 @@ verify-scripts:
 	@./scripts/test-ff1-burnin.sh
 	@./scripts/test-agent-iso-build-guard.sh
 	@./scripts/test-agent-branch-flow-guard.sh
+	@python3 scripts/test-post-release-health-check.py
