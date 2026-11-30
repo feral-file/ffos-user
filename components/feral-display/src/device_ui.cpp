@@ -9,6 +9,7 @@
 #include <cmath>
 #include <filesystem>
 #include <memory>
+#include <string_view>
 
 namespace ff {
 namespace {
@@ -130,6 +131,41 @@ void draw_qr(cairo_t* cr, const QRcode& code, double x, double y, double size, i
   cairo_restore(cr);
 }
 
+std::string_view trim_label_text(const std::string& text) {
+  // Match String.trim() on the authored UTF-8 strings from the playlist.
+  const char* end = text.data() + text.size();
+  const char* first = end;
+  const char* last = end;
+  for (const char* p = text.data(); p < end; p = g_utf8_next_char(p)) {
+    const auto c = g_utf8_get_char(p);
+    if ((c >= '\t' && c <= '\r') || g_unichar_type(c) == G_UNICODE_SPACE_SEPARATOR ||
+        c == 0x2028 || c == 0x2029 || c == 0xfeff) continue;
+    if (first == end) first = p;
+    last = g_utf8_next_char(p);
+  }
+  return {first, static_cast<size_t>(last - first)};
+}
+std::string exhibition_name(const Occurrence& o, const std::string& work_title) {
+  const std::string title(trim_label_text(o.playlist_title));
+  if (title.empty()) return {};
+  const auto items = o.playlist.find("items");
+  const auto note = o.playlist.find("note");
+  // The daily scheduler can narrow a full exhibition to today's work.
+  if ((items != o.playlist.end() && items->size() > 1) ||
+      (text_field(o.item, "displayAt") && title != trim_label_text(work_title)) ||
+      !o.curator.empty() || (note != o.playlist.end() && note->is_object()) || text_field(o.playlist, "note"))
+    return title;
+  const auto curators = o.playlist.find("curators");
+  if (curators != o.playlist.end() && curators->is_array()) {
+    for (const auto& curator : *curators) {
+      const auto name = text_field(curator, "name");
+      const auto role = text_field(curator, "role");
+      if (name && !trim_label_text(*name).empty() && (!role || *role != "partner"))
+        return title;
+    }
+  }
+  return {};
+}
 std::string title_card_link(const Json& playlist) {
   auto links = playlist.find("links");
   if (links == playlist.end() || !links->is_array()) return {};
@@ -334,12 +370,10 @@ UIRaster render_title_card(const Occurrence& o,int width,int height) {
             44*unit,1.12,label_width,false);
   const double work_top=height-padding-work.css_height;
   double credit_area_top=padding;
-  // The scheduler sends only today's work, even in a multi-day exhibition.
-  const bool scheduled_exhibition = text_field(o.item, "displayAt") && o.playlist_title != *label.title;
-  if (!o.playlist_title.empty() && (scheduled_exhibition || (o.playlist.contains("items") && o.playlist.at("items").size() > 1) ||
-                                    !o.curator.empty() || text_field(o.playlist, "note"))) {
+  const auto exhibition_title = exhibition_name(o, *label.title);
+  if (!exhibition_title.empty()) {
     const double size=19*unit;
-    Text exhibition(canvas.cr,escape(o.playlist_title),size,1.4,available,false);
+    Text exhibition(canvas.cr,escape(exhibition_title),size,1.4,available,false);
     pango_layout_set_alignment(exhibition.layout,PANGO_ALIGN_RIGHT);
     auto attrs=pango_attr_list_copy(pango_layout_get_attributes(exhibition.layout));
     pango_attr_list_insert(attrs,pango_attr_letter_spacing_new(int(.02*size*PANGO_SCALE)));
