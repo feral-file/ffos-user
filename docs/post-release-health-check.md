@@ -25,10 +25,11 @@ and what an owner sees on the physical display.
    and full `ffos-user` commit SHA from the package build. If a version was
    rebuilt, use the install or update record to identify the exact build.
    Enter `null` when the installed build cannot be tied to a release record.
-2. **Daily.** Relaunch the app and open Daily. Confirm that today's artwork and
-   its title or credit appear. A blank view, stale work, persistent loading
-   indicator, or load error fails the check. Use the expected current work from
-   the release operator as a reference if a stale cache is suspected.
+2. **Daily.** Relaunch the app and open Daily. Confirm that the current
+   published artwork and its title or credit appear. When today's work has yet
+   to publish, the latest previous work with the fallback notice also passes.
+   A blank view, persistent loading indicator, load or refresh error, or
+   artwork that disagrees with the published feed fails the check.
 3. **Thumbnails.** In Mine, open Favorites or another populated collection with
    at least three works known to have thumbnails. Confirm that actual images
    appear for the selected works. Persistent grey placeholders fail the check.
