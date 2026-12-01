@@ -159,11 +159,24 @@ func relayV2Refusal(state State) Decision {
 
 // isPlayCastShape is "the exact Play shape" (§5.7), the one request a
 // display grant may send: exactly the members intent and dp1_call, intent
-// exactly {"action":"now_display"}, and dp1_call an object.
+// exactly {"action":"now_display"}, and dp1_call an object. The compressed
+// form (feral-file#3597) is the same request with exactly dp1_call_gz, a
+// non-empty string, in place of dp1_call; whether it inflates to a document
+// is the command router's check (resolveInlineGz), which runs after this.
 func isPlayCastShape(req json.RawMessage) bool {
 	m, err := strictObject(req, []string{"intent", "dp1_call"}, nil)
-	if err != nil || !isJSONObject(m["dp1_call"]) {
-		return false
+	if err == nil {
+		if !isJSONObject(m["dp1_call"]) {
+			return false
+		}
+	} else {
+		m, err = strictObject(req, []string{"intent", "dp1_call_gz"}, nil)
+		if err != nil {
+			return false
+		}
+		if gz, err := stringMember(m, "dp1_call_gz"); err != nil || gz == "" {
+			return false
+		}
 	}
 	intent, err := strictObject(m["intent"], []string{"action"}, nil)
 	if err != nil {

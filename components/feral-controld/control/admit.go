@@ -430,6 +430,11 @@ type Status struct {
 	Profile *Profile `json:"profile,omitempty"`
 	// Transports are the routes this daemon carries envelopes on (§11).
 	Transports []string `json:"transports,omitempty"`
+	// Features are optional request forms this firmware accepts (§11),
+	// Features() on every build that has them. A sender reads them from an
+	// unauthenticated status, so a forged one must only ever cost a verified
+	// refusal and a plain retry (feral-file#3597).
+	Features []string `json:"features,omitempty"`
 	// LAN is the owner's switch, LANOpen or LANClosed, present only while
 	// the device has an owner (§11). Absent means closed or unknown to a
 	// client.
@@ -442,6 +447,16 @@ const (
 	TransportRelayer = "relayer"
 	TransportRelayV2 = "relayV2"
 )
+
+// FeatureDP1CallGz: displayPlaylist, downloadPlaylist and
+// downloadPlaylistItem accept `dp1_call_gz` (base64 of the gzip of the
+// document) in place of `dp1_call` in a sealed request, and a display grant
+// may send it in the Play shape (§5.7, feral-file#3597).
+const FeatureDP1CallGz = "dp1_call_gz"
+
+// Features lists the optional request forms this build accepts, for the §11
+// status block and the display-role status reply. A fresh slice each call.
+func Features() []string { return []string{FeatureDP1CallGz} }
 
 // SetTransports records the configured transports reported in Status. Call
 // once at wiring time.
@@ -459,7 +474,7 @@ func (a *Authority) DialsRelayV2() bool {
 // Status returns the public status block. A locked device has no profile it
 // can vouch for, so it omits it.
 func (a *Authority) Status() Status {
-	st := Status{V: 1, State: a.State()}
+	st := Status{V: 1, State: a.State(), Features: Features()}
 	if ts := a.transports.Load(); ts != nil {
 		st.Transports = slices.Clone(*ts)
 	}

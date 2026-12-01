@@ -20,17 +20,25 @@ type relaySource struct {
 	peer    string
 }
 type relayPeer struct {
-	sending  chan struct{}
+	sending  *sendSlot
 	assembly relaywire.Assembler
 }
 
 // deviceSession owns routing for exactly one socket generation. Command replies
 // carry that generation in context so reconnects never redirect an old response.
 type deviceSession struct {
-	conn         wrapper.WebSocketConn
-	mu           sync.Mutex
-	writeMu      sync.Mutex
-	nextWrite    time.Time
+	conn    wrapper.WebSocketConn
+	mu      sync.Mutex
+	writeMu sync.Mutex
+	// paceMu guards nextWrite only. A paced write reserves its start time
+	// under it and sleeps WITHOUT holding writeMu, so an unpaced receipt
+	// (control) is never stuck behind another frame's pacing delay.
+	paceMu    sync.Mutex
+	nextWrite time.Time
+	// window is how many frames one transfer may have unacknowledged at a
+	// relay recipient, from hello.limits (sendWindowFrom). Guarded by mu;
+	// 0 (no hello seen) means 1.
+	window       int
 	peers        map[string]*relayPeer
 	pending      map[string]chan error
 	done         chan struct{}
@@ -106,11 +114,20 @@ func (s *deviceSession) disconnected(id string) {
 	}
 }
 
+// write sends one relayed frame, paced below the relay's per-sender message
+// and byte budgets (75% of 1 MiB/s, at most 50 frames/s) across every
+// destination on this socket. Each call reserves the next start time and
+// waits for it outside writeMu; frames of one transfer stay in order because
+// one goroutine writes them one after another.
 func (s *deviceSession) write(kind int, body []byte) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	// Share pacing across every destination and receipt on this socket.
-	if delay := time.Until(s.nextWrite); delay > 0 {
+	s.paceMu.Lock()
+	start := time.Now()
+	if s.nextWrite.After(start) {
+		start = s.nextWrite
+	}
+	s.nextWrite = start.Add(max(20*time.Millisecond, time.Duration(len(body))*time.Second/750000))
+	s.paceMu.Unlock()
+	if delay := time.Until(start); delay > 0 {
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		select {
@@ -119,19 +136,32 @@ func (s *deviceSession) write(kind int, body []byte) error {
 			return ErrNotConnected
 		}
 	}
-	s.nextWrite = time.Now().Add(max(20*time.Millisecond, time.Duration(len(body))*time.Second/750000))
+	return s.writeNow(kind, body)
+}
+
+// writeNow writes one WebSocket message with no pacing. gorilla allows one
+// concurrent writer, which writeMu provides.
+func (s *deviceSession) writeNow(kind int, body []byte) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	if err := s.conn.SetWriteDeadline(time.Now().Add(WRITE_WAIT)); err != nil {
 		return err
 	}
 	return s.conn.WriteMessage(kind, body)
 }
 
+// control writes a transport control (a receipt) unpaced. The relay does not
+// charge ACKs against a sender's budgets (ff-relayer docs/transport-v2.md),
+// and pacing them only delayed the sender's next frame: a receipt queued
+// behind an outgoing status push held the phone's request transfer for the
+// push's whole pacing interval (feral-file#3597 part E). Receipts are bounded
+// by the inbound frames they answer, which the relay itself rate-limits.
 func (s *deviceSession) control(value any) error {
 	body, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	return s.write(websocket.TextMessage, body)
+	return s.writeNow(websocket.TextMessage, body)
 }
 
 // receive handles transport controls separately from unchanged application JSON.
@@ -146,6 +176,9 @@ func (s *deviceSession) receive(kind int, body []byte) ([]byte, string, error) {
 			From         string   `json:"from"`
 			To           string   `json:"to"`
 			Code         string   `json:"code"`
+			Limits       struct {
+				PerSourceMessages int `json:"perSourceMessages"`
+			} `json:"limits"`
 		}
 		if err := json.Unmarshal(body, &event); err != nil {
 			return nil, "", err
@@ -165,11 +198,12 @@ func (s *deviceSession) receive(kind int, body []byte) ([]byte, string, error) {
 		defer s.mu.Unlock()
 		add := func(id string) {
 			if id != "" && s.peers[id] == nil && len(s.peers) < 36 {
-				s.peers[id] = &relayPeer{sending: make(chan struct{}, 1)}
+				s.peers[id] = &relayPeer{sending: &sendSlot{}}
 			}
 		}
 		switch event.Type {
 		case "hello":
+			s.window = sendWindowFrom(event.Limits.PerSourceMessages)
 			for _, id := range event.Peers {
 				add(id)
 			}
@@ -232,18 +266,23 @@ func (s *deviceSession) receive(kind int, body []byte) ([]byte, string, error) {
 	return complete, h.From, nil
 }
 
-// send requires explicit source context; notifications use verified Peer bindings. Transport ACKs release bounded credit, not command success.
+// send requires explicit source context; notifications use verified Peer
+// bindings. Everything sent this way answers a request, so it takes the
+// peer's send slot as a reply. Transport ACKs release bounded credit, not
+// command success.
 func (s *deviceSession) send(ctx context.Context, body []byte) error {
 	if source, ok := ctx.Value(relaySourceKey{}).(relaySource); ok {
 		if source.session != s {
 			return errors.New("relay connection changed")
 		}
-		return s.sendPeer(ctx, source.peer, body)
+		return s.sendPeer(ctx, source.peer, body, true)
 	}
 	return errors.New("v2 send requires an explicit peer")
 }
 
-func (s *deviceSession) sendPeer(parent context.Context, to string, body []byte) error {
+// sendPeer sends one application message to one peer, split into relay
+// chunks. reply selects the send slot's priority: see sendSlot.
+func (s *deviceSession) sendPeer(parent context.Context, to string, body []byte, reply bool) error {
 	budget := 30 * time.Second
 	if len(body) > relaywire.ChunkBytes {
 		budget = 180 * time.Second
@@ -252,49 +291,109 @@ func (s *deviceSession) sendPeer(parent context.Context, to string, body []byte)
 	defer cancel()
 	s.mu.Lock()
 	peer := s.peers[to]
+	window := max(1, s.window)
 	s.mu.Unlock()
 	if peer == nil {
 		return errors.New("relay peer disconnected")
 	}
-	select {
-	case peer.sending <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-s.done:
-		return ErrNotConnected
+	if err := peer.sending.acquire(ctx, s.done, reply); err != nil {
+		return err
 	}
-	defer func() { <-peer.sending }()
+	defer peer.sending.release()
 	parts, err := relaywire.Split(uuid.NewString(), body)
 	if err != nil {
 		return err
 	}
+	return s.sendParts(ctx, to, parts, window)
+}
+
+// sendWindowFrom is how many chunks of one transfer the device keeps
+// unacknowledged at a recipient: min(2, hello.limits.perSourceMessages)
+// (feral-file#3597 part F). The relay refuses a source's frame with
+// `backpressure` once perSourceMessages of its frames to that recipient are
+// unacknowledged, so the window never exceeds what the relay announced. A
+// hello without limits (an older relay) keeps the one-at-a-time send that
+// was always safe. Two, not perSourceMessages: the recipient's shared
+// pendingMessages/pendingBytes window also serves other sources, and two
+// frames already hide one round trip, which is the whole gain.
+func sendWindowFrom(perSourceMessages int) int {
+	return max(1, min(2, perSourceMessages))
+}
+
+// inflightFrame is one written chunk awaiting its relay receipt.
+type inflightFrame struct {
+	key      string
+	ack      chan error
+	deadline time.Time
+}
+
+// sendParts writes parts in order with at most window of them unacknowledged.
+// Any refusal or timeout fails the whole transfer: the recipient's assembler
+// drops the partial message, and the caller sees an error as it always did.
+// Order holds because one goroutine writes every part and the relay keeps
+// per-source order to one recipient.
+func (s *deviceSession) sendParts(ctx context.Context, to string, parts [][]byte, window int) error {
+	inflight := make([]inflightFrame, 0, window)
+	defer func() {
+		s.mu.Lock()
+		for _, f := range inflight {
+			delete(s.pending, f.key)
+		}
+		s.mu.Unlock()
+	}()
 	for _, part := range parts {
-		if err := s.sendFrame(ctx, to, part); err != nil {
+		if len(inflight) == window {
+			if err := s.awaitReceipt(ctx, inflight[0]); err != nil {
+				return err
+			}
+			inflight = inflight[1:]
+		}
+		f, err := s.writeFrame(to, part)
+		if f.key != "" {
+			inflight = append(inflight, f)
+		}
+		if err != nil {
 			return err
 		}
+	}
+	for len(inflight) > 0 {
+		if err := s.awaitReceipt(ctx, inflight[0]); err != nil {
+			return err
+		}
+		inflight = inflight[1:]
 	}
 	return nil
 }
 
-func (s *deviceSession) sendFrame(ctx context.Context, to string, body []byte) error {
+// writeFrame registers a receipt slot for one chunk and writes it. A frame
+// with a key is registered even when the write fails, so the caller's cleanup
+// removes it.
+func (s *deviceSession) writeFrame(to string, body []byte) (inflightFrame, error) {
 	id := uuid.NewString()
-	key := to + ":" + id
 	frame, err := relaywire.Encode(relaywire.Header{Version: 2, ID: id, To: to}, body)
 	if err != nil {
-		return err
+		return inflightFrame{}, err
 	}
-	ack := make(chan error, 1)
+	f := inflightFrame{key: to + ":" + id, ack: make(chan error, 1)}
 	s.mu.Lock()
-	s.pending[key] = ack
+	s.pending[f.key] = f.ack
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(s.pending, key); s.mu.Unlock() }()
 	if err = s.write(websocket.BinaryMessage, frame); err != nil {
-		return err
+		return f, err
 	}
-	timer := time.NewTimer(5 * time.Second)
+	f.deadline = time.Now().Add(5 * time.Second)
+	return f, nil
+}
+
+// awaitReceipt waits for one frame's relay ACK, or its refusal, until five
+// seconds after the frame was written. Its receipt slot is released either
+// way; sendParts releases only the frames never awaited.
+func (s *deviceSession) awaitReceipt(ctx context.Context, f inflightFrame) error {
+	defer func() { s.mu.Lock(); delete(s.pending, f.key); s.mu.Unlock() }()
+	timer := time.NewTimer(time.Until(f.deadline))
 	defer timer.Stop()
 	select {
-	case err := <-ack:
+	case err := <-f.ack:
 		return err
 	case <-ctx.Done():
 		return ctx.Err()

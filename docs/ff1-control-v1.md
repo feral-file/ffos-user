@@ -769,7 +769,9 @@ before execution (§6). It may send:
 `op:"cmd"`, `cmd:"displayPlaylist"` whose `req` is **the exact Play shape**
 (`isPlayCastShape`), executed as the principal
 `{controllerId, role:"display"}`; `getDeviceStatus` with `req:{}` over
-relay v2, returning only `res.screenRotation`; and its own self-revoke
+relay v2, returning only `res.screenRotation` and `res.features` (the
+§11 `control.features` list, which a display grant cannot otherwise read);
+and its own self-revoke
 (`revokeController{ctl:<own>}`, the site's unpair). Every other command,
 every other `req` shape, and every non-`cmd` op (`enroll`,
 `requestAccess`) is `permission_denied` with the `ctr` spent. A revoked or
@@ -779,7 +781,11 @@ Play shape is the request
 `{"command":"displayPlaylist","request":{"intent":{"action":"now_display"},"dp1_call":{…}}}`:
 `request` has exactly the members `intent` and `dp1_call`, `intent` is
 exactly `{"action":"now_display"}`, and `dp1_call` is an object; anything
-wider is not a display grant's to send. The command
+wider is not a display grant's to send. On firmware that lists
+`dp1_call_gz` in `features`, the Play shape may instead carry exactly
+`intent` and `dp1_call_gz`, a non-empty string (§10, compressed inline
+playlists); whether it inflates to a document is decided after the shape
+check, by the command router. The command
 router re-checks
 the same rule (`control.Permits`) before any handler runs. Rotation changes, `connect`, and notifications are
 outside the grant: `GrantActive`, `Seal`, `SealAll`, the v2
@@ -1271,6 +1277,47 @@ effective plaintext limit on any sealed route is about 2.25 MiB. Clients
 should check the sealed size before sending and say so, rather than fail
 generically.
 
+**Compressed inline playlists (feral-file#3597).** On firmware whose
+status lists `dp1_call_gz` in `features` (§11), a sealed `displayPlaylist`,
+`downloadPlaylist` or `downloadPlaylistItem` request may carry
+`dp1_call_gz` in place of `dp1_call`: standard base64 (RFC 4648 §4,
+padded) of the gzip of the exact document JSON. Nothing in the envelope,
+claims or headers changes; a JWE `zip` header is still `bad_envelope`.
+
+- The device inflates it after authentication and `Permits`, and before the
+  schema gate and signature verification, which see the inflated document
+  bytes: a signer covers the document, never its compressed form. The
+  command then runs, and is forwarded to the player, exactly as the same
+  request with `dp1_call` would.
+- The inflated document is capped at 2,359,296 bytes (2.25 MiB, today's
+  effective plaintext limit above; ffos-user `dp1.MaxInflatedInlineBytes`).
+  Compression makes an inline cast of that size cheap to carry; it does not
+  make a larger one possible, because the device's status push carries every
+  item and fails above the relay's 4 MiB message bound. A larger playlist goes
+  by URL. The cap is revisited only once status stops carrying the full list.
+- Refused: both `dp1_call` and `dp1_call_gz`; a value that is not a
+  non-empty string, not strict standard base64, not gzip, truncated, over
+  the cap, or not a JSON object; and `dp1_call_gz` on a plaintext request,
+  which stays plain (released firmware answers an unknown plaintext member
+  with a failure a sender cannot tell apart from others).
+- Senders check two sizes: the sealed request against the envelope limit,
+  and the document against the cap.
+- **Downgrade.** `features` is read from an unauthenticated status, so it is
+  a hint. If a device that listed the feature refuses the compressed form
+  with a verified `command_failed` "unknown payload type" (owner and
+  controller) or `permission_denied` (display grant), the sender clears the
+  flag and resends once, as a plain `dp1_call` in a new envelope, when the
+  document fits. A verified refusal is a known outcome (§14 rule 4); an
+  ambiguous send is still never resent.
+
+**Device sending on v2 (feral-file#3597).** The device sends a relayed
+message to one peer at a time, and a reply takes that slot ahead of any
+notification queued for the same peer (never ahead of one being sent). It
+keeps up to `min(2, hello.limits.perSourceMessages)` chunks of one message
+unacknowledged, one when the relay's `hello` carries no `limits`; chunk size
+and encoding are unchanged, so receivers need no change. Its transport
+receipts (`ack`) are not paced, since the relay does not charge them.
+
 On v2 the device holds two sockets (WebSocket subprotocol `ff-relay.v2`),
 each independent of the other and of its legacy relayer socket, to
 `/v2/channels/{channelId}/connections`:
@@ -1425,6 +1472,12 @@ reply rather than `bad_envelope`.
   §7.2 dual-stack rules; a device that lists it and has an identity dials
   the keyed channel of §10, and there is no separate token for that). It reports configuration, not whether a socket is
   up right now. Clients treat an absent `transports` as `["lan","relayer"]`.
+  `control.features` lists optional request forms this firmware accepts:
+  `"dp1_call_gz"` (§10, compressed inline playlists). Clients ignore names
+  they do not know and read an absent `features` as empty. It is a hint from
+  an unauthenticated document: a forged entry costs a verified refusal and a
+  plain resend (§10), nothing more. A display grant reads the same list from
+  its `getDeviceStatus` reply (§5.7).
 - With the protocol on, the claim QR appends four pipe fields to the
   existing six in every state but `locked`:
   `…|<setup_phase>|<inv>|<thumb(sig)>|<thumb(enc)>|<gen>`. `<inv>` is the

@@ -559,6 +559,21 @@ func TestStatusTransports(t *testing.T) {
 	}
 }
 
+// The §11 block advertises the optional request forms on every state, a
+// locked device included: a forged or stale list only ever costs a verified
+// refusal and a plain retry (feral-file#3597).
+func TestStatusFeatures(t *testing.T) {
+	d, _, _ := ownerDevice(t)
+	st := d.a.Status()
+	if !slices.Equal(st.Features, []string{FeatureDP1CallGz}) {
+		t.Fatalf("features = %v", st.Features)
+	}
+	st.Features[0] = "x" // the returned slice is not shared
+	if got := d.a.Status().Features[0]; got != FeatureDP1CallGz {
+		t.Fatalf("features aliased: %s", got)
+	}
+}
+
 func TestGrantActive(t *testing.T) {
 	owner, ctl, gone := newTestCtl(t, "owner"), newTestCtl(t, "ctl"), newTestCtl(t, "gone")
 	g, r := ctl.grant(RoleController), gone.grant(RoleController)

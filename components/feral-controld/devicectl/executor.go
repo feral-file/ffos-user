@@ -2005,11 +2005,14 @@ func formatDeviceConnectURL(deviceID, topicID string, online bool, branch, versi
 
 func (e *executor) getDeviceStatus(ctx context.Context) (interface{}, error) {
 	if p, ok := control.PrincipalFrom(ctx); ok && p.Role == control.RoleDisplay {
-		// Browser grants only need the orientation. Skip the full collector,
-		// which also reads network, playback, and device metadata.
+		// Browser grants only need the orientation and the request forms
+		// they may use (a display grant cannot read the §11 control block).
+		// Skip the full collector, which also reads network, playback, and
+		// device metadata.
 		return struct {
-			ScreenRotation string `json:"screenRotation"`
-		}{ScreenRotation: status.ReadScreenRotation(e.os)}, nil
+			ScreenRotation string   `json:"screenRotation"`
+			Features       []string `json:"features"`
+		}{ScreenRotation: status.ReadScreenRotation(e.os), Features: control.Features()}, nil
 	}
 	resp, err := e.deviceStatus.GetStatus(ctx)
 	if err != nil || resp == nil {

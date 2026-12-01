@@ -482,6 +482,16 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 		return nil, ErrPermissionDenied
 	}
 
+	// After Permits (which decides on the request as sent) and before any
+	// reader of dp1_call: see resolveInlineGz for the ordering invariant.
+	resolved, gzErr := resolveInlineGz(ctx, command)
+	if gzErr != nil {
+		h.logger.Warn("Rejecting compressed inline playlist",
+			zap.String("command", commandType.String()), zap.Error(gzErr))
+		return inlineGzFailure(commandType, gzErr)
+	}
+	command = resolved
+
 	if commandType == commands.CMD_DISPLAY_CAPSULE {
 		return h.handleDisplayCapsule(ctx, command.Arguments)
 	}
