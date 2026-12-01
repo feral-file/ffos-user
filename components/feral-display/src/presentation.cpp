@@ -399,6 +399,8 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
     quad(ui_,{0,0,width_,height_});
   } else if (playback.thermal_hold()) ui("Cooling down\nPlayback will resume when the device cools.","",true);
   else if(playback.service_failure()) ui("Service failed\nReconnecting device controls.","",true);
+  else if (playback.offline_playback_degraded())
+    ui("No internet connection\nSome artwork may be unavailable.", "", !artwork && !external);
   else if (playback.display_rejected()) ui("Artwork could not be displayed\nThe requested artwork source could not be reached.","",false);
   else if (playback.desired() && playback.desired()->stage == "failed") ui("Artwork could not be displayed\n"+playback.desired()->error,"",true);
   else if (playback.desired() && playback.desired()->stage != "presented" && !playback.recovery_error().empty())

@@ -248,6 +248,8 @@ void Playback::clear_recovery() {
 void Playback::select(bool recovering,bool skipping_failure) {
   if(!recovering && !skipping_failure)exhausted_items_.clear();
   if(!recovering){clear_recovery();presentation_failure_=nullptr;}
+  if (!recovering || !selected_ || selected_->cast_id != cast_id_ || selected_->index != state_["index"])
+    offline_slot_started_at_.reset();
   release_input();
   eos_pending_ = false;
   const bool previous_autoplay_hold = selected_ && selected_->autoplay_hold;
@@ -261,6 +263,7 @@ void Playback::select(bool recovering,bool skipping_failure) {
   int index = state_["index"].get<int>();
   require(index >= 0 && index < static_cast<int>(items.size()), "storage_corrupt", "Selection is outside playlist");
   if (!allowed(items[index], state_) || held_slot_blocked(state_["playlist"], index, state_)) {
+    offline_slot_started_at_.reset();
     if (waiting_for_refresh_activation()) { presented_.reset(); return; }
     auto found = std::find_if(items.begin(), items.end(), [&](const Json& item) { return allowed(item, state_); });
     if (found == items.end()) { presented_.reset(); return; }
@@ -548,11 +551,15 @@ Json Playback::command(std::string_view method, const Json& p) {
       artwork_sources_ = sources;
     }
     bool was_online=online_;online_=online;connectivity_known_=true;
+    const bool went_offline = was_online && !online_;
+    if (went_offline && selected_ && presented_ && selected_->id == presented_->id &&
+        !offline_slot_started_at_)
+      offline_slot_started_at_ = presented_at_;
     // An offline edge replaces the browser network namespace. Keep the old
     // presentation until the isolated replacement has a frame. An online edge
     // only retries failed/incomplete replay; healthy works keep their state.
     bool incomplete_offline=!media_status_.is_null()&&media_status_.value("offline",false)&&(media_status_.value("cacheMisses",uint64_t{0})>0||media_status_.value("unsupportedWorkerTargets",uint64_t{0})>0);
-    if(selected_&&(sources_changed||(was_online&&!online_)||(!was_online&&online_&&(selected_->stage=="failed"||incomplete_offline)))){clear_recovery();select(true);}
+    if(selected_&&(sources_changed||went_offline||(!was_online&&online_&&(selected_->stage=="failed"||incomplete_offline)))){clear_recovery();select(true);}
     ++revision_;return {{"outcome","applied"}};
   }
   if (method == "display.rejected") {
@@ -705,8 +712,23 @@ Json Playback::command(std::string_view method, const Json& p) {
   if (generation) { ++generation_; cast_id_=uuid(); }
   if (reselection) select();
   if (state_["paused"] == true && !was_paused) pause_at_ = now_;
-  if (state_["paused"] == false && was_paused) presented_at_ += now_ - pause_at_;
+  if (state_["paused"] == false && was_paused) {
+    const auto paused_time = now_ - pause_at_;
+    presented_at_ += paused_time;
+    if (offline_slot_started_at_) *offline_slot_started_at_ += paused_time;
+  }
   return {{"outcome", reselection && selected_ ? "accepted" : "applied"}, {"generation", generation_}, {"revision", revision_}, {"occurrence", selected_ ? Json(selected_->id) : Json(nullptr)}};
+}
+bool Playback::offline_playback_degraded() const {
+  if (!connectivity_known_ || online_) return false;
+  if (display_rejected()) return true;
+  if (!selected_ || selected_->stage == "presented") return false;
+  const auto& source = selected_->item.at("source").get_ref<const std::string&>();
+  // These works have no live source to reconnect to. Keep their own error.
+  if (source.starts_with("data:") || !local_artwork_name(source).empty() ||
+      selected_->item.contains("ffCapsuleId"))
+    return false;
+  return selected_->stage == "failed" || !recovery_error_.empty() || !presentation_failure_.is_null();
 }
 Json Playback::overlay() const {
   // A reconnect advisory can yield before presentation. Waiting for presented()
@@ -783,7 +805,12 @@ void Playback::presented(const std::string& id) {
   if (!selected_ || selected_->id != id || !selected_->navigation_committed || selected_->stage == "failed" || (presented_ && presented_->id == id)) return;
   selected_->stage = "presented"; presented_ = selected_; presented_at_ = now_; ++revision_;
   presentation_failure_=nullptr;
-  if(state_["paused"]==true)pause_at_=now_;
+  if (state_["paused"] == true) {
+    // A replacement may present during a pause. Count the prior paused time
+    // against the retained slot clock before re-anchoring this renderer.
+    if (offline_slot_started_at_) *offline_slot_started_at_ += now_ - pause_at_;
+    pause_at_ = now_;
+  }
   auto next = state_;
   Json record = {{"recordId", id}, {"playedAtMs", wall_ms()}, {"item", selected_->item}, {"context", selected_->context}, {"defaults", selected_->defaults}};
   record["index"] = selected_->index;
@@ -908,12 +935,20 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
     }
     if(!selected_&&state_["stopped"]==false&&state_["sleeping"]==false&&!state_.value("pendingUpdate",Json(nullptr)).is_null())
       apply_pending_update();
-    if(selected_ && selected_->stage=="failed" && recovery_attempt_==3 &&
-       !state_.value("paused",false) && !state_.value("sleeping",false) && overlay().is_null() &&
-       !exhausted_items_.contains(selected_->index)){
-      exhausted_items_.insert(selected_->index);
-      try { advance(true); }
-      catch (...) { exhausted_items_.erase(selected_->index);throw; }
+    if (selected_ && selected_->stage == "failed" && recovery_attempt_ == 3) {
+      // Exhaustion still skips failed items in repeat-one mode. Give the
+      // existing frame its remaining time before applying that rule.
+      const auto seconds = duration();
+      const bool keep_visible_slot = offline_slot_started_at_ && presented_ &&
+                                    presented_->cast_id == selected_->cast_id &&
+                                    presented_->index == selected_->index && seconds > 0 &&
+                                    now_ - *offline_slot_started_at_ < seconds * 1000;
+      if (!state_.value("paused", false) && !state_.value("sleeping", false) && overlay().is_null() &&
+          !keep_visible_slot && !exhausted_items_.contains(selected_->index)) {
+        exhausted_items_.insert(selected_->index);
+        try { advance(true); }
+        catch (...) { exhausted_items_.erase(selected_->index); throw; }
+      }
     }
     if(recovery_at_&&now_>=recovery_at_&&selected_&&selected_->stage=="failed"){
       // Selection changes clear the deadline. Reusing the playlist generation
@@ -925,7 +960,12 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
       clear_recovery();++revision_;
     }
     if(eos_pending_ && selected_ && presented_ && selected_->id==presented_->id && state_["paused"] == false && state_["sleeping"] == false) { advance(); eos_pending_=false; }
-    if (selected_ && presented_ && selected_->id == presented_->id && state_["paused"] == false && state_["sleeping"] == false && duration() > 0 && now_ - presented_at_ >= duration() * 1000) advance();
+    const bool selected_presented = selected_ && presented_ && selected_->id == presented_->id;
+    if (selected_ && (selected_presented || (offline_slot_started_at_ && overlay().is_null())) &&
+        (selected_->stage != "failed" || recovery_attempt_ < 3) &&
+        state_["paused"] == false && state_["sleeping"] == false && duration() > 0 &&
+        now_ - offline_slot_started_at_.value_or(presented_at_) >= duration() * 1000)
+      advance();
   }catch(const Error& error){
     // A timer is not a request with an error reply. Preserve live playback and
     // the command socket, report the failure in snapshots/UI, and retry at a
