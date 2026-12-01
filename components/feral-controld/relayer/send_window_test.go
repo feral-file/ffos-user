@@ -3,6 +3,7 @@ package relayer
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -232,5 +233,63 @@ func TestDeviceSessionReceiptsAreNotPaced(t *testing.T) {
 	}
 	if waited := time.Since(start); waited > time.Second {
 		t.Fatalf("receipt waited %v behind pacing", waited)
+	}
+}
+
+// stallConn stalls its first write, as a full kernel send buffer would, and
+// records when each write reached the socket.
+type stallConn struct {
+	fakeShedConn
+	stall time.Duration
+	tmu   sync.Mutex
+	at    []time.Time
+}
+
+func (c *stallConn) WriteMessage(kind int, data []byte) error {
+	c.tmu.Lock()
+	first := len(c.at) == 0
+	c.at = append(c.at, time.Now())
+	c.tmu.Unlock()
+	if first {
+		time.Sleep(c.stall)
+	}
+	return c.fakeShedConn.WriteMessage(kind, data)
+}
+
+// PR #520 review: a stalled socket write must not let the paced frames
+// queued behind it burst once it frees. Every paced frame after the stall
+// starts at least one pacing interval after the previous write returned.
+func TestDeviceSessionPacingSurvivesStalledWrite(t *testing.T) {
+	conn := &stallConn{stall: 300 * time.Millisecond}
+	s := newDeviceSession(conn)
+	body := make([]byte, 64<<10)
+	interval := paceInterval(len(body))
+
+	const writers = 4
+	var wg sync.WaitGroup
+	for range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.write(websocket.BinaryMessage, body); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	conn.tmu.Lock()
+	defer conn.tmu.Unlock()
+	if len(conn.at) != writers {
+		t.Fatalf("wrote %d frames, want %d", len(conn.at), writers)
+	}
+	// The first write returned after the stall; each later write follows the
+	// previous one's return by at least the interval.
+	prevEnd := conn.at[0].Add(conn.stall)
+	for i, at := range conn.at[1:] {
+		if gap := at.Sub(prevEnd); gap < interval-5*time.Millisecond {
+			t.Fatalf("frame %d started %v after the previous write returned, want >= %v", i+1, gap, interval)
+		}
+		prevEnd = at
 	}
 }

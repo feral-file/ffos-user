@@ -1317,6 +1317,9 @@ keeps up to `min(2, hello.limits.perSourceMessages)` chunks of one message
 unacknowledged, one when the relay's `hello` carries no `limits`; chunk size
 and encoding are unchanged, so receivers need no change. Its transport
 receipts (`ack`) are not paced, since the relay does not charge them.
+Every other frame on a socket is paced below the relay's per-sender budget,
+spaced from when the previous paced frame was actually written, so a
+stalled socket never releases a burst of frames when it clears.
 
 On v2 the device holds two sockets (WebSocket subprotocol `ff-relay.v2`),
 each independent of the other and of its legacy relayer socket, to

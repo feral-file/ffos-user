@@ -30,9 +30,10 @@ type deviceSession struct {
 	conn    wrapper.WebSocketConn
 	mu      sync.Mutex
 	writeMu sync.Mutex
-	// paceMu guards nextWrite only. A paced write reserves its start time
-	// under it and sleeps WITHOUT holding writeMu, so an unpaced receipt
-	// (control) is never stuck behind another frame's pacing delay.
+	// paceMu serializes paced writers (write) through their wait AND their
+	// socket write, and guards nextWrite. The wait happens WITHOUT holding
+	// writeMu, so an unpaced receipt (control) is never stuck behind another
+	// frame's pacing delay. Lock order: paceMu, then writeMu.
 	paceMu    sync.Mutex
 	nextWrite time.Time
 	// window is how many frames one transfer may have unacknowledged at a
@@ -116,18 +117,23 @@ func (s *deviceSession) disconnected(id string) {
 
 // write sends one relayed frame, paced below the relay's per-sender message
 // and byte budgets (75% of 1 MiB/s, at most 50 frames/s) across every
-// destination on this socket. Each call reserves the next start time and
-// waits for it outside writeMu; frames of one transfer stay in order because
-// one goroutine writes them one after another.
+// destination on this socket.
+//
+// Paced writers hold paceMu through their wait AND their socket write, and
+// the next frame's earliest start is measured from when this write returned.
+// Reserving start times up front and writing later is wrong: a slow socket
+// write (kernel buffer full, or a receipt's write holding writeMu) lets the
+// queued reservations expire, and the frames behind it then go out back to
+// back once the socket frees, over the relay's shared budget, which refuses
+// them with rate_limited and fails the transfer (sendParts). Frames of one
+// transfer stay in order because one goroutine writes them one after another.
+//
+// A writer queued on paceMu cannot see s.done until it holds the lock; the
+// wait in front of it is bounded by one pacing interval plus WRITE_WAIT.
 func (s *deviceSession) write(kind int, body []byte) error {
 	s.paceMu.Lock()
-	start := time.Now()
-	if s.nextWrite.After(start) {
-		start = s.nextWrite
-	}
-	s.nextWrite = start.Add(max(20*time.Millisecond, time.Duration(len(body))*time.Second/750000))
-	s.paceMu.Unlock()
-	if delay := time.Until(start); delay > 0 {
+	defer s.paceMu.Unlock()
+	if delay := time.Until(s.nextWrite); delay > 0 {
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		select {
@@ -136,7 +142,15 @@ func (s *deviceSession) write(kind int, body []byte) error {
 			return ErrNotConnected
 		}
 	}
-	return s.writeNow(kind, body)
+	err := s.writeNow(kind, body)
+	s.nextWrite = time.Now().Add(paceInterval(len(body)))
+	return err
+}
+
+// paceInterval is the gap a paced frame of n bytes reserves after it: the
+// longer of the 50 frames/s cap and n bytes at 750,000 B/s.
+func paceInterval(n int) time.Duration {
+	return max(20*time.Millisecond, time.Duration(n)*time.Second/750000)
 }
 
 // writeNow writes one WebSocket message with no pacing. gorilla allows one
