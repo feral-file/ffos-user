@@ -30,6 +30,7 @@ class ArtworkCache {
   ArtworkCache(const ArtworkCache&) = delete;
   ArtworkCache& operator=(const ArtworkCache&) = delete;
   void maintain(const Json& policy);
+  void clear();
   void warm(const std::string& owner, const Media& media);
   void stop_warming();
   void retire(const std::string& owner);

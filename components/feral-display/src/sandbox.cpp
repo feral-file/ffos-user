@@ -1,4 +1,5 @@
 #include <json.hpp>
+#include "ff/cache_path.hpp"
 #include <fstream>
 #include <set>
 #include <fcntl.h>
@@ -42,8 +43,12 @@ void bind_read_only(Args& args, const fs::path& path) {
 // The parent retains a lease while bwrap and the broker repurpose inherited FDs.
 int browser_cache(Args& mounts, Args& flags, const std::string& key,
                   const char* max_bytes, const char* max_days) {
-  if (key.size() != 64 || key.find_first_not_of("0123456789abcdef") != key.npos) return -1;
-  fs::path dir = fs::path(env("HOME")) / ".cache/player-artworks" / key;
+  const auto root = ff::artwork_cache_root();
+  const auto entry = ff::cache_entry(key);
+  if (root.empty() || entry.empty()) return -1;
+  const auto epoch = ff::cache_epoch(root);
+  if (!epoch || entry.parent_path() != (epoch->empty() ? fs::path{} : fs::path("epoch-" + *epoch))) return -1;
+  const auto dir = root / entry;
   std::error_code ec;
   fs::create_directories(dir, ec);
   if (ec) return -1;

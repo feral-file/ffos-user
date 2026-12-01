@@ -35,6 +35,7 @@ Json Protocol::receive(Connection& connection, const Json& r) {
                 {"capabilities", {"playback", "playback.update.v1", "presentation.v1", "settings", "overlays", "overlay.setup.v1", "history", "schedule", "input", "snapshots"}}, {"snapshot", playback_.snapshot()}};
       if (artwork_permissions_) result["capabilities"].push_back("artworkPermissions.v1");
       if (offline_capsules_) result["capabilities"].push_back("offlineCapsule.v1");
+      if (clear_cache_) result["capabilities"].push_back("artworkCache.clear.v1");
     } else {
       require(connection.negotiated, "not_negotiated", "Send hello first");
       if (method == "artworkPermissions.get" || method == "artworkPermissions.set")
@@ -61,6 +62,11 @@ Json Protocol::receive(Connection& connection, const Json& r) {
       if (method == "state.subscribe") {
         fields(p, {}); connection.subscribed = true; connection.last_event = playback_.revision();
         result = {{"snapshot", playback_.snapshot()}, {"cursor", connection.last_event}};
+      } else if (method == "artworkCache.clear") {
+        fields(p, {});
+        require(static_cast<bool>(clear_cache_), "unsupported", "This backend cannot clear artwork cache");
+        clear_cache_();
+        result = {{"outcome", "applied"}, {"generation", playback_.generation()}, {"revision", playback_.revision()}};
       } else {
         if (method == "input.dispatch") require(input_connection_.empty() || input_connection_ == connection.token, "input_busy", "Another connection owns input");
         result = playback_.command(method, p);

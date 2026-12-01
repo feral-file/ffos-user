@@ -83,6 +83,7 @@ extern "C" int ff_host(int argc, char** argv) {
         (std::filesystem::path(resources).parent_path() / "fonts").string());
     std::map<std::string, std::unique_ptr<ff::PublicBrowser>> clients;
     ff::ArtworkCache artwork_cache((root / "feral-display").string());
+    protocol.set_cache_clear([&] { artwork_cache.clear(); });
     std::map<std::string, std::unique_ptr<ff::MediaClient>> media;
     struct Transition {
       std::string outgoing, incoming;

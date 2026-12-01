@@ -29,7 +29,7 @@ func SetNativeControls(h Handler, player NativeControlPlayer) {
 
 func nativeControl(command commands.Type) bool {
 	switch command {
-	case "checkStatus", commands.CMD_REFRESH_ARTWORK, "moveToArtwork", "setShuffle", "setLoop", "updateArtFraming", "updateDisplaySettings", "updateDefaultDuration":
+	case "checkStatus", commands.CMD_REFRESH_ARTWORK, commands.CMD_CLEAR_DISPLAY_CACHE, "moveToArtwork", "setShuffle", "setLoop", "updateArtFraming", "updateDisplaySettings", "updateDefaultDuration":
 		return true
 	}
 	return false
@@ -48,6 +48,8 @@ func nativeControlOperation(command commands.Command, state playerlink.Snapshot)
 	method := ""
 	var keys []string
 	switch command.Type {
+	case commands.CMD_CLEAR_DISPLAY_CACHE:
+		method = "artworkCache.clear"
 	case commands.CMD_REFRESH_ARTWORK:
 		method = "playback.refresh"
 		if state.Selected == nil {
@@ -152,7 +154,11 @@ func (h *handler) processNativeControl(ctx context.Context, command commands.Com
 		return controlFailure("invalid_params", err.Error())
 	}
 	var receipt playerlink.Receipt
-	err = h.nativeControls.Call(ctx, method, params, &receipt, state.Preconditions())
+	expected := state.Preconditions()
+	if command.Type == commands.CMD_CLEAR_DISPLAY_CACHE {
+		expected.RequiredCapability = "artworkCache.clear.v1"
+	}
+	err = h.nativeControls.Call(ctx, method, params, &receipt, expected)
 	if err != nil {
 		var remote *playerlink.RemoteError
 		if errors.As(err, &remote) {
@@ -163,7 +169,7 @@ func (h *handler) processNativeControl(ctx context.Context, command commands.Com
 		h.logger.Warn("Native control outcome unknown", zap.Error(err))
 		return controlFailure("outcome_unknown", "Native command result is unknown; reconcile status before retrying")
 	}
-	if receipt.Outcome != "accepted" && receipt.Outcome != "applied" {
+	if receipt.Outcome != "applied" && (receipt.Outcome != "accepted" || command.Type == commands.CMD_CLEAR_DISPLAY_CACHE) {
 		return controlFailure("outcome_unknown", "Native command returned an invalid receipt; reconcile status before retrying")
 	}
 	reply := map[string]any{"ok": true, "outcome": receipt.Outcome, "runtime": map[string]any{"instance": state.Instance, "generation": receipt.Generation, "revision": receipt.Revision, "occurrence": receipt.Occurrence}}

@@ -142,6 +142,7 @@ func DefaultGateConfig() GateConfig {
 		commands.CMD_PLAY_RECENTLY_PLAYED:     heavy,
 		commands.CMD_UPLOAD_LOGS:              heavy,
 		commands.CMD_SSH_ACCESS:               heavy,
+		commands.CMD_CLEAR_DISPLAY_CACHE:      disruptive,
 
 		// runNetworkDiagnostics holds its dispatch slot for up to ~25 s of
 		// live probe work and is reachable from the unauthenticated LAN hub,

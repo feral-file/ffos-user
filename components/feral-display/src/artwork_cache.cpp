@@ -1,4 +1,5 @@
 #include "ff/artwork_cache.hpp"
+#include "ff/cache_path.hpp"
 
 #include <curl/curl.h>
 #include <fcntl.h>
@@ -35,13 +36,18 @@ std::string hash(const std::string& identity) {
   g_free(digest);
   return key;
 }
-bool valid_key(const std::string& s) {
-  return s.size() == 64 && s.find_first_not_of("0123456789abcdef") == s.npos;
+std::string namespaced_key(const std::string& key) {
+  const auto root = artwork_cache_root();
+  if (root.empty() || key.empty()) return {};
+  const auto epoch = cache_epoch(root);
+  if (!epoch) return {};
+  return epoch->empty() ? key : *epoch + "/" + key;
 }
-std::string media_path(const std::string& key) {
-  const char* home = getenv("HOME");
-  if (!home || !*home || !valid_key(key)) return {};
-  return std::string(home) + "/.cache/player-artworks/media/" + key;
+std::filesystem::path media_path(const std::string& key) {
+  const auto root = artwork_cache_root();
+  const auto entry = cache_entry(key);
+  if (root.empty() || entry.empty()) return {};
+  return root / entry.parent_path() / "media" / entry.filename();
 }
 bool http_url(const std::string& url) {
   if (!url.starts_with("https://") && !url.starts_with("http://")) return false;
@@ -63,13 +69,13 @@ bool http_url(const std::string& url) {
 }
 }  // namespace
 std::string ArtworkCache::browser_key(const std::string& url, bool lan) {
-  return http_url(url) ? hash(std::string(lan ? "lan:" : "public:") + url) : "";
+  return http_url(url) ? namespaced_key(hash(std::string(lan ? "lan:" : "public:") + url)) : "";
 }
 std::optional<ArtworkCache::Media> ArtworkCache::media_request(const std::string& url,
                                                                const std::string& user_agent,
                                                                bool lan) {
   if (!http_url(url)) return std::nullopt;
-  auto key = hash(Json::array({url, user_agent, lan}).dump());
+  auto key = namespaced_key(hash(Json::array({url, user_agent, lan}).dump()));
   if (key.empty()) return std::nullopt;
   return Media{url, user_agent, key, lan};
 }
@@ -117,13 +123,15 @@ struct Entry {
   bool browser, expired;
 };
 
-bool prune(const fs::path& root, const Json& policy, int64_t reserve) {
+bool prune(const fs::path& root, const Json& policy, int64_t reserve, bool retired = false) {
   auto now = time(nullptr);
   std::vector<Entry> entries;
   int64_t total = 0;
   for (bool browser : {false, true}) {
-    for (const auto& file : fs::directory_iterator(browser ? root : root / "media")) {
-      if (!valid_key(file.path().filename())) continue;
+    const auto directory = browser ? root : root / "media";
+    if (!fs::is_directory(fs::symlink_status(directory))) continue;
+    for (const auto& file : fs::directory_iterator(directory)) {
+      if (!cache_hash(file.path().filename().string())) continue;
       struct stat st{};
       if (lstat(file.path().c_str(), &st)) continue;
       Entry entry{file.path(), st.st_size, st.st_atime, browser, st.st_mtime <= now};
@@ -132,8 +140,9 @@ bool prune(const fs::path& root, const Json& policy, int64_t reserve) {
         entry.used = st.st_mtime;
         entry.size = 0;
         entry.expired = false;
-        for (const auto& child : fs::recursive_directory_iterator(file.path()))
-          if (fs::is_regular_file(child.symlink_status())) entry.size += child.file_size();
+        if (!retired)
+          for (const auto& child : fs::recursive_directory_iterator(file.path()))
+            if (fs::is_regular_file(child.symlink_status())) entry.size += child.file_size();
       } else if (!S_ISREG(st.st_mode))
         continue;
       total += entry.size;
@@ -143,10 +152,10 @@ bool prune(const fs::path& root, const Json& policy, int64_t reserve) {
   std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
     return a.expired != b.expired ? a.expired : a.used < b.used;
   });
-  auto limit = std::min(policy.at("maxBytes").get<int64_t>(), total + available(root)) - reserve;
-  auto cutoff = now - 86400 * policy.at("maxAgeDays").get<int64_t>();
+  auto limit = retired ? 0 : std::min(policy.at("maxBytes").get<int64_t>(), total + available(root)) - reserve;
+  auto cutoff = retired ? now : now - 86400 * policy.at("maxAgeDays").get<int64_t>();
   for (const auto& e : entries) {
-    bool evict = e.expired || e.used <= cutoff || total > limit;
+    bool evict = retired || e.expired || e.used <= cutoff || total > limit;
     if (e.browser) {
       if (!evict && now - e.used < 3600) continue;
       Fd dir(open(e.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
@@ -310,7 +319,8 @@ struct Transfer {
 
 void fill(const fs::path& root, const std::string& egress, const ArtworkCache::Media& media,
           const Json& policy, const std::atomic<uint64_t>& generation, uint64_t token) {
-  if (!http_url(media.url) || !valid_key(media.key)) return;
+  const auto path = media_path(media.key);
+  if (!http_url(media.url) || path.empty()) return;
   Fd existing(ArtworkCache::open_media(media.key, policy.at("maxAgeDays").get<int64_t>()));
   if (existing.value >= 0) return;
   auto handle =
@@ -384,7 +394,7 @@ void fill(const fs::path& root, const std::string& egress, const ArtworkCache::M
       t.expires > time(nullptr) && generation == token) {
     timespec times[] = {{0, UTIME_NOW}, {t.expires, 0}};
     if (!futimens(t.output.value, times) && !close(std::exchange(t.output.value, -1)))
-      fs::rename(partial, root / "media" / media.key);
+      fs::rename(partial, path);
   }
   fs::remove(partial);
 }
@@ -413,6 +423,42 @@ void ArtworkCache::maintain(const Json& policy) {
   sweep_ = true;
   next_sweep_ = now + std::chrono::minutes(1);
   wake_.notify_one();
+}
+void ArtworkCache::clear() {
+  const auto root = artwork_cache_root();
+  require(!root.empty(), "cache_unavailable", "Artwork cache directory is unavailable");
+  const auto epoch = hash(uuid());
+  auto temp = (root / ".current-XXXXXX").string();
+  std::lock_guard lock(mutex_);
+  bool synced = false;
+  bool owns_temp = false;
+  try {
+    fs::create_directories(root.parent_path());
+    if (mkdir(root.c_str(), 0700) && errno != EEXIST)
+      throw std::runtime_error("Cannot create artwork cache");
+    Fd directory(open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    Fd parent(open(root.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (directory.value < 0 || parent.value < 0)
+      throw std::runtime_error("Cannot open artwork cache directory");
+    Fd marker(mkostemp(temp.data(), O_CLOEXEC));
+    owns_temp = marker.value >= 0;
+    if (marker.value < 0 || !cache_hash(epoch) || write(marker.value, epoch.data(), epoch.size()) != 64 ||
+        fsync(marker.value) || close(std::exchange(marker.value, -1)))
+      throw std::runtime_error("Cannot write artwork cache marker");
+    if (rename(temp.c_str(), (root / "current").c_str()))
+      throw std::runtime_error("Cannot publish artwork cache marker");
+    synced = fsync(directory.value) == 0 && fsync(parent.value) == 0;
+  } catch (const std::exception&) {
+    std::error_code ignored;
+    if (owns_temp) fs::remove(temp, ignored);
+    throw Error("cache_unavailable", "Could not invalidate the artwork cache");
+  }
+  ++generation_;
+  owner_.clear();
+  pending_.reset();
+  sweep_ = true;
+  wake_.notify_one();
+  require(synced, "outcome_unknown", "Artwork cache marker was published but could not be synced");
 }
 void ArtworkCache::warm(const std::string& owner, const Media& media) {
   std::lock_guard lock(mutex_);
@@ -448,10 +494,37 @@ void ArtworkCache::run() {
     bool sweep = std::exchange(sweep_, false);
     lock.unlock();
     try {
-      const char* home = getenv("HOME");
-      if (!home || !*home) continue;
-      fs::path root = fs::path(home) / ".cache/player-artworks";
-      fs::create_directories(root.parent_path());
+      const auto base = artwork_cache_root();
+      if (base.empty()) continue;
+      fs::create_directories(base.parent_path());
+      if (mkdir(base.c_str(), 0700) && errno != EEXIST) continue;
+      if (!fs::is_directory(fs::symlink_status(base))) continue;
+      const auto epoch = cache_epoch(base);
+      if (!epoch) continue;
+      const auto root = epoch->empty() ? base : base / ("epoch-" + *epoch);
+      if (job && media_path(job->key).parent_path() != root / "media") job.reset();
+      if (sweep && !epoch->empty()) {
+        // A retired namespace is never selected for a new lookup. Keep leased
+        // browser directories until their existing renderers release them.
+        auto retire = [&](const fs::path& path) {
+          Fd lease(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+          if (lease.value < 0 || flock(lease.value, LOCK_EX | LOCK_NB)) return;
+          prune(path, policy, 0, true);
+          std::error_code ignored;
+          if (fs::is_directory(fs::symlink_status(path / "media")))
+            fs::remove(path / "media/.partial", ignored);
+          fs::remove(path / "media", ignored);
+          if (path != base) fs::remove(path, ignored);
+        };
+        retire(base);
+        for (const auto& entry : fs::directory_iterator(base)) {
+          const auto name = entry.path().filename().string();
+          if (!name.starts_with("epoch-") || !cache_hash(name.substr(6))) continue;
+          const auto current = cache_epoch(base);
+          if (current && name.substr(6) != *current)
+            retire(entry.path());
+        }
+      }
       if (mkdir(root.c_str(), 0700) && errno != EEXIST) continue;
       Fd dir(open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
       if (dir.value < 0) continue;
@@ -465,8 +538,8 @@ void ArtworkCache::run() {
       if (mkdirat(dir.value, "media", 0700) && errno != EEXIST) continue;
       if (!fs::is_directory(fs::symlink_status(root / "media"))) continue;
       fs::remove(root / "media/.partial");
-      if (sweep) prune(root, policy, 0);
-      if (job && generation_ == token) fill(root, egress_, *job, policy, generation_, token);
+      if (sweep && !policy.empty()) prune(root, policy, 0);
+      if (job && generation_ == token && !policy.empty()) fill(root, egress_, *job, policy, generation_, token);
     } catch (const std::exception&) {
       // Concurrent external pruning or storage errors leave playback live.
     }

@@ -49,6 +49,9 @@ func deny(code string) Decision { return Decision{Code: code} }
 // showPairingQRCode, which puts the first-owner invitation on the physical
 // screen (§5.1); enroll itself is an envelope.
 func Policy(state State, lanOpen bool, route Route, cmd string, req json.RawMessage) Decision {
+	if cmd == string(commands.CMD_CLEAR_DISPLAY_CACHE) {
+		return envelopeRefusal(state)
+	}
 	if route == RouteRelayV2 {
 		return relayV2Plaintext(state, cmd, req)
 	}
@@ -130,7 +133,7 @@ func relayV2Plaintext(state State, cmd string, req json.RawMessage) Decision {
 	if state == StateLegacy && cmd == cmdShowPairingQRCode && isShowEnrollCodeShape(req) {
 		return allow
 	}
-	return relayV2Refusal(state)
+	return envelopeRefusal(state)
 }
 
 // isShowEnrollCodeShape: exactly the members show and purpose, show the
@@ -143,10 +146,10 @@ func isShowEnrollCodeShape(req json.RawMessage) bool {
 	return expectString(m, "purpose", "enroll") == nil
 }
 
-// relayV2Refusal is the public code for a refused plaintext on RouteRelayV2:
+// envelopeRefusal is the public code for a command that requires an envelope:
 // legacy has no owner yet (enroll first), locked refuses everything, and an
 // owned device wants an envelope.
-func relayV2Refusal(state State) Decision {
+func envelopeRefusal(state State) Decision {
 	switch state {
 	case StateLegacy:
 		return deny(CodeEnrollmentRequired)

@@ -50,6 +50,7 @@ var commandTiers = map[string]Tier{
 	// --- owner: device ownership, setup, remote shell, input injection ---
 	string(commands.CMD_DISPLAY_CAPSULE):            TierOwner,
 	string(commands.CMD_SSH_ACCESS):                 TierOwner,
+	string(commands.CMD_CLEAR_DISPLAY_CACHE):        TierOwner,
 	string(commands.CMD_FACTORY_RESET):              TierOwner,
 	string(commands.CMD_START_WIFI_SETUP):           TierOwner,
 	string(commands.CMD_UPDATE_TO_LATEST):           TierOwner,

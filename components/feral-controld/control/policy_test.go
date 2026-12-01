@@ -79,6 +79,16 @@ func TestPolicy(t *testing.T) {
 	}
 }
 
+func TestClearDisplayCacheRejectsPlaintextOnEveryRoute(t *testing.T) {
+	for _, state := range []State{StateLegacy, StateEnrolled, StateLocked} {
+		for _, route := range []Route{RouteLAN, RouteRelayer, RouteRelayV2} {
+			if got := Policy(state, true, route, "clearDisplayCache", nil); got.Allow {
+				t.Errorf("plaintext clearDisplayCache allowed in %v on %v", state, route)
+			}
+		}
+	}
+}
+
 // §7.2 v2 column: one plaintext request is admitted on relay v2, by exact
 // shape and only while the device has no owner.
 func TestPolicyRelayV2ShowCode(t *testing.T) {
