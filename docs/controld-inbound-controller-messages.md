@@ -413,6 +413,15 @@ the capability signal: a controller offers renaming when the key exists and
 withholds the affordance when it does not. An empty value means "unnamed, show
 the serial", never "this frame cannot be renamed".
 
+`lanHost` (feral-file/feral-file#3597) is the device's LAN IPv4 literal: the
+source address of its default route, present only when that is a private or
+link-local address — the same value as the claim QR's host field. It rides
+both this reply and the pushed `device_status`, so a changed address reaches
+a phone within one status poll. A controller may remember it to reach the hub
+when mDNS is blocked, but it is a hint, never identity: a controller marks the
+address usable only after a sealed reply from it verifies under the device's
+pinned key, and probes it only from a matching private subnet.
+
 `contract` is always `"2"` on this firmware (equal to the hub's
 `/api/v2/status` contract — one firmware gate, two transports): it lets the
 app identify a v2 frame over the relayer when mDNS is unavailable. Its
@@ -827,10 +836,27 @@ displayed and re-syncs replay scope to that, since the kiosk never
 actually switched away from it. This revert is itself best-effort and
 does not change the error/response shape below in any way.
 
+**Compressed inline document (`dp1_call_gz`, feral-file/feral-file#3597).**
+A sealed (`ff1Envelope`) request may carry `dp1_call_gz` — standard base64 of
+the gzip of the exact document JSON — in place of `dp1_call`, on firmware
+whose status `control.features` (or, for a display grant, `getDeviceStatus`
+`features`) lists `dp1_call_gz`. controld inflates it once, right after the
+tier check and before any reader (`commandrouter/inline_gz.go`), into the
+same `dp1_call` the caller could have sent: the schema gate, the signature
+verdict and the arguments forwarded to the player are identical, and the
+player never sees `dp1_call_gz`. The inflated document is capped at
+2,359,296 bytes (`dp1.MaxInflatedInlineBytes`). Wire rules and the sender's
+downgrade are in [`ff1-control-v1.md`](ff1-control-v1.md) §10. The same
+applies to `downloadPlaylist` and `downloadPlaylistItem`.
+
 Current error cases:
 
-- Missing both `playlistUrl` and `dp1_call`: command failure with
-  `unknown payload type`.
+- Missing both `playlistUrl` and `dp1_call` (and no `dp1_call_gz`): command
+  failure with `unknown payload type`.
+- `dp1_call_gz` refused: on a plaintext request, together with `dp1_call`,
+  or not a string that inflates (within the cap) to a JSON object. Command
+  failure naming `invalid dp1_call_gz`; on `downloadPlaylist` /
+  `downloadPlaylistItem` an `invalid_request` body instead.
 - `playlistUrl` is not a non-empty string.
 - DP1 URL fetch or processing fails, and no cached fallback exists for
   that URL (never downloaded, offline caching disabled, or since

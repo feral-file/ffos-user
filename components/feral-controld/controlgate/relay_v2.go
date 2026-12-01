@@ -36,7 +36,11 @@ const (
 // v2Peer is the routing handle of one relay source (relayer.Peer).
 type v2Peer interface {
 	Live() bool
+	// Send carries notifications; SendReply carries the answer to the peer's
+	// request and goes ahead of notifications queued for it
+	// (relayer.Peer.SendReply).
 	Send(context.Context, []byte) error
+	SendReply(context.Context, []byte) error
 }
 
 // v2Binding is one peer→ctl binding and the queue that feeds it.
@@ -280,7 +284,7 @@ func (r *RelayV2) Handle(ctx context.Context, payload relayer.Payload) error {
 	if err != nil {
 		return err
 	}
-	return peer.Send(ctx, body)
+	return peer.SendReply(ctx, body)
 }
 
 // plaintext answers a non-envelope v2 request. §7.2: all of them are refused
@@ -374,10 +378,13 @@ func (r *RelayV2) Publish(typ string, body json.RawMessage, snapshot bool) bool 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if snapshot {
-		if prev, ok := r.latest[typ]; ok && bytes.Equal(prev, body) {
+		prev, seen := r.latest[typ]
+		// Kept as the newest body either way, so a later binding's snapshot
+		// carries current values even when this one is not sent.
+		r.latest[typ] = append(json.RawMessage(nil), body...)
+		if seen && sameSnapshot(typ, prev, body) {
 			return false
 		}
-		r.latest[typ] = append(json.RawMessage(nil), body...)
 	}
 	return r.notifyLocked(typ, body, "", snapshot, ownerOnly) > 0
 }
@@ -452,4 +459,56 @@ func (r *RelayV2) Disconnected(peer relayer.Peer) {
 	if b := r.bindings[peer]; b != nil {
 		r.dropLocked(b)
 	}
+}
+
+// playerStatusType is the player status notification type
+// (relayer.NOTIFICATION_TYPE_PLAYER_STATUS), the one snapshot type whose
+// change view differs from its bytes.
+const playerStatusType = string(relayer.NOTIFICATION_TYPE_PLAYER_STATUS)
+
+// sameSnapshot reports whether body need not be sent after prev. Bytes equal
+// is always the same; for a player status, a difference only in
+// runtime.media is too.
+//
+// LOCKSTEP: status.hashView leaves out the same member from the poller's
+// send-on-change hash; see its comment for why (feral-file#3597 part E).
+// The poller's hash does not cover v2 on its own: while only relay v2 is up,
+// SealingRelayer.Send reports ErrNotConnected for the legacy leg, the poller
+// never records its relayer hash, and every poll reaches Publish. This
+// comparison is then the only thing between a media-only change and a push.
+func sameSnapshot(typ string, prev, body json.RawMessage) bool {
+	if bytes.Equal(prev, body) {
+		return true
+	}
+	if typ != playerStatusType {
+		return false
+	}
+	a, okA := playerStatusChangeView(prev)
+	b, okB := playerStatusChangeView(body)
+	return okA && okB && bytes.Equal(a, b)
+}
+
+// playerStatusChangeView is body with runtime.media removed, re-encoded so
+// two views compare by bytes. Only the comparison uses it; the body sent is
+// never this. ok is false for a body that is not an object, which then
+// compares by its bytes alone.
+func playerStatusChangeView(body json.RawMessage) ([]byte, bool) {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil || top == nil {
+		return nil, false
+	}
+	if rawRuntime, ok := top["runtime"]; ok {
+		var runtime map[string]json.RawMessage
+		if json.Unmarshal(rawRuntime, &runtime) == nil && runtime != nil {
+			delete(runtime, "media")
+			encoded, err := json.Marshal(runtime)
+			if err != nil {
+				return nil, false
+			}
+			top["runtime"] = encoded
+		}
+	}
+	// encoding/json writes map keys sorted, so equal members encode equally.
+	view, err := json.Marshal(top)
+	return view, err == nil
 }

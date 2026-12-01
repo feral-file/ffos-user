@@ -256,3 +256,41 @@ type fakePresentationSource struct {
 func (f *fakePresentationSource) PresentationURL(context.Context) (string, error) {
 	return f.url, f.err
 }
+
+// lanHost (feral-file#3597 part D) comes from the wired source on both the
+// pulled reply and the push (both go through GetStatus), and is omitted when
+// unknown. Not parallel: the source is a package-level seam.
+func TestGetStatus_LANHost(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source func() string
+		want   string
+	}{
+		{"wired", func() string { return "192.168.1.20" }, `"lanHost":"192.168.1.20"`},
+		{"unknown", func() string { return "" }, ""},
+		{"unwired", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockOS := mocks.NewMockOS(ctrl)
+			mockExec := mocks.NewMockExec(ctrl)
+			nmcliCmd := mocks.NewMockExecCmd(ctrl)
+			pamCmd := mocks.NewMockExecCmd(ctrl)
+			expectDeviceStatusOSMocks(t, mockOS)
+			expectDeviceStatusExecMocks(t, mockExec, nmcliCmd, pamCmd)
+			status.SetLANHostSource(tc.source)
+			t.Cleanup(func() { status.SetLANHostSource(nil) })
+
+			ds := status.NewDeviceStatus(wrapper.NewJSON(), mockOS, mockExec, mocks.NewMockHTTPClient(ctrl), mocks.NewMockIO(ctrl), &fakePresentationSource{})
+			resp, err := ds.GetStatus(context.Background())
+			require.NoError(t, err)
+			body, err := json.Marshal(resp)
+			require.NoError(t, err)
+			if tc.want == "" {
+				assert.NotContains(t, string(body), "lanHost")
+			} else {
+				assert.Contains(t, string(body), tc.want)
+			}
+		})
+	}
+}

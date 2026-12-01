@@ -25,6 +25,7 @@ import (
 	constants "github.com/feral-file/ffos-user/components/feral-controld/constant"
 	"github.com/feral-file/ffos-user/components/feral-controld/contentpolicy"
 	"github.com/feral-file/ffos-user/components/feral-controld/control"
+	"github.com/feral-file/ffos-user/components/feral-controld/controlgate"
 	"github.com/feral-file/ffos-user/components/feral-controld/dbus"
 	"github.com/feral-file/ffos-user/components/feral-controld/ddc"
 	"github.com/feral-file/ffos-user/components/feral-controld/devicectl"
@@ -979,6 +980,9 @@ func initializeApp(
 
 	// DeviceStatus
 	deviceStatus := status.NewDeviceStatus(json, os, exec, httpClient, io, nativePlayer)
+	// lanHost in device status: the same address the claim QR carries, so a
+	// paired phone can reach the hub without mDNS (feral-file#3597 part D).
+	status.SetLANHostSource(controlgate.DefaultRouteIPv4)
 
 	// DDC panel
 	ddcPanel := ddc.New(exec, clock, logger)

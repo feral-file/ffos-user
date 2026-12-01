@@ -390,9 +390,10 @@ func NewPoller(
 	}
 }
 
-// computeStatusHash computes a fast MD5 hash of the status data for comparison
+// computeStatusHash computes a fast MD5 hash of the status data for comparison.
+// It hashes hashView(data), not the payload itself: see hashView.
 func (s *poller) computeStatusHash(data interface{}) (string, error) {
-	jsonData, err := json.Marshal(data)
+	jsonData, err := json.Marshal(hashView(data))
 	if err != nil {
 		return "", err
 	}
@@ -919,4 +920,32 @@ func ddcStatusNoDisplay() *ddc.DdcPanelStatus {
 
 func ddcStatusUnsupported() *ddc.DdcPanelStatus {
 	return &ddc.DdcPanelStatus{Errors: map[string]string{"panel": "display does not support DDC/CI"}}
+}
+
+// hashView is what the send-on-change hash compares for one notification
+// payload. A player status leaves out runtime.media, which the payload still
+// carries.
+//
+// Why (feral-file#3597 part E): the native host's media block holds sample
+// times and frame counters, so it differs on every 5 s poll and defeated the
+// hash, turning a send-on-change push into one full status (every item) per
+// poll. Each push occupies the relay v2 per-peer send slot that a command
+// reply also needs, which is what delayed the phone's replies. No controller
+// reads runtime (ff-app, ff-cli and the Play SDK ignore it), so a status
+// whose only change is media need not go out; the next real change carries
+// the current media with it. Anything that must still reach a controller on
+// its own must not live in runtime.media.
+//
+// LOCKSTEP: controlgate.RelayV2.Publish's snapshot dedupe compares the same
+// view (controlgate.playerStatusChangeView); change both together.
+func hashView(data interface{}) interface{} {
+	ps, ok := data.(*PlayerStatus)
+	if !ok || ps == nil || ps.Runtime == nil || ps.Runtime.Media == nil {
+		return data
+	}
+	runtime := *ps.Runtime
+	runtime.Media = nil
+	view := *ps
+	view.Runtime = &runtime
+	return &view
 }
