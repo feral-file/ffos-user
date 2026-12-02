@@ -452,7 +452,7 @@ extern "C" int ff_host(int argc, char** argv) {
         const auto duration = playback.state()["settings"].value("transitionMs", 650.0);
         const bool cage_outgoing=clients.contains(old.id) && clients.at(old.id)->direct();
         const bool retained=frames && frames->shown.texture && frames->shown.display_revision==old.display_revision;
-        if (duration > 0 && (cage_outgoing || retained) && !presentation.loading_cover()) {
+        if (duration > 0 && (cage_outgoing || retained)) {
           // SVG, GLB and software documents follow the old embedded-view
           // fade-through-background path. Only native media overlaps.
           const bool sequential = clients.contains(old.id) || clients.contains(commit);
@@ -472,7 +472,14 @@ extern "C" int ff_host(int argc, char** argv) {
         auto* outgoing = frames_for(transition->outgoing);
         if (!transition->started && !commit.empty() && configuration_ready &&
             (!transition->staged || stage_requested))
-          transition->started = now_ms;
+          // Under the loading cover there is nothing to fade from: start the
+          // fade at its end, so the next work follows the cover directly and
+          // the previous one never shows again (3.1.0 held the cover until
+          // the new work was up). Decided here and not by skipping the
+          // transition: `started` is kept until a frame is really submitted,
+          // while the cover flag drops on the first draw call, shown or not.
+          transition->started = presentation.loading_cover()
+                                    ? now_ms - int64_t(2 * transition->duration) : now_ms;
         const auto opacity = transition->started
                                  ? ff::artwork_fade(now_ms - *transition->started,
                                                     transition->duration, transition->sequential)

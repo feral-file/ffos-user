@@ -349,7 +349,12 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
   // pairing panels, the rejection notice and sleep all take precedence.
   const bool loading=playback.desired() && !overlay_panel && !playback.display_rejected() &&
                      playback.state()["sleeping"]==false &&
-                     ((!external && !artwork) || (!work_ready && awaiting_frame(*playback.desired())));
+                     ((!external && !artwork) ||
+                      (!work_ready && (awaiting_frame(*playback.desired()) ||
+                                       // Once up, the cover stays until this work is drawn, not
+                                       // merely until its first frame exists: the frames between
+                                       // would show the previous work again.
+                                       (loading_cover_ && loading_occurrence_==playback.desired()->id))));
   if(!loading)loading_occurrence_.clear();
   else if(loading_occurrence_!=playback.desired()->id){
     loading_occurrence_=playback.desired()->id;
