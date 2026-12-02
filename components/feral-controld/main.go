@@ -1253,7 +1253,7 @@ func initializeApp(
 	// rate/concurrency guards (see feral-file/ffos-user#208). Internal recovery
 	// must never be shed by external client traffic, so it bypasses the gate.
 	rawCmdHandler := commandrouter.New(executor, nativeCommands, dp1, poller, mintPairing, offlineCache, kioskReplay, playlistScheduler, json, logger)
-	wireNativeDefault(nativeCommands, rawCmdHandler)
+	wireNativeDefault(nativeCommands, rawCmdHandler, defaultPlaylistResolver(http.DefaultClient, nativeDisplayConfigURL, logger))
 	commandrouter.SetNativeControls(rawCmdHandler, nativePlayer)
 	blockUnratedCurated := config.Get().ContentPolicyTuning(logger).BlockUnratedCurated
 	policyStore, policyErr := contentpolicy.Open(constants.CONTENT_POLICY_FILE, blockUnratedCurated)
@@ -1675,6 +1675,11 @@ func initializeApp(
 	}
 	session.RegisterReconciler("status-force-refresh", statusForceRefreshReconciler(poller))
 	session.RegisterReconciler("pairing", nativePairingReconciler(mintPairing))
+	// After the host has restored its own saved playback: an idle claimed
+	// FF1 shows the default playlist instead of a black screen.
+	// nativeCommands.Default is wired by wireNativeDefault above.
+	session.RegisterReconciler("idle-default", nativeIdleDefaultReconciler(
+		nativeCommands.Default, func() bool { return state.ClaimSnapshot().Claimed }, logger))
 	// Guarded on kioskReplay, not on the refresher. This is not an
 	// optimization: ForceRefresh signals a full processPlayingPlaylist pass,
 	// which re-resolves the playlist over the network and re-sends
