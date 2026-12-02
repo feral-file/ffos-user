@@ -27,6 +27,11 @@ struct Occurrence {
   Json adjustment = Json::object();
   uint64_t display_revision = 1;
   bool autoplay_hold = false;
+  // Identity of `playlist` for reference-form snapshots: the SHA-256 of its
+  // compact JSON and that JSON's length. Set wherever `playlist` is assigned,
+  // so a snapshot never has to hash or serialize the document.
+  std::string playlist_digest = "";
+  size_t playlist_bytes = 0;
 };
 
 // Called only on the host event loop. The renderer consumes desired() and
@@ -37,7 +42,11 @@ class Playback {
   Json command(std::string_view method, const Json& params);
   void import_legacy(const Json& records);
   void system_boot(const std::string& id);
-  Json snapshot() const;
+  // With `references`, each playlist document is replaced by a reference
+  // (digest, id, item count, byte length); see protocol/README.md, version 2.
+  Json snapshot(bool references = false) const;
+  // The held document a reference-form snapshot named by `digest`, or null.
+  Json playlist_for(const std::string& digest) const;
   void tick(int64_t monotonic_ms, int64_t wall_time_ms);
   void committed(const std::string& occurrence);
   void frame_ready(const std::string& occurrence);
@@ -126,6 +135,12 @@ class Playback {
   unsigned recovery_attempt_ = 0;
   int64_t recovery_at_ = 0;
   std::string recovery_error_, recovery_occurrence_;
+  // Digests of the documents inside state_, kept in step with it by persist()
+  // (the only place state_ changes after construction). Empty when the slot
+  // holds no document.
+  struct DocumentIdentity { std::string digest; size_t bytes = 0; };
+  DocumentIdentity playlist_identity_, plan_identity_, schedule_identity_;
+  void index_documents(const Json& next, const Json* previous);
   int prepare_replace(Json& next,const Json& params);
   void clear_recovery();
   void persist(Json next);

@@ -29,6 +29,9 @@ type controlPlayer struct {
 func (p *controlPlayer) Snapshot(context.Context) (playerlink.Snapshot, error) {
 	return p.state, p.snapshotErr
 }
+func (p *controlPlayer) SnapshotWithPlaylists(ctx context.Context) (playerlink.Snapshot, error) {
+	return p.Snapshot(ctx)
+}
 func (p *controlPlayer) Call(_ context.Context, method string, params, result any, expected *playerlink.Preconditions) error {
 	p.calls++
 	if p.call != nil {

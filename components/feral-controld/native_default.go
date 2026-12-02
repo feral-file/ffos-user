@@ -21,10 +21,20 @@ func wireNativeDefault(player *playercontrol.Native, router commandrouter.Handle
 			if err != nil {
 				return nil, err
 			}
-			var playlist struct {
-				Items []json.RawMessage `json:"items"`
+			// Protocol version 2 reports the count in the reference; a
+			// version 1 player sends the document instead.
+			count := 0
+			if snapshot.PlaylistRef != nil {
+				count = snapshot.PlaylistRef.ItemCount
+			} else {
+				var playlist struct {
+					Items []json.RawMessage `json:"items"`
+				}
+				if json.Unmarshal(snapshot.Playlist, &playlist) == nil {
+					count = len(playlist.Items)
+				}
 			}
-			if json.Unmarshal(snapshot.Playlist, &playlist) == nil && len(playlist.Items) > 0 {
+			if count > 0 {
 				return map[string]any{"message": map[string]any{"ok": true, "outcome": "applied"}}, nil
 			}
 		}

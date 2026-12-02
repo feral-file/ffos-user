@@ -1,4 +1,5 @@
 #include "ff/protocol.hpp"
+#include <algorithm>
 
 namespace ff {
 std::string frame(const Json& value) {
@@ -23,16 +24,19 @@ Json Protocol::receive(Connection& connection, const Json& r) {
       fields(p, {"client", "versions"});
       auto client = string_field(p, "client", 64);
       require(p.contains("versions") && p["versions"].is_array() && !p["versions"].empty() && p["versions"].size() <= 16, "version_mismatch", "Supply supported protocol versions");
-      bool compatible = false;
+      // Select the highest version both sides support. A caller that lists
+      // only 1 (every released controld) gets exactly the version 1 protocol.
+      int selected = 0;
       for (const auto& v : p["versions"]) {
         require(v.is_number_integer() && v > 0 && v <= 65535, "version_mismatch", "Protocol versions must be positive integers");
-        compatible |= v == 1;
+        if (v == 1 || v == 2) selected = std::max(selected, v.get<int>());
       }
-      require(compatible, "version_mismatch", "No common protocol version");
+      require(selected != 0, "version_mismatch", "No common protocol version");
       connection.client = std::move(client);
       connection.negotiated = true;
-      result = {{"version", 1}, {"instance", playback_.instance()}, {"maxFrameBytes", max_frame}, {"receiptWindow", 1024},
-                {"capabilities", {"playback", "playback.update.v1", "presentation.v1", "settings", "overlays", "overlay.setup.v1", "history", "schedule", "input", "snapshots"}}, {"snapshot", playback_.snapshot()}};
+      connection.version = selected;
+      result = {{"version", selected}, {"instance", playback_.instance()}, {"maxFrameBytes", max_frame}, {"receiptWindow", 1024},
+                {"capabilities", {"playback", "playback.update.v1", "presentation.v1", "settings", "overlays", "overlay.setup.v1", "history", "schedule", "input", "snapshots"}}, {"snapshot", playback_.snapshot(connection.version >= 2)}};
       if (artwork_permissions_) result["capabilities"].push_back("artworkPermissions.v1");
       if (offline_capsules_) result["capabilities"].push_back("offlineCapsule.v1");
       if (clear_cache_) result["capabilities"].push_back("artworkCache.clear.v1");
@@ -40,7 +44,7 @@ Json Protocol::receive(Connection& connection, const Json& r) {
       require(connection.negotiated, "not_negotiated", "Send hello first");
       if (method == "artworkPermissions.get" || method == "artworkPermissions.set")
         require(artwork_permissions_, "unsupported", "This backend cannot enforce artwork permissions");
-      const bool query = method == "state.get" || method == "health.get" || method == "history.list" || method == "history.resolve" || method == "artworkPermissions.get" || method == "policy.get" || method == "state.subscribe";
+      const bool query = method == "state.get" || method == "health.get" || method == "history.list" || method == "history.resolve" || method == "artworkPermissions.get" || method == "policy.get" || method == "state.subscribe" || method == "playlist.get";
       require(r.contains("deadlineMs") && r["deadlineMs"].is_number_integer(), "invalid_params", "deadlineMs is required");
       auto deadline = r["deadlineMs"].get<int64_t>(); auto now = wall_ms();
       require(deadline >= now && deadline <= now + 30000, "deadline_exceeded", "Deadline expired or exceeds 30 seconds");
@@ -61,7 +65,21 @@ Json Protocol::receive(Connection& connection, const Json& r) {
       }
       if (method == "state.subscribe") {
         fields(p, {}); connection.subscribed = true; connection.last_event = playback_.revision();
-        result = {{"snapshot", playback_.snapshot()}, {"cursor", connection.last_event}};
+        result = {{"snapshot", playback_.snapshot(connection.version >= 2)}, {"cursor", connection.last_event}};
+      } else if (method == "state.get" || method == "health.get") {
+        // Answered here, not in Playback::command, because the form of a
+        // snapshot belongs to the connection that asked for it.
+        fields(p, {});
+        result = playback_.snapshot(connection.version >= 2);
+      } else if (method == "playlist.get") {
+        require(connection.version >= 2, "unsupported", "playlist.get requires protocol version 2");
+        fields(p, {"digest"});
+        const auto digest = string_field(p, "digest", 64);
+        auto document = playback_.playlist_for(digest);
+        // The document a reference named can be replaced before the caller
+        // asks for it. The caller reads a fresh snapshot and uses its digest.
+        require(!document.is_null(), "unknown_playlist", "No held playlist has this digest");
+        result = {{"digest", digest}, {"playlist", std::move(document)}};
       } else if (method == "artworkCache.clear") {
         fields(p, {});
         require(static_cast<bool>(clear_cache_), "unsupported", "This backend cannot clear artwork cache");
@@ -100,6 +118,6 @@ std::optional<Json> Protocol::event(Connection& connection) {
   auto prior = connection.last_event; connection.last_event = playback_.revision();
   // Every event is a complete snapshot. Coalescing can skip revisions without
   // losing state; consumers detect that via previous and never apply a delta.
-  return Json{{"v", 1}, {"event", "state"}, {"previous", prior}, {"cursor", connection.last_event}, {"snapshot", playback_.snapshot()}};
+  return Json{{"v", 1}, {"event", "state"}, {"previous", prior}, {"cursor", connection.last_event}, {"snapshot", playback_.snapshot(connection.version >= 2)}};
 }
 }

@@ -44,7 +44,8 @@ MediaClient::MediaClient(Playback& playback, Presentation& presentation, Occurre
       worker_(worker) {
   bundle_root_ = bundle_root;
   mixed_cache_ = cache_mode == "mixed";
-  auto engine = playback_.snapshot().value("engine", Json::object());
+  // Reference form: only the engine is read, so do not copy the playlists.
+  auto engine = playback_.snapshot(true).value("engine", Json::object());
   if (engine.is_object()) user_agent_ = engine.value("userAgent", "");
   const auto source = occurrence_.item.at("source").get<std::string>();
   const auto name = local_artwork_name(source);

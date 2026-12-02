@@ -18,6 +18,12 @@ current controld verifier on the development Mac.
 | Native validation and storage | `Playback::validate_playlist` caps each playlist at 1 MiB and 4,096 items. The 4 MiB SQLite state JSON limit also covers history, schedules and other durable state. The selected and presented occurrences retain separate playlist copies. |
 | Status | Hello, snapshot reads and state events include full current and presented playlists, and may also carry a scheduled playlist. Raising the write ceiling alone can still break reads and reconnect. |
 
+Since protocol version 2 (feral-file/feral-file#3597, step 1), a caller that
+negotiates it receives playlist references in hello, snapshot reads and state
+events, and fetches a document once with `playlist.get`. The "Status" row above
+describes version 1. The caps, the saved-state layout and the frame limit are
+unchanged by that step.
+
 An isolated core test submitted a 143,419-byte request with 4,097 items and
 received `At most 4096 items are allowed`. A separate 1,124,024-byte request with
 1,000 items received `Playlist exceeds 1 MiB`. Both were below the socket frame

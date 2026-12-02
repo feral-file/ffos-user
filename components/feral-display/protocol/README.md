@@ -36,7 +36,8 @@ results and structured errors without claiming JSON-RPC wire compatibility.
 The reply has `v`, the same string `id`, and either `result` or `error`.
 The hello result includes the selected `version`, random runtime `instance`,
 `maxFrameBytes`, bounded `receiptWindow`, capability names and a complete state
-snapshot. An incompatible version returns `version_mismatch`. Send hello before
+snapshot. The host selects the highest version in `versions` that it supports,
+1 or 2, and returns it as `version`; unknown numbers are skipped. An incompatible version returns `version_mismatch`. Send hello before
 other methods. `client` is a stable logical name used to namespace retry keys;
 it is not an authentication credential. Repeated hello is permitted for
 snapshot reconciliation on a persistent connection.
@@ -98,7 +99,7 @@ Current codes include `invalid_json`, `invalid_params`, `unknown_method`,
 `not_negotiated`, `version_mismatch`, `deadline_exceeded`, `stale_instance`,
 `stale_generation`, `stale_revision`, `stale_occurrence`, `idempotency_conflict`,
 `content_blocked`, `playlist_invalid`, `input_busy`, `input_blocked`,
-`unavailable`, `unsupported`, `no_artwork`, `storage_unavailable` and `storage_limit`.
+`unavailable`, `unsupported`, `no_artwork`, `unknown_playlist`, `storage_unavailable` and `storage_limit`.
 Unknown codes must be treated as failures, preserving the message for diagnostics.
 
 ## Duplicates, cancellation and limits
@@ -124,6 +125,42 @@ requests per client before returning to presentation. Handshake, incomplete
 frame and stalled output each have a five-second absolute monotonic deadline;
 trickling bytes cannot extend it. Idle negotiated peers may remain connected.
 
+## Version 2: playlist references
+
+Version 2 differs from version 1 in one way: a snapshot names its playlists
+instead of carrying them. It is negotiated per connection, and the envelope `v`
+stays 1 in both versions. A caller that lists only version 1 gets version 1
+unchanged.
+
+On a version 2 connection every snapshot (hello, `state.get`, `health.get`, the
+`state.subscribe` reply and each `state` event) replaces four documents:
+
+| Version 1 | Version 2 |
+|---|---|
+| `playlist` | `playlistRef` |
+| `presentedPlaylist` | `presentedPlaylistRef` |
+| `waitingSource.playlist` | `waitingSource.playlistRef` |
+| `schedule.playlist` | `schedule.playlistRef` |
+
+A reference is `null` where the document was `null`, otherwise
+`{"digest","id","itemCount","bytes"}`. `digest` is the lowercase hex SHA-256 of
+the document's compact JSON, `bytes` that JSON's length, `id` the playlist id or
+an empty string. The host computes a digest when a document is admitted,
+replaced or restored, never per snapshot. `selected.item` and `presented.item`
+are unchanged, so the current item is still in every snapshot.
+
+`playlist.get {digest}` returns `{digest,playlist}` for any document a current
+snapshot names. It is a read: no `instance`, `generation` or `key`. The
+`playlist` bytes hash to `digest`. A digest the host no longer holds is
+`unknown_playlist`: the document was replaced after the snapshot that named it,
+so read a fresh snapshot and use the digest found there. On a version 1
+connection `playlist.get` is `unsupported`.
+
+Why: a version 1 snapshot is sent to every subscriber on every revision, and a
+revision rises about once a second while media plays. With a 1 MiB playlist
+that was megabytes a second across the socket, re-parsed by a caller whose
+subscribers read no playlist (feral-file/feral-file#3597).
+
 ## Subscriptions and reconnect
 
 `state.subscribe {}` returns `{snapshot,cursor}`. Subsequent unsolicited events
@@ -140,6 +177,7 @@ replay promise.
 |---|---|
 | `state.get`, `health.get` | `{}`; full current state, including host and renderer health |
 | `state.subscribe` | `{}`; complete snapshot stream |
+| `playlist.get` | `{digest}`; version 2 only. The playlist document a snapshot named by reference |
 | `playback.replace` | `{playlist,index?,context?,playlistUrl?}`; validate/persist a new cast before selection. Context defaults to curated; no allowed item rejects and retains the current cast; an empty list clears it. |
 | `playback.update` | `{items,context?,retireBlockedCurrent?}`; source refresh of the current cast; requires `playback.update.v1`. Receipt includes `updateId`; see refresh semantics below. |
 | `playback.select` | `{index}`; select an allowed item as a new occurrence |

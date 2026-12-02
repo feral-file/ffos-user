@@ -1,4 +1,5 @@
 #include "ff/playback.hpp"
+#include "ff/sha256.hpp"
 #include <algorithm>
 #include <numeric>
 #include <random>
@@ -142,10 +143,15 @@ Json Playback::update_playlist(const Json& p,const Json& plan) {
     exhausted_items_.clear();
   }
   if(retire_presented||p.value("retireBlockedCurrent",false)){release_input();presented_.reset();}
+  // Hashed once here, not per occurrence: a refresh is rare, a snapshot is not.
+  const auto refreshed_text=playlist.dump();
+  const auto refreshed_digest=sha256_hex(refreshed_text);const auto refreshed_bytes=refreshed_text.size();
   auto amend=[&](Occurrence& o){
     int mapped=match_slot(o.playlist["items"],o.index,items);
     if(mapped<0)return;
     o.index=mapped;o.item=items[mapped];o.playlist=playlist;o.generation=generation_;o.context=context;
+    // The occurrence now holds the refreshed document; its identity follows.
+    o.playlist_digest=refreshed_digest;o.playlist_bytes=refreshed_bytes;
     refresh_display(o);
   };
   if(!defer){

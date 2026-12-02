@@ -3,6 +3,7 @@
 #include "ff/input.hpp"
 #include "ff/overlay.hpp"
 #include "ff/display.hpp"
+#include "ff/sha256.hpp"
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -131,6 +132,8 @@ Playback::Playback(Store& store) : store_(store), state_(store.load()) {
   // snapshots without resetting any saved value or requiring an eager write.
   auto settings = expected["settings"]; settings.update(state_["settings"]); state_["settings"] = std::move(settings);
   global_policy_ = store_.load_global_policy(state_);
+  // Before select(): a restored occurrence copies the playlist's identity.
+  index_documents(state_, nullptr);
   if (!state_["stopped"].get<bool>() && !state_["sleeping"].get<bool>()) select();
 }
 void Playback::validate_state() const {
@@ -187,7 +190,85 @@ void Playback::persist(Json next) {
     storage_error_=error.what();storage_retry_at_=now_+5000;++revision_;
     throw;
   }
+  index_documents(next, &state_);
   state_=std::move(next);storage_error_.clear();storage_retry_at_=0;++revision_;
+}
+namespace {
+// The three places state holds a whole playlist that a snapshot reports.
+const Json* state_playlist(const Json& state) {
+  return state.contains("playlist") && state["playlist"].is_object() ? &state["playlist"] : nullptr;
+}
+const Json* plan_playlist(const Json& state) {
+  if (!state.contains("cohortPlan") || !state["cohortPlan"].is_object()) return nullptr;
+  const auto& plan = state["cohortPlan"];
+  return plan.contains("playlist") && plan["playlist"].is_object() ? &plan["playlist"] : nullptr;
+}
+const Json* schedule_playlist(const Json& state) {
+  if (!state.contains("schedule") || !state["schedule"].is_object()) return nullptr;
+  const auto& schedule = state["schedule"];
+  return schedule.contains("playlist") && schedule["playlist"].is_object() ? &schedule["playlist"] : nullptr;
+}
+Json playlist_reference(const Json& document, const std::string& digest, size_t bytes) {
+  if (!document.is_object()) return nullptr;
+  const auto id = document.contains("id") && document["id"].is_string() ? document["id"].get<std::string>() : std::string();
+  const size_t items = document.contains("items") && document["items"].is_array() ? document["items"].size() : 0;
+  return {{"digest", digest}, {"id", id}, {"itemCount", items}, {"bytes", bytes}};
+}
+}
+// Equal JSON values with equal serialization. nlohmann's operator== is not
+// that: it equates 60 with 60.0 and 0.0 with -0.0, whose dump() differs, so a
+// cast that changed only a number's form would keep the old digest while
+// playlist.get returned new bytes (feral-file/feral-file#3597 review). This
+// requires the same value type at every node and compares floats by their
+// sign as well. Integer kinds count as different too: a needless rehash is
+// harmless, a missed one is not.
+static bool same_serialization(const Json& a, const Json& b) {
+  if (a.type() != b.type()) return false;
+  switch (a.type()) {
+    case Json::value_t::object: {
+      if (a.size() != b.size()) return false;
+      for (auto it = a.begin(), jt = b.begin(); it != a.end(); ++it, ++jt)
+        if (it.key() != jt.key() || !same_serialization(*it, *jt)) return false;
+      return true;
+    }
+    case Json::value_t::array: {
+      if (a.size() != b.size()) return false;
+      for (size_t i = 0; i < a.size(); ++i)
+        if (!same_serialization(a[i], b[i])) return false;
+      return true;
+    }
+    case Json::value_t::number_float: {
+      const auto x = a.get<double>(), y = b.get<double>();
+      return x == y && std::signbit(x) == std::signbit(y);
+    }
+    default:
+      return a == b;
+  }
+}
+// Recompute a slot's digest only when its document changed. The comparison
+// walks the document once; hashing would serialize it as well, and most state
+// changes (index, pause, modes) leave every document untouched.
+void Playback::index_documents(const Json& next, const Json* previous) {
+  const auto index = [&](const Json* (*slot)(const Json&), DocumentIdentity& identity) {
+    const Json* document = slot(next);
+    if (!document) { identity = {}; return; }
+    const Json* before = previous ? slot(*previous) : nullptr;
+    if (before && !identity.digest.empty() && same_serialization(*before, *document)) return;
+    const auto text = document->dump();
+    identity = {sha256_hex(text), text.size()};
+  };
+  index(state_playlist, playlist_identity_);
+  index(plan_playlist, plan_identity_);
+  index(schedule_playlist, schedule_identity_);
+}
+Json Playback::playlist_for(const std::string& digest) const {
+  if (digest.empty()) return nullptr;
+  if (digest == playlist_identity_.digest) return *state_playlist(state_);
+  if (presented_ && digest == presented_->playlist_digest) return presented_->playlist;
+  if (selected_ && digest == selected_->playlist_digest) return selected_->playlist;
+  if (digest == plan_identity_.digest) return *plan_playlist(state_);
+  if (digest == schedule_identity_.digest) return *schedule_playlist(state_);
+  return nullptr;
 }
 bool Playback::allowed(const Json& item, const Json& s) const {
   if (s["policy"].value("showMatureContent", false) || (s["context"] == "personal" && !s["policy"].value("strictPersonal", false))) return true;
@@ -274,6 +355,8 @@ void Playback::select(bool recovering,bool skipping_failure) {
   selected_ = Occurrence{uuid(), item, resolve_display(state_["settings"], defaults, item), index, generation_, "loading", "", false,
     defaults,state_["context"].get<std::string>(),state_["playlist"].value("title",""),state_["playlist"].value("curator",""),
     state_["playlist"],state_.value("playlistUrl", ""),cast_id_};
+  selected_->playlist_digest = playlist_identity_.digest;
+  selected_->playlist_bytes = playlist_identity_.bytes;
   selected_->autoplay_hold = recovering ? previous_autoplay_hold :
       !global_policy_.at("autoplay").get<bool>() || !selected_->display.value("autoplay", true);
   selected_at_ = now_;
@@ -426,6 +509,8 @@ void Playback::system_boot(const std::string& id){
 
 Json Playback::command(std::string_view method, const Json& p) {
   require(p.is_object(), "invalid_params", "params must be an object");
+  // On the socket Protocol answers these itself, in the connection's form
+  // (protocol version 1 or 2). This path serves in-process callers only.
   if (method == "state.get" || method == "health.get") { fields(p, {}); return snapshot(); }
   if (method == "history.list") { fields(p, {}); return {{"records", state_["history"]}, {"incomplete", state_["historyIncomplete"]}, {"activeOccurrence", presented_ ? Json(presented_->id) : Json(nullptr)}}; }
   if (method == "history.resolve") {
@@ -741,13 +826,27 @@ Json Playback::overlay() const {
   return overlay_;
 }
 
-Json Playback::snapshot() const {
+Json Playback::snapshot(bool references) const {
   Json waiting_source = nullptr;
   if (!selected_ && !presented_ && state_.contains("cohortPlan") && !state_["cohortPlan"].is_null()) {
     const auto& plan = state_["cohortPlan"];
-    waiting_source = {{"playlist",plan["playlist"]},{"playlistUrl",plan["playlistUrl"]},{"context",plan["context"]}};
+    waiting_source = {{"playlistUrl",plan["playlistUrl"]},{"context",plan["context"]}};
+    if (references) waiting_source["playlistRef"] = playlist_reference(plan["playlist"], plan_identity_.digest, plan_identity_.bytes);
+    else waiting_source["playlist"] = plan["playlist"];
   }
-  return {{"waitingSource",std::move(waiting_source)},{"instance", instance_}, {"generation", generation_}, {"revision", revision_}, {"protection",{{"thermal",thermal_hold_},{"serviceFailure",service_failure_}}},
+  // The documents are added last, in one form or the other, so the reference
+  // form never copies a document only to discard it.
+  const auto& stored_schedule = state_["schedule"];
+  Json schedule = nullptr;
+  if (references && stored_schedule.is_object() && stored_schedule.contains("playlist")) {
+    schedule = Json::object();
+    for (auto it = stored_schedule.begin(); it != stored_schedule.end(); ++it)
+      if (it.key() != "playlist") schedule[it.key()] = it.value();
+    schedule["playlistRef"] = playlist_reference(stored_schedule["playlist"], schedule_identity_.digest, schedule_identity_.bytes);
+  } else {
+    schedule = stored_schedule;
+  }
+  Json snapshot = {{"waitingSource",std::move(waiting_source)},{"instance", instance_}, {"generation", generation_}, {"revision", revision_}, {"protection",{{"thermal",thermal_hold_},{"serviceFailure",service_failure_}}},
           {"host", "responsive"}, {"engine",engine_status_}, {"notice",runtime_notice()}, {"renderer", selected_ ? selected_->stage : "absent"},
           {"storage", {{"health",storage_error_.empty()?"available":"write_failed"},{"error",storage_error_}}},
           {"presentationFailure",presentation_failure_},
@@ -758,17 +857,25 @@ Json Playback::snapshot() const {
             {"retryDelayMs",recovery_at_?1000<<recovery_attempt_:0}}},
           {"selected", occurrence_json(selected_)}, {"presented", occurrence_json(presented_)},
           {"presentedOwnsCast", presented_ && presented_->cast_id == cast_id_},
-          {"presentedPlaylist", presented_ ? presented_->playlist : Json(nullptr)},
           {"presentedPlaylistUrl", presented_ ? presented_->playlist_url : ""},
           {"stopped", state_["stopped"]}, {"sleeping", state_["sleeping"]}, {"paused", state_["paused"]},
-          {"playlist", state_["playlist"]}, {"playlistUrl", state_.value("playlistUrl", "")},
+          {"playlistUrl", state_.value("playlistUrl", "")},
           {"artworkPermissions", global_policy_},
           {"loop", state_["loop"]}, {"shuffle", state_["shuffle"]}, {"settings", state_["settings"]},
           {"context", state_["context"]}, {"overlay", overlay()}, {"online", online_}, {"connectivityKnown",connectivity_known_}, {"media",media_status_}, {"mediaPaused",media_paused()},
-          {"schedule",state_["schedule"]},{"scheduleOutcome",state_.value("scheduleOutcome",Json(nullptr))},
+          {"schedule",std::move(schedule)},{"scheduleOutcome",state_.value("scheduleOutcome",Json(nullptr))},
           {"pendingUpdate",state_.value("pendingUpdate",Json(nullptr)).is_null()?Json(nullptr):Json{
             {"id",state_["pendingUpdate"]["id"]},{"itemCount",state_["pendingUpdate"]["playlist"]["items"].size()}}},
           {"updateOutcome",state_.value("updateOutcome",Json(nullptr))}};
+  if (references) {
+    snapshot["playlistRef"] = playlist_reference(state_["playlist"], playlist_identity_.digest, playlist_identity_.bytes);
+    snapshot["presentedPlaylistRef"] = presented_
+        ? playlist_reference(presented_->playlist, presented_->playlist_digest, presented_->playlist_bytes) : Json(nullptr);
+  } else {
+    snapshot["playlist"] = state_["playlist"];
+    snapshot["presentedPlaylist"] = presented_ ? presented_->playlist : Json(nullptr);
+  }
+  return snapshot;
 }
 void Playback::runtime_notice(const std::string& id,const std::string& message){
  if(!selected_||selected_->id!=id)return;

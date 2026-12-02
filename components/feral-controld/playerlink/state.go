@@ -3,6 +3,7 @@ package playerlink
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 )
@@ -18,26 +19,43 @@ type RuntimeNotice struct {
 
 type WaitingSource struct {
 	Playlist    json.RawMessage `json:"playlist"`
+	PlaylistRef *PlaylistRef    `json:"playlistRef,omitempty"`
 	PlaylistURL string          `json:"playlistUrl"`
 	Context     string          `json:"context"`
 }
 
+// PlaylistRef names a playlist document the player holds, in place of the
+// document itself (protocol version 2). Digest is the lowercase hex SHA-256
+// of the document's compact JSON, the bytes `playlist.get` returns.
+type PlaylistRef struct {
+	Digest    string `json:"digest"`
+	ID        string `json:"id"`
+	ItemCount int    `json:"itemCount"`
+	Bytes     int    `json:"bytes"`
+}
+
 type Snapshot struct {
-	WaitingSource        *WaitingSource       `json:"waitingSource,omitempty"`
-	PresentedOwnsCast    *bool                `json:"presentedOwnsCast,omitempty"`
-	Notice               *RuntimeNotice       `json:"notice,omitempty"`
-	Engine               json.RawMessage      `json:"engine,omitempty"`
-	Instance             string               `json:"instance"`
-	Generation           uint64               `json:"generation"`
-	Revision             uint64               `json:"revision"`
-	Host                 string               `json:"host"`
-	Renderer             string               `json:"renderer"`
-	Selected             *Occurrence          `json:"selected"`
-	Presented            *Occurrence          `json:"presented"`
-	Composition          *Composition         `json:"composition"`
+	WaitingSource     *WaitingSource  `json:"waitingSource,omitempty"`
+	PresentedOwnsCast *bool           `json:"presentedOwnsCast,omitempty"`
+	Notice            *RuntimeNotice  `json:"notice,omitempty"`
+	Engine            json.RawMessage `json:"engine,omitempty"`
+	Instance          string          `json:"instance"`
+	Generation        uint64          `json:"generation"`
+	Revision          uint64          `json:"revision"`
+	Host              string          `json:"host"`
+	Renderer          string          `json:"renderer"`
+	Selected          *Occurrence     `json:"selected"`
+	Presented         *Occurrence     `json:"presented"`
+	Composition       *Composition    `json:"composition"`
+	// On a version 2 connection the player sends the *Ref fields and no
+	// documents. Client.Snapshot returns them as sent; SnapshotWithPlaylists
+	// also fills the documents from a cache, so its readers see the same bytes
+	// on either version. Watch deliveries are left as sent.
 	Playlist             json.RawMessage      `json:"playlist"`
+	PlaylistRef          *PlaylistRef         `json:"playlistRef,omitempty"`
 	PlaylistURL          string               `json:"playlistUrl"`
 	PresentedPlaylist    json.RawMessage      `json:"presentedPlaylist"`
+	PresentedPlaylistRef *PlaylistRef         `json:"presentedPlaylistRef,omitempty"`
 	PresentedPlaylistURL string               `json:"presentedPlaylistUrl"`
 	Context              string               `json:"context"`
 	Stopped              bool                 `json:"stopped"`
@@ -171,6 +189,11 @@ type Receipt struct {
 	AcceptedCompositionRevision *uint64 `json:"acceptedCompositionRevision,omitempty"`
 }
 
+// Snapshot reads host state. On protocol version 2 its playlists are
+// references only (PlaylistRef and siblings) and the document fields are
+// empty; on version 1 the documents are present. Fences, readiness, input and
+// controls use it: they never read a playlist, and they must not depend on a
+// document fetch succeeding (feral-file/feral-file#3597 review).
 func (c *Client) Snapshot(ctx context.Context) (Snapshot, error) {
 	var state Snapshot
 	if err := c.Call(ctx, "state.get", nil, &state, nil); err != nil {
@@ -180,6 +203,30 @@ func (c *Client) Snapshot(ctx context.Context) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	return state, nil
+}
+
+// SnapshotWithPlaylists reads host state with every playlist document filled
+// in, on either protocol version. Only readers of a playlist call it: the
+// status poller and checkStatus.
+func (c *Client) SnapshotWithPlaylists(ctx context.Context) (Snapshot, error) {
+	// A reference can name a document the player replaced between the
+	// snapshot and the fetch. One fresh snapshot is enough: its references
+	// name what the player holds now.
+	for attempt := 0; ; attempt++ {
+		state, err := c.Snapshot(ctx)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		err = c.resolveDocuments(ctx, &state)
+		if err == nil {
+			return state, nil
+		}
+		var remote *RemoteError
+		if attempt == 0 && errors.As(err, &remote) && remote.Code == "unknown_playlist" {
+			continue
+		}
+		return Snapshot{}, err
+	}
 }
 
 // Validate rejects identity contradictions before they can authorize an input
@@ -199,7 +246,9 @@ func (s Snapshot) Validate() error {
 	// A deferred source refresh advances the command fence while the retained
 	// selection still belongs to its earlier admitted document. Its generation
 	// must never be replaced by the host's when attaching verification results.
-	if s.Presented != nil && (s.Presented.Stage != "presented" || !s.Presented.NavigationCommitted || len(s.PresentedPlaylist) == 0 || string(s.PresentedPlaylist) == "null") {
+	presentedDocument := len(s.PresentedPlaylist) != 0 && string(s.PresentedPlaylist) != "null"
+	presentedReference := s.PresentedPlaylistRef != nil && validDigest(s.PresentedPlaylistRef.Digest)
+	if s.Presented != nil && (s.Presented.Stage != "presented" || !s.Presented.NavigationCommitted || (!presentedDocument && !presentedReference)) {
 		return fmt.Errorf("native player returned incomplete presentation state")
 	}
 	if s.Composition != nil && (s.Presented == nil || s.Composition.Occurrence != s.Presented.ID || s.Composition.Revision == 0 || s.Composition.DisplayRevision == 0 || s.Composition.DisplayRevision > s.Presented.DisplayRevision) {
