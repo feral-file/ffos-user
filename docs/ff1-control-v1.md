@@ -1266,7 +1266,7 @@ unless `control.features` lists `"player_status_summary"` (§11).
 **Members in both forms.** Released apps ignore them.
 
 ```json
-"playlistSummary": {"id":"<playlist id or empty>","itemCount":1728,"itemsDigest":"<43 chars>","healthRevision":17},
+"playlistSummary": {"id":"<playlist id or empty>","itemCount":1728,"itemsDigest":"<43 chars>","itemIdsDigest":"<43 chars>","healthRevision":17},
 "currentItem": { …the item at index, same shape as an entry of items, source "" … },
 "currentItemHealth": { …that item's mediaHealth entry, when present… }
 ```
@@ -1280,7 +1280,16 @@ unless `control.features` lists `"player_status_summary"` (§11).
   status blanks it. A controller computes the same value from the document
   it sent; equal digests mean the same list in the same order. A list the
   device filtered, expanded or reordered (content policy, series expansion)
-  has another digest. Vectors:
+  has another digest. It keys `getPlaylistItems`.
+- `itemIdsDigest` identifies the same works in the same order, ignoring a
+  source that changed under a stable id: the same encoding over, for each
+  item in order, `i:<id>` LF when its id, trimmed, is not empty, and
+  `s:<source>` LF otherwise. A signed source URL can rotate its token
+  between pushes (a playlist refresh re-fetches the same works), which
+  changes `itemsDigest` but not this. Use it to decide "still the list I am
+  showing" (keep a queued work jump, keep the rows); use `itemsDigest` to
+  fetch pages.
+- Vectors for both:
   `components/feral-controld/status/testdata/items-digest-vectors.json`.
 - `healthRevision` changes whenever any item's media health (or the list)
   changes, so a controller knows to re-read the pages it shows. Compare it
@@ -1321,9 +1330,9 @@ left out; every other member is unchanged.
 
 ```json
 {"itemsDigest":"…","offset":0,"limit":100,"form":"items"}
-→ {"ok":true,"itemsDigest":"…","itemCount":1728,"offset":0,"items":[…],"mediaHealth":[…],"healthRevision":17}
+→ {"ok":true,"itemsDigest":"…","itemIdsDigest":"…","itemCount":1728,"offset":0,"items":[…],"mediaHealth":[…],"healthRevision":17}
 {"itemsDigest":"…","offset":0,"limit":5000,"form":"ids"}
-→ {"ok":true,"itemsDigest":"…","itemCount":1728,"offset":0,"ids":["<id>",null,…]}
+→ {"ok":true,"itemsDigest":"…","itemIdsDigest":"…","itemCount":1728,"offset":0,"ids":["<id>",null,…]}
 ```
 
 - `itemsDigest` is required; `offset` (default 0), `limit` and `form`
@@ -1337,9 +1346,12 @@ left out; every other member is unchanged.
   `offset + len`. An `offset` past the end returns an empty page whose
   `offset` is clamped to `itemCount`.
 - A digest that is not the current list's:
-  `{"ok":false,"error":"stale_playlist","itemsDigest":"<current>","itemCount":…}`
-  (`null` and `0` when nothing is playing). Drop the pages and start again
-  from the new digest.
+  `{"ok":false,"error":"stale_playlist","itemsDigest":"<current>","itemIdsDigest":"<current>","itemCount":…}`
+  (`null`, `null` and `0` when nothing is playing). Start again from the new
+  `itemsDigest`. When the new `itemIdsDigest` equals the one the pages were
+  read under, the works and their order are unchanged (only sources
+  rotated): the rows a controller already shows stay valid while it
+  re-reads them.
 
 **When the full form cannot be sent.** Applied per sealed copy, against
 what one 4 MiB message (relay v2's cap, in the device and in every client)

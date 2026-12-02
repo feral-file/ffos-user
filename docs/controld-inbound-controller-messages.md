@@ -3737,8 +3737,8 @@ and 1–5000 for `ids`, defaulting to the maximum. Anything else is
 dedupes this query tier command on type + arguments.
 
 ```json
-{ "ok": true, "itemsDigest": "…", "itemCount": 1728, "offset": 0,
-  "items": [ … ], "mediaHealth": [ … ], "healthRevision": 17 }
+{ "ok": true, "itemsDigest": "…", "itemIdsDigest": "…", "itemCount": 1728,
+  "offset": 0, "items": [ … ], "mediaHealth": [ … ], "healthRevision": 17 }
 ```
 
 `items` entries have `source` blanked, like `player_status`; a page holds at
@@ -3754,8 +3754,11 @@ Neither command is served while a factory reset is staged (unlike
 playlist.
 
 A digest that is not the current list's is
-`{"ok": false, "error": "stale_playlist", "itemsDigest": "<current>", "itemCount": n}`
-(`null` and `0` when nothing is playing): drop the pages and start again.
+`{"ok": false, "error": "stale_playlist", "itemsDigest": "<current>", "itemIdsDigest": "<current>", "itemCount": n}`
+(`null`, `null` and `0` when nothing is playing): start again from the new
+`itemsDigest`. An unchanged `itemIdsDigest` means the same works in the same
+order with rotated sources, so rows already shown stay valid while they are
+re-read (spec §9.1).
 
 ## Response Shape Recommendation for New Inbound Commands
 

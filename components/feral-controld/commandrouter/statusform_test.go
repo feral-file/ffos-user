@@ -128,6 +128,7 @@ func TestGetPlaylistItems(t *testing.T) {
 		got := get(map[string]any{"itemsDigest": digest})
 		assert.Equal(t, true, got["ok"])
 		assert.Equal(t, digest, got["itemsDigest"])
+		assert.Equal(t, status.ItemIdsDigest(*ps.Items), got["itemIdsDigest"])
 		assert.Equal(t, float64(250), got["itemCount"])
 		assert.Equal(t, float64(0), got["offset"])
 		items := got["items"].([]any)
@@ -170,7 +171,7 @@ func TestGetPlaylistItems(t *testing.T) {
 	t.Run("stale digest", func(t *testing.T) {
 		other := strings.Repeat("A", 43)
 		got := get(map[string]any{"itemsDigest": other})
-		assert.Equal(t, map[string]any{"ok": false, "error": "stale_playlist", "itemsDigest": digest, "itemCount": float64(250)}, got)
+		assert.Equal(t, map[string]any{"ok": false, "error": "stale_playlist", "itemsDigest": digest, "itemIdsDigest": status.ItemIdsDigest(*ps.Items), "itemCount": float64(250)}, got)
 	})
 	t.Run("invalid requests", func(t *testing.T) {
 		for name, args := range map[string]map[string]any{
@@ -210,7 +211,7 @@ func TestGetPlaylistItems_NothingPlaying(t *testing.T) {
 	ts.mockStatusPoller.EXPECT().FetchPlayerStatus(gomock.Any()).Return(&status.PlayerStatus{Ok: true}, nil)
 	result, err := ts.handler.Process(ts.ctx, commands.Command{Type: commands.CMD_GET_PLAYLIST_ITEMS, Arguments: map[string]any{"itemsDigest": strings.Repeat("A", 43)}})
 	require.NoError(t, err)
-	assert.Equal(t, map[string]any{"ok": false, "error": "stale_playlist", "itemsDigest": nil, "itemCount": float64(0)}, replyMap(t, result))
+	assert.Equal(t, map[string]any{"ok": false, "error": "stale_playlist", "itemsDigest": nil, "itemIdsDigest": nil, "itemCount": float64(0)}, replyMap(t, result))
 }
 
 func summaryTestSnapshot(items string) playerlink.Snapshot {
@@ -244,8 +245,8 @@ func TestCheckStatus_SummaryMembersAndForm(t *testing.T) {
 	require.NotNil(t, full.Playlist)
 	assert.Equal(t, "https://o/b", (*full.Items)[1].Source, "checkStatus keeps its sources (ff-cli download --displayed reads them)")
 	require.NotNil(t, full.PlaylistSummary)
-	wantDigest := status.ItemsDigest([]dp1playlist.PlaylistItem{{ID: "a", Source: "https://o/a"}, {ID: "b", Source: "https://o/b"}})
-	assert.Equal(t, status.PlaylistSummary{ID: "pl", ItemCount: 2, ItemsDigest: wantDigest}, *full.PlaylistSummary)
+	sent := []dp1playlist.PlaylistItem{{ID: "a", Source: "https://o/a"}, {ID: "b", Source: "https://o/b"}}
+	assert.Equal(t, status.PlaylistSummary{ID: "pl", ItemCount: 2, ItemsDigest: status.ItemsDigest(sent), ItemIdsDigest: status.ItemIdsDigest(sent)}, *full.PlaylistSummary)
 	require.NotNil(t, full.CurrentItem)
 	assert.Equal(t, "b", full.CurrentItem.ID)
 	assert.Empty(t, full.CurrentItem.Source)
