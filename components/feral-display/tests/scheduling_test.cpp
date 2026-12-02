@@ -32,6 +32,59 @@ int main(){
       check(p.desired() && p.desired()->index==0,"Subsequent boot uses saved boot playlist");
     }
     {
+      // ff-player R7 (3.1.0): items stay in document order, index counts playOrder slots.
+      const auto db=(directory/"migrate-r7.sqlite").string();
+      ff::Json three={{"items",{{{"source","https://example.org/a"},{"duration",1}},
+                                {{"source","https://example.org/b"},{"duration",1}},
+                                {{"source","https://example.org/c"},{"duration",1}}}}};
+      {
+        ff::Store store(db); ff::Playback p(store);
+        p.import_legacy({{"contentPolicy",nullptr},{"boot_playlist",nullptr},
+                         {"castInfo",{{"playlist",three},{"index",1},{"shuffle",true},
+                                      {"playOrder",{2,0,1}}}}});
+      }
+      ff::Store store(db); ff::Playback p(store); p.system_boot("first-native-boot");
+      check(p.desired() && p.desired()->index==0,"A playOrder slot resumes the work it named");
+      check(p.state()["shuffle"] && p.state()["order"]==ff::Json::array({2,0,1}),"Migrated playOrder keeps its sequence");
+    }
+    {
+      const auto db=(directory/"migrate-bad-order.sqlite").string();
+      ff::Store store(db); ff::Playback p(store);
+      p.import_legacy({{"contentPolicy",nullptr},{"boot_playlist",nullptr},
+                       {"castInfo",{{"playlist",playlist()},{"index",1},{"shuffle",true},{"playOrder",{1,1}}}}});
+      check(p.desired() && p.desired()->index==1 && p.state()["order"]==ff::Json::array({0,1}),
+            "A malformed playOrder is ignored, never persisted");
+    }
+    {
+      // A rejected cast or schedule must not fail the OTA hop: the updater
+      // would return to the old root and retry the same records every night.
+      const auto db=(directory/"migrate-blocked.sqlite").string();
+      ff::Store store(db); ff::Playback p(store);
+      p.import_legacy({{"contentPolicy",nullptr},{"boot_playlist",playlist()},
+                       {"castInfo",{{"playlist",playlist("mature")},{"index",0}}},
+                       {"dp1_scheduled_tasks",{{"atMs",5000}}}});
+      check(p.desired() && p.state()["playlist"]["items"][0]["contentRating"]=="general" && p.state()["schedule"].is_null(),
+            "A blocked cast falls back to the boot playlist and a broken schedule is dropped");
+      const auto idle_db=(directory/"migrate-blocked-idle.sqlite").string();
+      ff::Store idle_store(idle_db); ff::Playback idle(idle_store);
+      idle.import_legacy({{"contentPolicy",nullptr},{"boot_playlist",nullptr},
+                          {"castInfo",{{"playlist",playlist("mature")}}}});
+      check(!idle.desired() && idle.state()["playlist"].is_null(),"Without a boot playlist a blocked cast idles");
+      // The display-at-boot record is the user's own cast and is validated
+      // the same way; a rejected one must not fail the hop either.
+      const auto boot_db=(directory/"migrate-blocked-boot.sqlite").string();
+      ff::Store boot_store(boot_db); ff::Playback blocked_boot(boot_store);
+      blocked_boot.import_legacy({{"contentPolicy",nullptr},{"boot_playlist",playlist("mature")},{"castInfo",nullptr}});
+      check(!blocked_boot.desired() && blocked_boot.state()["playlist"].is_null(),"A boot playlist blocked by policy idles");
+      const auto bad_db=(directory/"migrate-invalid-boot.sqlite").string();
+      ff::Store bad_store(bad_db); ff::Playback bad_boot(bad_store);
+      bad_boot.import_legacy({{"contentPolicy",nullptr},
+                              {"boot_playlist",{{"items",{{{"source","gopher://example.org/a"},{"duration",1}}}}}},
+                              {"castInfo",{{"playlist",playlist()},{"index",1}}}});
+      check(bad_boot.desired() && bad_boot.desired()->index==1 && bad_boot.state()["boot"].is_null(),
+            "An invalid boot playlist is dropped and the saved cast still imports");
+    }
+    {
       ff::Store store(path);ff::Playback p(store);p.tick(1000,1000);
       p.command("playback.replace",{{"playlist",playlist()}});auto id=p.desired()->id;p.committed(id);p.presented(id);
       p.packaged_engine({{"identity", "packaged"}});

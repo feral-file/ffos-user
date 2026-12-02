@@ -58,6 +58,17 @@ type Snapshot struct {
 	UpdateOutcome        *UpdateOutcome       `json:"updateOutcome"`
 }
 
+// PlaylistItemCount is the number of items in the selected playlist.
+func (s Snapshot) PlaylistItemCount() int {
+	var playlist struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	if json.Unmarshal(s.Playlist, &playlist) != nil {
+		return 0
+	}
+	return len(playlist.Items)
+}
+
 // PendingUpdate identifies a durable source refresh waiting for a slot boundary.
 // Its item count describes the replacement, not the currently presented list.
 type PendingUpdate struct {

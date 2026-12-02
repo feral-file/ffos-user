@@ -19,6 +19,46 @@ manual component/player package builds, pacman repo push) and may dispatch a
 explicit user confirmation (AGENTS.md "Release guardrail: ISO image builds",
 enforced by `scripts/agent-iso-build-guard.sh`).
 
+## 3.2.0 — full-image Production release request
+
+The Production run of the release above, after `staging` is promoted to
+`release` in both repositories. The release operator dispatches
+`feral-file/ffos` workflow `build-image-to-cf.yml` on `release`. No agent
+dispatches it.
+
+| Input | Value |
+| --- | --- |
+| version | 3.2.0, or the version of the last benched Staging image if fixes required a rebuild |
+| environment | Production |
+| ffos_user_ref | the `release` SHA after promotion, recorded here once known (not the `develop` default) |
+| pacman_snapshot | 2026/07/13 |
+| dev_iso | false |
+| update_min_version | false |
+| update_required_version | false |
+| update_recovery_version | false |
+
+- **Update flags.** `update_min_version` defaults to `true` in the form. Left
+  at the default, it raises `min_runtime_version` to this release, and the
+  pre-claim OTA gate then sends every unclaimed 3.0.x/3.1.x device through
+  the native migration at once. Keep all three `false` so the existing
+  thresholds stay. Raise one only in a separate, deliberate run.
+- **Before dispatch.** Confirm the current Production `min_upgradeable_version`
+  is at least 3.0.1. 3.0.1 is the oldest version qualified for the hop to the
+  native player. Confirm the Production download host serves
+  `release/native/os/x86_64/`, the package path the 3.2.0 image polls.
+- **Bench a Staging image first.** Run the 3.1.0 → 3.2.0 OTA on an FF1 with
+  each of the following saved:
+  - a shuffled cast;
+  - a cast whose works are all blocked by its content policy;
+  - a playlist over 1 MiB;
+  - a display-at-boot cast over 1 MiB;
+  - a boot playlist whose works are all blocked by the content policy;
+  - a downloaded website artwork.
+  The device must upgrade every time. The cast, the boot playlist or an idle
+  screen takes over, and the update never returns to the old root.
+  `feral-updater.sh` only OTAs to a different version, so a Staging device
+  that already runs a 3.2.0 image needs a reflash or a new version.
+
 ## 3.2.0 — full-image Staging build request
 
 The `feral-display` package replaces the native development player in the full image. Its matching daemons and session scripts ship together.

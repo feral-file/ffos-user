@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1115,11 +1116,17 @@ func TestConnectClaimTransitionHidesOverlay(t *testing.T) {
 		Times(2)
 
 	// Exactly ONE displayDefaultPlaylist reaches the player: sent on the claim
-	// transition, not on the re-connect.
+	// transition, not on the re-connect. The push is held open to prove the
+	// connect reply does not wait for it (the app times out after seconds,
+	// while a native default-playlist fetch can take the full HTTP timeout).
+	release := make(chan struct{})
+	sent := make(chan struct{})
 	mockCDP := mocks.NewMockCDP(ctrl)
 	mockCDP.EXPECT().
 		Send(cdp.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(method string, params map[string]any) (interface{}, error) {
+			defer close(sent)
+			<-release
 			expr, _ := params["expression"].(string)
 			assert.Contains(t, expr, string(commands.CMD_DISPLAY_DEFAULT_PLAYLIST))
 			// The claim push must be conditional — the player's own fallback
@@ -1145,6 +1152,13 @@ func TestConnectClaimTransitionHidesOverlay(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, CmdOK, res)
 	assert.Equal(t, []string{"hide"}, spy.calls, "a re-connect must not hide again")
+
+	close(release)
+	select {
+	case <-sent:
+	case <-time.After(2 * time.Second):
+		t.Fatal("claim-time default playlist was never sent")
+	}
 }
 
 // TestConnectClaimTransitionPlayerDownDoesNotFailClaim: the default-playlist
@@ -1159,10 +1173,14 @@ func TestConnectClaimTransitionPlayerDownDoesNotFailClaim(t *testing.T) {
 	sm.EXPECT().ClaimSnapshot().Return(state.ClaimInfo{}).AnyTimes()
 	sm.EXPECT().SetConnectedDevice(gomock.Any()).Return(nil)
 
+	sent := make(chan struct{})
 	mockCDP := mocks.NewMockCDP(ctrl)
 	mockCDP.EXPECT().
 		Send(cdp.METHOD_EVALUATE, gomock.Any()).
-		Return(nil, errors.New("player not connected"))
+		DoAndReturn(func(string, map[string]any) (interface{}, error) {
+			defer close(sent)
+			return nil, errors.New("player not connected")
+		})
 
 	spy := &narratorSpy{}
 	e := &executor{logger: zap.NewNop(), setupNarrator: spy, json: wrapper.NewJSON(), cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP}}
@@ -1171,6 +1189,11 @@ func TestConnectClaimTransitionPlayerDownDoesNotFailClaim(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, CmdOK, res)
 	assert.Equal(t, []string{"hide"}, spy.calls)
+	select {
+	case <-sent:
+	case <-time.After(2 * time.Second):
+		t.Fatal("claim-time default playlist was never attempted")
+	}
 }
 
 func TestConnectClaimTransitionDefaultPlaybackDoesNotClearDisplayAtCache(t *testing.T) {
@@ -1275,11 +1298,14 @@ func TestConnectClaimTransitionDefaultPlaybackDoesNotClearDisplayAtCache(t *test
 		t.Fatal("connect did not finish")
 	}
 
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Contains(pushed, "default")
+	}, 2*time.Second, 10*time.Millisecond, "claim-time default is still sent as conditional player fallback")
 	assert.True(t, scheduler.HasCache())
 	mu.Lock()
 	defer mu.Unlock()
-	require.NotEmpty(t, pushed)
-	assert.Contains(t, pushed, "default", "claim-time default is still sent as conditional player fallback")
 	assert.Contains(t, pushed, "old", "existing displayAt schedule remains authoritative in this branch")
 }
 
