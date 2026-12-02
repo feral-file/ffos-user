@@ -258,9 +258,15 @@ void MediaClient::poll(bool hold, const Json* stage,bool allow_direct) {
         }
       }else if (event == "property")
         status[string_field(p, "name", 64)] = p.at("value");
-      else
+      else {
         require(event == "initialized" || event == "heartbeat", "media_protocol",
                 "Unexpected media event");
+        // A file that is still arriving is loading, not stuck.
+        if (const auto position = p.value("streamPos", int64_t{-1}); position >= 0 && position != stream_position_) {
+          stream_position_ = position;
+          playback_.progress(id);
+        }
+      }
     }
     controls(hold, stage,allow_direct);
     const auto& surface = frames.latest();

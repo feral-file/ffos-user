@@ -77,7 +77,7 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
     if (!offline_ && !capture_) {
       const auto route = artwork_route(playback_.artwork_sources(), occurrence_.item, source, true);
       routed_document_ = route.url != source;
-      navigation_url_ = gateway_document_url(source, route.url);
+      navigation_url_ = gateway_document_url(source);
     }
     if (capture_ && !capture_->file_entry.empty())
       navigation_url_ = capture_->file_entry;
@@ -98,6 +98,20 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
                    [](unsigned char c) { return std::tolower(c); });
     bundled_ = decoration_ || (cache_mode != "liveDocument" && (render_item.value("mimeType", "").starts_with("model/") ||
                path.ends_with(".glb") || path.ends_with(".gltf")));
+    // Every web work loaded over http(s) gets the hint, live or replayed, so
+    // a work does not change layout between its first play and a cached one.
+    // A model is drawn by the bundled renderer and a capsule is pinned for
+    // off-device reproduction: neither takes it. Captures are stored under the unhinted
+    // URL, which the replay lookup below goes back to.
+    const bool capsule_entry = capture_ && !capture_->file_entry.empty();
+    if (!bundled_ && !capsule_entry &&
+        (navigation_url_.starts_with("http://") || navigation_url_.starts_with("https://"))) {
+      hinted_fill_ = occurrence_.display.value("scaling", "fit") == "fill";
+      unhinted_request_ = navigation_url_.substr(0, navigation_url_.find('#'));
+      navigation_url_ = display_mode_url(navigation_url_, *hinted_fill_);
+      // A request URL carries no fragment; compare and look up without it.
+      hinted_request_ = navigation_url_.substr(0, navigation_url_.find('#'));
+    }
     bundle_prefix_ = "https://ff-player.internal/" + uuid() + "/";
     auto bounds = presentation_.bounds(occurrence_.display);
     // Setup decoration and inset artwork need host composition. Fullscreen
@@ -349,6 +363,16 @@ void PublicBrowser::message(const Json& m) {
       send("Runtime.runIfWaitingForDebugger", {}, child);
       // Request events can precede the navigate reply. Identify the root
       // frame before starting the load so child documents cannot claim it.
+      if (!bundled_) {
+        // A page that paints no background of its own shows the stage colour,
+        // as it did inside the 3.1.0 player's transparent frame. Chromium's
+        // default is white, which flashes during the fade and stays behind
+        // transparent works.
+        const auto stage = display_color(occurrence_.display.value("background", "#000000"));
+        const auto channel = [&](size_t at) { return std::stoi(stage.substr(at, 2), nullptr, 16); };
+        send("Emulation.setDefaultBackgroundColorOverride",
+             {{"color", {{"r", channel(1)}, {"g", channel(3)}, {"b", channel(5)}, {"a", 1}}}}, child);
+      }
       send("Page.getFrameTree", {}, child, [this, child](const Json& tree) {
         main_frame_ = tree.at("frameTree").at("frame").at("id").get<std::string>();
         send("Page.navigate",
@@ -435,7 +459,7 @@ void PublicBrowser::message(const Json& m) {
       return;
     }
     Json query = {{"source", occurrence_.item.at("source")},
-                  {"url", url},
+                  {"url", url == hinted_request_ ? unhinted_request_ : url},
                   {"method", network.value("method", "GET")},
                   {"headers", network.value("headers", Json::object())}};
     if (mixed_cache_ && !offline_ && !local_chain)
@@ -446,6 +470,12 @@ void PublicBrowser::message(const Json& m) {
     } else {
       cache_queue_.push_back({session, request, std::move(query)});
     }
+  } else if (method == "Network.dataReceived") {
+    // Any frame's bytes count: a slow sub-resource is still a loading work.
+    // Before `load` this also holds off the 30 s navigation deadline below;
+    // Playback bounds the wait (60 s without bytes, 5 minutes in all).
+    playback_.progress(id);
+    if (!loaded_) started_ = std::chrono::steady_clock::now();
   } else if (method == "Network.requestWillBeSent" && session == session_ &&
              p.value("type", "") == "Document" && p.value("frameId", "") == main_frame_) {
     main_document_request_ = p.at("requestId").get<std::string>();
@@ -474,6 +504,9 @@ void PublicBrowser::message(const Json& m) {
     Json classified = capture_ ? capture_->render_item(occurrence_.item) : occurrence_.item;
     classified["mimeType"] = mime;
     if (native_media(classified)) resolved_native_mime = mime;
+    // A model served without an extension or an authored type is only known
+    // here. The host restarts it in the bundled model renderer.
+    else if (!bundled_ && !occurrence_.item.value("mimeType", "").starts_with("model/") && (mime.starts_with("model/gltf") || mime == "model/vnd.gltf.binary")) resolved_model_mime = mime;
   } else if (method == "Page.lifecycleEvent" && (!bundled_ || decoration_) && session == session_ &&
              p.value("name", "") == "load" && p.value("frameId", "") == main_frame_) {
     if(document_url_.empty() || document_url_=="about:blank")return;
@@ -711,7 +744,7 @@ void PublicBrowser::poll() {
              {"cacheMisses", cache_misses_},
              {"captureCoverageComplete", cache_coverage_ && unsupported_worker_targets_ == 0},
              {"unsupportedWorkerTargets", unsupported_worker_targets_}});
-    require(navigation_error_.empty() || !resolved_native_mime.empty(), "browser_navigation",
+    require(navigation_error_.empty() || !resolved_native_mime.empty() || !resolved_model_mime.empty(), "browser_navigation",
             navigation_error_);
     if(!direct()){
     while (!submissions_.empty()) {
@@ -797,8 +830,8 @@ void PublicBrowser::poll() {
 }
 bool PublicBrowser::has_ready_frame() const {
   if (checking_bootstrap_) return false;
-  if(direct())return !failed_ && resolved_native_mime.empty() && loaded_ && navigation_load_ns_ && last_presentation_ns_>=navigation_load_ns_;
-  return !failed_ && resolved_native_mime.empty() && loaded_ && frames.count > load_frame_ &&
+  if(direct())return !failed_ && resolved_native_mime.empty() && resolved_model_mime.empty() && loaded_ && navigation_load_ns_ && last_presentation_ns_>=navigation_load_ns_;
+  return !failed_ && resolved_native_mime.empty() && resolved_model_mime.empty() && loaded_ && frames.count > load_frame_ &&
          frames.latest().display_revision == occurrence_.display_revision;
 }
 void PublicBrowser::did_present() {
@@ -821,6 +854,9 @@ void PublicBrowser::update() {
     occurrence_.display = playback_.visible()->display;
     occurrence_.display_revision = playback_.visible()->display_revision;
   }
+  // The work was told fit or crop in its URL. ff-player rebuilt the iframe URL
+  // when the setting changed; restart the occurrence to do the same.
+  if (hinted_fill_ && *hinted_fill_ != (occurrence_.display.value("scaling", "fit") == "fill")) hint_stale_ = true;
   auto b = presentation_.bounds(occurrence_.display);
   if(view_){
     // Some CEF Views builds retain the old fullscreen buffer indefinitely.

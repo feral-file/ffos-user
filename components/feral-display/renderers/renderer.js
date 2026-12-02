@@ -52,7 +52,7 @@ window.ffConfigure = async raw => {
     element.addEventListener('error', event => emit('error', event.detail?.sourceError?.message || 'Artwork decoding or resource loading failed'));
     if (model) {
       // Match ff-player ModelViewerScreen, including its animation behavior.
-      for (const [key,value] of Object.entries({autoplay:'','camera-controls':'',crossorigin:'anonymous',exposure:'1',loading:'eager',reveal:'auto','shadow-intensity':'1'})) element.setAttribute(key,value);
+      for (const [key,value] of Object.entries({autoplay:'','auto-rotate':'','camera-controls':'',crossorigin:'anonymous',exposure:'1','interaction-prompt':'none',loading:'eager',reveal:'auto','shadow-intensity':'1'})) element.setAttribute(key,value);
       element.addEventListener('load', () => {if(latest.paused)element.pause();emit('ready');});
     } else element.addEventListener('load', async () => {
       try { await element.decode(); emit('ready'); }

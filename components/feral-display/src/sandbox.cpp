@@ -98,6 +98,27 @@ int launch_sandbox(int argc, char** argv) {
     int lease = -1;
     if (browser) {
       append(args, {"--bind", argv[2], "/profile", "--setenv", "AMD_DEBUG", "nodcc"});
+      // Web works play sound through the session's PulseAudio server, like
+      // the media worker below. The socket is the only path into the runtime
+      // directory; capture stays denied by the browser's permission policy.
+      // A session without audio still shows the work, so nothing here throws.
+      const char* runtime = getenv("XDG_RUNTIME_DIR");
+      const auto pulse = fs::path(runtime ? runtime : "") / "pulse/native";
+      std::error_code no_audio;
+      if (runtime && *runtime && fs::is_socket(pulse, no_audio)) {
+        bind_read_only(args, pulse);
+        append(args, {"--setenv", "PULSE_SERVER", "unix:" + pulse.string()});
+      }
+      // Works that draw a clock read the device's zone. Recreate the symlink
+      // rather than binding the file: Chromium names the zone from the link
+      // target, and /usr/share/zoneinfo is already visible.
+      std::error_code no_zone;
+      auto zone = fs::read_symlink("/etc/localtime", no_zone);
+      if (!no_zone) {
+        zone = (fs::path("/etc") / zone).lexically_normal();
+        if (zone.string().starts_with("/usr/share/zoneinfo/"))
+          append(args, {"--symlink", zone.string(), "/etc/localtime"});
+      }
       auto index = fs::path(argv[2]) / "stream-index.json";
       if (fs::exists(index)) {
         // Each mount holds one immutable captured object. The store, other
@@ -124,7 +145,9 @@ int launch_sandbox(int argc, char** argv) {
                      "--disable-dev-shm-usage", "--deny-permission-prompts", "--test-type=gpu", "--enable-gpu",
                      "--enable-unsafe-webgpu", "--use-angle=vulkan", "--disable-vulkan-surface",
                      "--enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan,VaapiIgnoreDriverChecks",
-                     "--user-data-dir=/profile", "--remote-debugging-pipe"});
+                     "--user-data-dir=/profile", "--remote-debugging-pipe",
+                     // A work a few pixels larger than the screen must not grow scrollbars.
+                     "--hide-scrollbars"});
       if (std::string_view(argv[4]) == "debug") append(child, {"--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"});
       if (online) append(child, {"--proxy-server=http://127.0.0.1:17873", "--proxy-bypass-list=<-loopback>"});
       if (mode == "filtered") child.push_back("--ff-direct-cage");

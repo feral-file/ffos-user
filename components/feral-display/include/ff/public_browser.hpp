@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include "ff/cef_health_probe.hpp"
 #include <sys/types.h>
 
@@ -30,9 +31,15 @@ class PublicBrowser {
   bool needs_live_restart() const {
     return restart_on_online_ && playback_.online() && cache_misses_ > 0;
   }
+  // The fit/fill value in the work's URL no longer matches its display. The
+  // host rebuilds the client for the same occurrence, so an unsaved
+  // adjustment survives (a refresh would reselect and drop it).
+  bool hint_stale() const {
+    return hint_stale_;
+  }
   struct PointerSample { int x, y; bool clicked; };
   std::optional<PointerSample> physical_pointer;
-  std::string resolved_native_mime;
+  std::string resolved_native_mime, resolved_model_mime;
   std::shared_ptr<const CaptureSnapshot> capture() const { return capture_; }
   std::string cache_mode() const { return offline_ ? "isolated" : mixed_cache_ ? "mixed" : ""; }
   bool needs_compositor() const {
@@ -93,6 +100,11 @@ class PublicBrowser {
   };
   std::deque<Submission> submissions_;
   bool capture_replay_ = false, mixed_cache_ = false, restart_on_online_ = false;
+  // Set when the navigation carries `display_mode`: the request URL without it
+  // (the key captures are stored under), the one with it, and the fit/crop value it was given.
+  std::string unhinted_request_, hinted_request_;
+  std::optional<bool> hinted_fill_;
+  bool hint_stale_ = false;
   std::map<std::string, Json> mixed_requests_;
   bool loaded_ = false, failed_ = false, offline_ = false, cache_coverage_ = false,
        bundled_ = false;

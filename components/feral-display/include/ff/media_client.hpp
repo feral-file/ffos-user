@@ -40,6 +40,7 @@ class MediaClient {
   int socket_ = -1;
   pid_t pid_ = -1;
   bool failed_ = false, loaded_ = false;
+  int64_t stream_position_ = -1;
   std::string controls_;
   uint64_t received_sequence_ = 0, presented_sequence_ = 0;
   uint64_t render_revision_ = 0;
