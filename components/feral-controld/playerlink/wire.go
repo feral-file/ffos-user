@@ -13,7 +13,22 @@ import (
 	"unicode/utf8"
 )
 
+// Version is the envelope version (`v`) of every request, reply and event.
 const Version = 1
+
+// ReferenceVersion is the protocol version in which a snapshot names its
+// playlists by digest instead of carrying them, and `playlist.get` returns a
+// document (feral-display protocol/README.md, feral-file/feral-file#3597).
+// It is negotiated per connection by hello; the envelope stays at Version.
+const ReferenceVersion = 2
+
+// offeredVersions is what hello sends, newest first. A player that knows
+// only version 1 selects it, and this client then reads documents from the
+// snapshot exactly as before.
+var offeredVersions = []int{ReferenceVersion, Version}
+
+func negotiable(version int) bool { return version == Version || version == ReferenceVersion }
+
 const MaxFrameBytes = 4 * 1024 * 1024
 
 // RemoteError distinguishes a known refusal from an uncertain transport outcome.

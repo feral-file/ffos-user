@@ -33,6 +33,12 @@ type Client struct {
 	instance     string
 	generation   uint64
 	capabilities []string
+	// versions overrides what hello offers. Nil means offeredVersions; tests
+	// set it to speak as a released, version 1 only, controld.
+	versions []int
+	// documents caches what playlist.get returned, by digest. It has its own
+	// lock because Snapshot reads it after the lane is released.
+	documents documentCache
 }
 
 func New(path string) *Client {
@@ -80,7 +86,7 @@ func (c *Client) Call(ctx context.Context, method string, params, result any, ex
 	}
 	connection := c.connection
 	defer func() {
-		if callErr != nil {
+		if callErr != nil && !keepsConnection(callErr) {
 			_ = connection.Close()
 			c.connection = nil
 			c.instance = ""
@@ -103,10 +109,10 @@ func (c *Client) Call(ctx context.Context, method string, params, result any, ex
 	}()
 	if c.instance == "" {
 		var hello Hello
-		if err := exchange(connection, Request{Version: Version, ID: uuid.NewString(), Method: "hello", Params: map[string]any{"client": c.Name, "versions": []int{Version}}}, &hello); err != nil {
+		if err := exchange(connection, Request{Version: Version, ID: uuid.NewString(), Method: "hello", Params: map[string]any{"client": c.Name, "versions": c.offered()}}, &hello); err != nil {
 			return fmt.Errorf("native player negotiation: %w", err)
 		}
-		if hello.Version != Version || hello.Instance == "" || hello.Instance != hello.Snapshot.Instance || hello.Snapshot.Generation == 0 {
+		if !negotiable(hello.Version) || hello.Instance == "" || hello.Instance != hello.Snapshot.Instance || hello.Snapshot.Generation == 0 {
 			return errors.New("native player returned inconsistent negotiation")
 		}
 		c.instance, c.generation = hello.Instance, hello.Snapshot.Generation
@@ -165,6 +171,13 @@ func (c *Client) Call(ctx context.Context, method string, params, result any, ex
 	return json.Unmarshal(raw, result)
 }
 
+func (c *Client) offered() []int {
+	if c.versions != nil {
+		return c.versions
+	}
+	return offeredVersions
+}
+
 // Close releases any held input and closes the connection after in-flight work.
 func (c *Client) Close() error {
 	c.lane <- struct{}{}
@@ -178,9 +191,18 @@ func (c *Client) Close() error {
 	return err
 }
 
+// keepsConnection reports a failure that leaves the stream usable. A
+// playlist.get for a document the player has just replaced is an ordinary
+// race, answered with a complete reply; closing the connection for it would
+// force a renegotiation and, on a connection that holds input, release it.
+func keepsConnection(err error) bool {
+	var remote *RemoteError
+	return errors.As(err, &remote) && remote.Code == "unknown_playlist"
+}
+
 func readOnly(method string) bool {
 	switch method {
-	case "state.get", "health.get", "artworkPermissions.get", "policy.get", "history.list", "history.resolve":
+	case "state.get", "health.get", "artworkPermissions.get", "policy.get", "history.list", "history.resolve", "playlist.get":
 		return true
 	default:
 		return false

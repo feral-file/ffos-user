@@ -10,6 +10,10 @@ struct Connection {
   bool negotiated = false;
   bool subscribed = false;
   std::string client;
+  // Negotiated by hello. Version 2 differs from 1 in one way: every snapshot
+  // this connection receives carries playlist references, and playlist.get
+  // returns a document by digest. The envelope `v` stays 1 in both.
+  int version = 1;
   uint64_t last_event = 0;
 };
 class Protocol {

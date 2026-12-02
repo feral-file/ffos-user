@@ -38,10 +38,10 @@ func (c *Client) Watch(ctx context.Context, deliver func(SnapshotDelivery)) erro
 		return err
 	}
 	var hello Hello
-	if err := exchange(connection, Request{Version: Version, ID: "watch-hello", Method: "hello", Params: map[string]any{"client": c.Name, "versions": []int{Version}}}, &hello); err != nil {
+	if err := exchange(connection, Request{Version: Version, ID: "watch-hello", Method: "hello", Params: map[string]any{"client": c.Name, "versions": c.offered()}}, &hello); err != nil {
 		return err
 	}
-	if hello.Version != Version || hello.Instance != hello.Snapshot.Instance {
+	if !negotiable(hello.Version) || hello.Instance != hello.Snapshot.Instance {
 		return errors.New("native watch negotiation mismatch")
 	}
 	var initial struct {

@@ -18,6 +18,9 @@ import (
 // command instead of applying it to a work the controller did not observe.
 type NativeControlPlayer interface {
 	Snapshot(context.Context) (playerlink.Snapshot, error)
+	// SnapshotWithPlaylists also fills the playlist documents (player
+	// protocol version 2 sends references). Only checkStatus needs them.
+	SnapshotWithPlaylists(context.Context) (playerlink.Snapshot, error)
 	Call(context.Context, string, any, any, *playerlink.Preconditions) error
 }
 
@@ -133,7 +136,11 @@ func (h *handler) processNativeControl(ctx context.Context, command commands.Com
 	if h.nativeControls == nil {
 		return controlFailure("unavailable", "Native player control is unavailable")
 	}
-	state, err := h.nativeControls.Snapshot(ctx)
+	read := h.nativeControls.Snapshot
+	if command.Type == "checkStatus" {
+		read = h.nativeControls.SnapshotWithPlaylists
+	}
+	state, err := read(ctx)
 	if err != nil {
 		h.logger.Warn("Native control snapshot failed", zap.Error(err))
 		return controlFailure("unavailable", "Native player state is unavailable; no command was sent")

@@ -181,3 +181,86 @@ func TestNativeStatusRetainsComposedSettingsWhilePreviewIsPending(t *testing.T) 
 	_, err = NativePlayerStatus(s)
 	require.ErrorContains(t, err, "composition identity")
 }
+
+type scriptedSnapshots struct{ next playerlink.Snapshot }
+
+func (s *scriptedSnapshots) SnapshotWithPlaylists(context.Context) (playerlink.Snapshot, error) {
+	return s.next, nil
+}
+
+// Protocol version 2 (feral-file/feral-file#3597): the snapshot names the
+// document by digest, and the status source decodes it once per digest.
+func TestNativePlayerDecodesADocumentOncePerDigest(t *testing.T) {
+	first := json.RawMessage(`{"id":"first","items":[{"id":"a","source":"https://example.org/a"},{"id":"b","source":"https://example.org/b"}]}`)
+	second := json.RawMessage(`{"id":"second","items":[{"id":"c","source":"https://example.org/c"}]}`)
+	source := &scriptedSnapshots{next: playerlink.Snapshot{Instance: "host", Generation: 1, Revision: 1, Host: "responsive", Loop: "playlist",
+		Playlist: first, PlaylistRef: &playerlink.PlaylistRef{Digest: "digest-first"}}}
+	player := &NativePlayer{Source: source}
+
+	one, err := player.FetchPlayerStatus(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "first", one.Playlist.ID)
+	require.Len(t, *one.Items, 2)
+
+	// A caller may replace, reorder or re-slice its items; the next caller
+	// still sees the document as decoded.
+	(*one.Items)[0], (*one.Items)[1] = (*one.Items)[1], (*one.Items)[0]
+	*one.Items = (*one.Items)[:1]
+	one.Playlist.ID = "edited"
+
+	// The same digest with different bytes proves the memo, not a fresh
+	// decode, answered: a digest is trusted as the document's identity
+	// (playerlink verifies it when the document is fetched).
+	source.next.Playlist = second
+	two, err := player.FetchPlayerStatus(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "first", two.Playlist.ID)
+	require.Len(t, *two.Items, 2)
+	require.Equal(t, "a", (*two.Items)[0].ID)
+
+	// A new digest is decoded.
+	source.next.PlaylistRef = &playerlink.PlaylistRef{Digest: "digest-second"}
+	three, err := player.FetchPlayerStatus(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "second", three.Playlist.ID)
+	require.Len(t, *three.Items, 1)
+}
+
+func TestNativePlayerWithoutAReferenceDecodesEveryTime(t *testing.T) {
+	// A version 1 player sends documents and no reference: nothing is memoized.
+	source := &scriptedSnapshots{next: playerlink.Snapshot{Instance: "host", Generation: 1, Revision: 1, Host: "responsive", Loop: "playlist",
+		Playlist: json.RawMessage(`{"id":"first","items":[{"source":"https://example.org/a"}]}`)}}
+	player := &NativePlayer{Source: source}
+
+	one, err := player.FetchPlayerStatus(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "first", one.Playlist.ID)
+
+	source.next.Playlist = json.RawMessage(`{"id":"second","items":[{"source":"https://example.org/b"}]}`)
+	two, err := player.FetchPlayerStatus(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "second", two.Playlist.ID)
+}
+
+func TestNativePlayerMemoFollowsThePresentedDocument(t *testing.T) {
+	// While a new cast loads, the status is built from the presented
+	// document; the memo must key on that document's reference, not the
+	// selected one's.
+	s := nativeSnapshot()
+	s.PlaylistRef = &playerlink.PlaylistRef{Digest: "digest-incoming"}
+	s.PresentedPlaylistRef = &playerlink.PlaylistRef{Digest: "digest-outgoing"}
+	source := &scriptedSnapshots{next: s}
+	player := &NativePlayer{Source: source}
+
+	got, err := player.FetchPlayerStatus(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "outgoing", got.Playlist.ID)
+
+	// The new cast is presented: same snapshot shape, the presented document
+	// is now the incoming one under its own digest.
+	source.next.PresentedPlaylist = source.next.Playlist
+	source.next.PresentedPlaylistRef = source.next.PlaylistRef
+	got, err = player.FetchPlayerStatus(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "incoming", got.Playlist.ID)
+}
