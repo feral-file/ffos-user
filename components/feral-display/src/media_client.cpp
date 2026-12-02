@@ -261,11 +261,12 @@ void MediaClient::poll(bool hold, const Json* stage,bool allow_direct) {
       else {
         require(event == "initialized" || event == "heartbeat", "media_protocol",
                 "Unexpected media event");
-        // A file that is still arriving is loading, not stuck.
-        if (const auto position = p.value("streamPos", int64_t{-1}); position >= 0 && position != stream_position_) {
-          stream_position_ = position;
-          playback_.progress(id);
-        }
+        // mpv gives no byte count while it opens a file (measured on FF1:
+        // `stream-pos` stays put until the whole image is in). It does end a
+        // stalled connection itself (`network-timeout`, 15 s) and reports
+        // the error, so a worker that is alive and has not failed is still
+        // loading. Playback's five-minute ceiling bounds the wait.
+        if (event == "heartbeat" && !loaded_) playback_.progress(id);
       }
     }
     controls(hold, stage,allow_direct);

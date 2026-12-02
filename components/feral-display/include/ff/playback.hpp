@@ -111,7 +111,7 @@ class Playback {
   std::optional<Occurrence> selected_, presented_;
   Json overlay_ = nullptr;
   bool online_ = false, connectivity_known_ = false;
-  // Set while offline is only assumed because controld never reported.
+  // Set while online is only assumed because controld never reported.
   bool connectivity_assumed_ = false;
   int64_t started_at_ = 0;
   bool thermal_hold_ = false, service_failure_ = false;

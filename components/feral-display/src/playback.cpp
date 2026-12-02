@@ -741,6 +741,9 @@ Json Playback::command(std::string_view method, const Json& p) {
       sources_changed = connectivity_known_ && !connectivity_assumed_ && sources != artwork_sources_;
       artwork_sources_ = sources;
     }
+    // A work that failed while online was only assumed had no gateway
+    // routing; retry it now that the real report has supplied the sources.
+    const bool was_assumed=connectivity_assumed_;
     bool was_online=online_;online_=online;connectivity_known_=true;connectivity_assumed_=false;
     const bool went_offline = was_online && !online_;
     if (went_offline && selected_ && presented_ && selected_->id == presented_->id &&
@@ -750,7 +753,7 @@ Json Playback::command(std::string_view method, const Json& p) {
     // presentation until the isolated replacement has a frame. An online edge
     // only retries failed/incomplete replay; healthy works keep their state.
     bool incomplete_offline=!media_status_.is_null()&&media_status_.value("offline",false)&&(media_status_.value("cacheMisses",uint64_t{0})>0||media_status_.value("unsupportedWorkerTargets",uint64_t{0})>0);
-    if(selected_&&(sources_changed||went_offline||(!was_online&&online_&&(selected_->stage=="failed"||incomplete_offline)))){clear_recovery();select(true);}
+    if(selected_&&(sources_changed||went_offline||((!was_online||was_assumed)&&online_&&(selected_->stage=="failed"||incomplete_offline)))){clear_recovery();select(true);}
     ++revision_;return {{"outcome","applied"}};
   }
   if (method == "display.rejected") {
@@ -1151,10 +1154,12 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
   now_ = monotonic_ms;
   // controld normally reports connectivity within seconds of start. If it
   // never does (crashed or stuck at boot), do not leave the wall black: start
-  // as offline, which plays kept works and is corrected by the first real
-  // report through the ordinary online edge (failed works retry then).
+  // as online, as the 3.1.0 player did on its own. Works load directly,
+  // without controld's gateway routing; on a device that is really offline
+  // they fail and the first real report re-creates the work from its kept
+  // copy through the ordinary offline edge.
   if (!connectivity_known_ && now_ - started_at_ >= 15000) {
-    connectivity_known_ = connectivity_assumed_ = true;
+    connectivity_known_ = connectivity_assumed_ = online_ = true;
     ++revision_;
   }
   if (rejection_until_ && now_ >= rejection_until_) {
@@ -1167,7 +1172,7 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
   // A work that is still receiving bytes is not stuck: a large file on a slow
   // link gets 60 seconds from its last progress, up to five minutes in all
   // (ff-player 3.1.0 waited the same way). The browser reports received
-  // bytes and the media worker its read position through progress().
+  // bytes and the media worker its liveness while loading through progress().
   if (selected_ && !selected_->frame_available && (selected_->stage == "loading" || selected_->stage == "committed") &&
       (now_ - std::max(selected_at_, progress_at_) > 60000 || now_ - selected_at_ > 300000))
     failed(selected_->id, now_ - selected_at_ > 300000 ? "Artwork produced no presentable frame within 5 minutes"
