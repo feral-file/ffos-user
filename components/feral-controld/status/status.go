@@ -103,6 +103,16 @@ type PlayerStatus struct {
 	// `suspect`, or `unknown`). Set only from the item-health source wired by
 	// main; omitted when none is wired or the lookup fails.
 	MediaHealth []mediahealth.ItemHealth `json:"mediaHealth,omitempty"`
+
+	// PlaylistSummary, CurrentItem and CurrentItemHealth are controld-owned
+	// (set by Summarize, whatever the reply carried is dropped) and appear in
+	// BOTH status forms (feral-file/feral-file#3597, step 2): released apps
+	// ignore them, and the summary form (SummaryForm) is this body without
+	// Items, MediaHealth and Playlist. PlaylistSummary has no omitempty on
+	// purpose: `null` is the documented "nothing is playing".
+	PlaylistSummary   *PlaylistSummary          `json:"playlistSummary"`
+	CurrentItem       *dp1playlist.PlaylistItem `json:"currentItem,omitempty"`
+	CurrentItemHealth *mediahealth.ItemHealth   `json:"currentItemHealth,omitempty"`
 }
 
 // PlayerDeviceSettings is PlayerStatus.DeviceSettings' shape: a mix of
@@ -363,6 +373,11 @@ type poller struct {
 	// current device-level series-playback override. Same single-writer
 	// contract as overlaySource.
 	seriesPlaybackSource func() *dp1.SeriesPlaybackMode
+
+	// healthRevision backs PlaylistSummary.HealthRevision: observed once per
+	// round on the poll goroutine, read by the command router through
+	// HealthRevision. It has its own lock.
+	healthRevision healthRevision
 }
 
 func NewPoller(
@@ -598,10 +613,33 @@ func (s *poller) pollPlayerStatus(ctx context.Context) {
 	s.annotateOverlay(playerStatus)
 	s.annotateMediaHealth(playerStatus)
 	s.annotateSeriesPlayback(playerStatus)
+	// After annotateMediaHealth (it reads the health) and before
+	// lightweightPlayerStatus (the digest covers the real sources).
+	s.annotatePlaylistSummary(playerStatus)
 
 	lightweightPlayerStatus := s.lightweightPlayerStatus(playerStatus)
 
+	// Always the full form. Which form each controller's sealed copy carries
+	// (its opt-in, or a full body too large for its carrier) is decided per
+	// copy in controlgate; plaintext copies carry this body as is
+	// (statusform, spec §9.1).
 	s.sendNotification(ctx, relayer.NOTIFICATION_TYPE_PLAYER_STATUS, lightweightPlayerStatus)
+}
+
+// annotatePlaylistSummary fills the members both status forms carry
+// (Summarize) and advances the media-health revision from this round's list
+// and health.
+func (s *poller) annotatePlaylistSummary(playerStatus *PlayerStatus) {
+	if playerStatus.Items == nil {
+		Summarize(playerStatus, nil, s.healthRevision.current())
+		return
+	}
+	revision := s.healthRevision.observe(ItemsDigest(*playerStatus.Items), playerStatus.MediaHealth)
+	var current *mediahealth.ItemHealth
+	if i := playerStatus.Index; i != nil && *i >= 0 && *i < len(playerStatus.MediaHealth) {
+		current = &playerStatus.MediaHealth[*i]
+	}
+	Summarize(playerStatus, current, revision)
 }
 
 // annotateSignatureStatus fills PlayerStatus.SignatureStatus from the

@@ -10,6 +10,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/feral-file/ffos-user/components/feral-controld/relaywire"
+	"github.com/feral-file/ffos-user/components/feral-controld/statusform"
 )
 
 func ownerDevice(t *testing.T) (*testDevice, *testCtl, *testCtl) {
@@ -565,7 +568,7 @@ func TestStatusTransports(t *testing.T) {
 func TestStatusFeatures(t *testing.T) {
 	d, _, _ := ownerDevice(t)
 	st := d.a.Status()
-	if !slices.Equal(st.Features, []string{FeatureDP1CallGz}) {
+	if !slices.Equal(st.Features, []string{FeatureDP1CallGz, FeaturePlayerStatusSummary}) {
 		t.Fatalf("features = %v", st.Features)
 	}
 	st.Features[0] = "x" // the returned slice is not shared
@@ -643,6 +646,77 @@ func TestSealSequence(t *testing.T) {
 	}
 	if _, err := d.a.Seal("nope", "x", nil); err == nil {
 		t.Fatal("sealed for unknown ctl")
+	}
+}
+
+// SealEach seals one copy per active grant with the body chosen for that
+// grant's ctl (the player_status summary form, feral-file#3597 step 2), and
+// SealAll is SealEach with one body for everyone.
+func TestSealEach(t *testing.T) {
+	d, owner, ctl := ownerDevice(t)
+	asked := map[string]int{}
+	all, err := d.a.SealEach("player_status", func(c string) any {
+		asked[c]++
+		if c == ctl.ctl {
+			return json.RawMessage(`{"form":"summary"}`)
+		}
+		return json.RawMessage(`{"form":"full"}`)
+	})
+	if err != nil || len(all) != 2 {
+		t.Fatalf("%v %d", err, len(all))
+	}
+	if asked[owner.ctl] != 1 || asked[ctl.ctl] != 1 || len(asked) != 2 {
+		t.Fatalf("bodyFor calls = %v", asked)
+	}
+	want := map[string]string{owner.ctl: `{"form":"full"}`, ctl.ctl: `{"form":"summary"}`}
+	for _, s := range all {
+		g, _ := d.a.Store().Grant(s.Ctl)
+		n, err := OpenNotification(s.JWE, s.Ctl, g.NK[:])
+		if err != nil || string(n.Body) != want[s.Ctl] {
+			t.Fatalf("%s: %v %s", s.Ctl, err, n.Body)
+		}
+	}
+}
+
+// statusform.MaxSealedNotificationBodyBytes is what one sealed notification
+// can carry inside one relay v2 message (relaywire.MaxMessageBytes): a body
+// at the bound, sealed, wires within the message cap, and the bound is not
+// needlessly tight (a body at the cap's own 3/4 would not fit).
+func TestStatusFormBoundsFitOneMessage(t *testing.T) {
+	d, owner, _ := ownerDevice(t)
+	body := func(n int) json.RawMessage {
+		// A JSON string of n bytes in all: two quotes around n-2 letters.
+		return json.RawMessage(`"` + strings.Repeat("a", n-2) + `"`)
+	}
+	wireLen := func(n int) int {
+		s, err := d.a.Seal(owner.ctl, "player_status", body(n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := s.WireWith(0, "0123456789abcdef0123456789abcdef")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(wire)
+	}
+	if got := wireLen(statusform.MaxSealedNotificationBodyBytes); got > relaywire.MaxMessageBytes {
+		t.Fatalf("a body at the bound wires to %d bytes, over the %d message cap", got, relaywire.MaxMessageBytes)
+	}
+	if got := wireLen(3 * relaywire.MaxMessageBytes / 4); got <= relaywire.MaxMessageBytes {
+		t.Fatalf("a body of 3/4 of the cap wires to %d bytes: the notification is not one base64 layer any more; revisit the bound", got)
+	}
+}
+
+// A display grant may use dp1_call_gz only: it gets no notifications and may
+// not send setStatusForm or getPlaylistItems.
+func TestDisplayFeatures(t *testing.T) {
+	if got := DisplayFeatures(); !slices.Equal(got, []string{FeatureDP1CallGz}) {
+		t.Fatalf("display features = %v", got)
+	}
+	for _, f := range DisplayFeatures() {
+		if !slices.Contains(Features(), f) {
+			t.Fatalf("display feature %q is not a device feature", f)
+		}
 	}
 }
 

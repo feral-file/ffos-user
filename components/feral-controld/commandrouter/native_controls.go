@@ -143,7 +143,7 @@ func (h *handler) processNativeControl(ctx context.Context, command commands.Com
 		return controlFailure("invalid_response", "Native player state is invalid; no command was sent")
 	}
 	if command.Type == "checkStatus" {
-		return h.nativeStatusReply(state)
+		return h.nativeStatusReply(ctx, state)
 	}
 	method, params, err := nativeControlOperation(command, state)
 	if err != nil {

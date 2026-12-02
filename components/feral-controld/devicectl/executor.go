@@ -2012,7 +2012,7 @@ func (e *executor) getDeviceStatus(ctx context.Context) (interface{}, error) {
 		return struct {
 			ScreenRotation string   `json:"screenRotation"`
 			Features       []string `json:"features"`
-		}{ScreenRotation: status.ReadScreenRotation(e.os), Features: control.Features()}, nil
+		}{ScreenRotation: status.ReadScreenRotation(e.os), Features: control.DisplayFeatures()}, nil
 	}
 	resp, err := e.deviceStatus.GetStatus(ctx)
 	if err != nil || resp == nil {

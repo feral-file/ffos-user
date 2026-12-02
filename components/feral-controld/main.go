@@ -1408,6 +1408,15 @@ func initializeApp(
 			go mediaHealthPusher.Run(context)
 		}
 	}
+	// Player status without the full item list (feral-file#3597 step 2): the
+	// router's setStatusForm writes the registry the sealing wrappers read
+	// (controlWiring.forms; nil with the protocol off), and its checkStatus
+	// and getPlaylistItems label items with the same verdicts the poller uses.
+	var itemHealths commandrouter.ItemHealthSource
+	if mediaHealthSvc != nil {
+		itemHealths = mediaHealthSvc.ItemHealths
+	}
+	commandrouter.SetStatusForms(rawCmdHandler, controlWire.statusForms(), itemHealths)
 	if len(playbackObservers) > 0 {
 		status.SetPlaybackObserver(poller, func(st *status.PlayerStatus) {
 			for _, observe := range playbackObservers {

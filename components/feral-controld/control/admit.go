@@ -454,9 +454,22 @@ const (
 // may send it in the Play shape (§5.7, feral-file#3597).
 const FeatureDP1CallGz = "dp1_call_gz"
 
+// FeaturePlayerStatusSummary: a controller may opt in with `setStatusForm`
+// to the summary form of `player_status` and `checkStatus` (a playlist
+// reference and the current item, no item list), and read the list with
+// `getPlaylistItems` (§9, §11, feral-file#3597 step 2).
+const FeaturePlayerStatusSummary = "player_status_summary"
+
 // Features lists the optional request forms this build accepts, for the §11
-// status block and the display-role status reply. A fresh slice each call.
-func Features() []string { return []string{FeatureDP1CallGz} }
+// status block. A fresh slice each call.
+func Features() []string { return []string{FeatureDP1CallGz, FeaturePlayerStatusSummary} }
+
+// DisplayFeatures is the subset of Features a display grant (§5.7) can use,
+// for its getDeviceStatus reply: dp1_call_gz only. A display grant receives
+// no notifications and may not send setStatusForm or getPlaylistItems, so
+// advertising player_status_summary to it would name a form it cannot use.
+// A fresh slice each call.
+func DisplayFeatures() []string { return []string{FeatureDP1CallGz} }
 
 // SetTransports records the configured transports reported in Status. Call
 // once at wiring time.
@@ -1816,6 +1829,15 @@ func (a *Authority) SealOwner(ctl, typ string, body any) (Sealed, error) {
 
 // SealAll seals one copy per active grant (§9 "one per active grant").
 func (a *Authority) SealAll(typ string, body any) ([]Sealed, error) {
+	return a.SealEach(typ, func(string) any { return body })
+}
+
+// SealEach is SealAll with the body chosen per controller: bodyFor is called
+// once per active grant with its ctl, under the authority's lock, so it must
+// be cheap and must not call back into the Authority. It exists for the
+// player_status summary form (feral-file#3597 step 2), where a controller
+// that opted in receives a different body from one that did not.
+func (a *Authority) SealEach(typ string, bodyFor func(ctl string) any) ([]Sealed, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := a.store.LockErr(); err != nil {
@@ -1827,7 +1849,7 @@ func (a *Authority) SealAll(typ string, body any) ([]Sealed, error) {
 		if !g.Active(now) {
 			continue
 		}
-		s, err := a.sealLocked(g, typ, body, now)
+		s, err := a.sealLocked(g, typ, bodyFor(g.Ctl), now)
 		if err != nil {
 			return nil, err
 		}
