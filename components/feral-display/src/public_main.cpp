@@ -452,7 +452,7 @@ extern "C" int ff_host(int argc, char** argv) {
         const auto duration = playback.state()["settings"].value("transitionMs", 650.0);
         const bool cage_outgoing=clients.contains(old.id) && clients.at(old.id)->direct();
         const bool retained=frames && frames->shown.texture && frames->shown.display_revision==old.display_revision;
-        if (duration > 0 && (cage_outgoing || retained)) {
+        if (duration > 0 && (cage_outgoing || retained) && !presentation.loading_cover()) {
           // SVG, GLB and software documents follow the old embedded-view
           // fade-through-background path. Only native media overlaps.
           const bool sequential = clients.contains(old.id) || clients.contains(commit);
