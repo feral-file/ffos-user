@@ -292,6 +292,7 @@ bool Presentation::can_present_direct(const Occurrence& occurrence,const Playbac
   auto rect=bounds(occurrence.display);
   if(rect.width!=width_ || rect.height!=height_ ||
      display_color(occurrence.display.value("background","#000000"))!="#000000")return false;
+  if(stage_ease_.unsettled(occurrence.id,rect,0))return false;
   auto now=SDL_GetTicks64();
   if(pointer_active_ && now-pointer_active_<5000)return false;
   if(playback.display_rejected() || !playback.presentation_failure().is_null() ||
@@ -355,6 +356,7 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
     loading_started_=ticks;
   }
   const bool show_loading=loading && ticks-loading_started_>=loading_cover_delay_ms;
+  loading_cover_=show_loading && !card_visible_;
   if(external && blend.opacity==1 && !pointer_visible && !card_visible_ && !show_loading && !overlay_panel && !playback.display_rejected()){
     browser_overlay_.reset();draw_key_.reset();return std::nullopt;
   }
@@ -460,7 +462,10 @@ bool Presentation::events(const std::function<void(const Json&)>& input) {
       draw_key_.reset();
     if(event.type==SDL_WINDOWEVENT && event.window.event==SDL_WINDOWEVENT_SIZE_CHANGED)SDL_GL_GetDrawableSize(window_,&width_,&height_);
     if(event.type==SDL_WINDOWEVENT && event.window.event==SDL_WINDOWEVENT_FOCUS_LOST)input({{"kind","releaseAll"}});
-    if(event.type==SDL_MOUSEMOTION){
+    // Pointer focus coming back to the host (a direct worker's surface
+    // unmapping) arrives as motion with no movement. Taking it for a move
+    // would show the cursor and hold direct output for 5 s on every switch.
+    if(event.type==SDL_MOUSEMOTION && (event.motion.xrel || event.motion.yrel)){
       int logical_width=1,logical_height=1;SDL_GetWindowSize(window_,&logical_width,&logical_height);
       input({{"kind","move"},{"x",double(event.motion.x)*width_/std::max(1,logical_width)},{"y",double(event.motion.y)*height_/std::max(1,logical_height)}});
     }

@@ -31,6 +31,14 @@ class StageEase {
     }
     return at(now);
   }
+  // True while this work's stage has not come to rest at `bounds` and `rgb`.
+  // Native media must stay host-composited until then: handing it to its own
+  // fullscreen window mid-ease would cut the transition short. A work the
+  // ease is not tracking (already direct, or not drawn yet) is never held.
+  bool unsettled(const std::string& occurrence, Bounds bounds, unsigned rgb) const {
+    const Stage target{bounds, ((rgb >> 16) & 255) / 255.f, ((rgb >> 8) & 255) / 255.f, (rgb & 255) / 255.f, 1};
+    return occurrence == occurrence_ && (easing_ || !same(to_, target));
+  }
 
  private:
   static bool same(const Stage& a, const Stage& b) {

@@ -85,13 +85,6 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
     // through a registered capture handler. Large GETs use the live path in
     // that mode; offline and explicitly isolated occurrences use the stream.
     if (offline_) streams_ = std::move(streams);
-    if (!streams_.empty()) {
-      // The launcher reads this file before entering the fresh sandbox.
-      std::ofstream index(profile_ + "/stream-index.json");
-      index << streams_;
-      index.close();
-      require(!index.fail(), "bundle", "Cannot stage capture stream index");
-    }
     const auto render_item = capture_ ? capture_->render_item(occurrence_.item) : occurrence_.item;
     auto path = navigation_url_.substr(0, navigation_url_.find_first_of("?#"));
     std::transform(path.begin(), path.end(), path.begin(),
@@ -111,6 +104,18 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
       navigation_url_ = display_mode_url(navigation_url_, *hinted_fill_);
       // A request URL carries no fragment; compare and look up without it.
       hinted_request_ = navigation_url_.substr(0, navigation_url_.find('#'));
+    }
+    if (!streams_.empty()) {
+      // The launcher reads this file before entering the fresh sandbox. The
+      // worker's stream handler matches the request URL exactly, and a large
+      // document is requested under its hinted URL: list it under both.
+      auto staged = streams_;
+      if (!hinted_request_.empty() && streams_.contains(unhinted_request_))
+        staged[hinted_request_] = streams_.at(unhinted_request_);
+      std::ofstream index(profile_ + "/stream-index.json");
+      index << staged;
+      index.close();
+      require(!index.fail(), "bundle", "Cannot stage capture stream index");
     }
     bundle_prefix_ = "https://ff-player.internal/" + uuid() + "/";
     auto bounds = presentation_.bounds(occurrence_.display);
@@ -368,10 +373,7 @@ void PublicBrowser::message(const Json& m) {
         // as it did inside the 3.1.0 player's transparent frame. Chromium's
         // default is white, which flashes during the fade and stays behind
         // transparent works.
-        const auto stage = display_color(occurrence_.display.value("background", "#000000"));
-        const auto channel = [&](size_t at) { return std::stoi(stage.substr(at, 2), nullptr, 16); };
-        send("Emulation.setDefaultBackgroundColorOverride",
-             {{"color", {{"r", channel(1)}, {"g", channel(3)}, {"b", channel(5)}, {"a", 1}}}}, child);
+        apply_page_background();
       }
       send("Page.getFrameTree", {}, child, [this, child](const Json& tree) {
         main_frame_ = tree.at("frameTree").at("frame").at("id").get<std::string>();
@@ -844,6 +846,15 @@ void PublicBrowser::did_present() {
   if (auto commit = ff_browser_view_take_commit(view_))
     submissions_.push_back({presentation_.swap_serial(), commit, std::chrono::steady_clock::now()});
 }
+void PublicBrowser::apply_page_background() {
+  const auto stage = display_color(occurrence_.display.value("background", "#000000"));
+  if (stage == page_background_) return;
+  page_background_ = stage;
+  const auto channel = [&](size_t at) { return std::stoi(stage.substr(at, 2), nullptr, 16); };
+  send("Emulation.setDefaultBackgroundColorOverride",
+       {{"color", {{"r", channel(1)}, {"g", channel(3)}, {"b", channel(5)}, {"a", 1}}}}, session_);
+}
+
 void PublicBrowser::update() {
   const auto previous_revision=occurrence_.display_revision;
   const auto old_bounds=presentation_.bounds(occurrence_.display);
@@ -854,6 +865,9 @@ void PublicBrowser::update() {
     occurrence_.display = playback_.visible()->display;
     occurrence_.display_revision = playback_.visible()->display_revision;
   }
+  // A background change (preview or saved) reaches the page's default
+  // colour too, or its unpainted areas keep the old one beside the new stage.
+  if (!bundled_ && !session_.empty()) apply_page_background();
   // The work was told fit or crop in its URL. ff-player rebuilt the iframe URL
   // when the setting changed; restart the occurrence to do the same.
   if (hinted_fill_ && *hinted_fill_ != (occurrence_.display.value("scaling", "fit") == "fill")) hint_stale_ = true;

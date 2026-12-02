@@ -223,6 +223,11 @@ class Worker {
           glBindFramebuffer(GL_FRAMEBUFFER,0);
         }else{
           feedback_.reset();SDL_HideWindow(window_);
+          // The hide is only queued on the Wayland connection, and this loop
+          // stops polling SDL once direct output is off. Unsent, the stale
+          // fullscreen surface stays above the host: the next work's loading
+          // cover, its fade, the pointer and failure panels are all hidden.
+          SDL_PumpEvents();
           glBindFramebuffer(GL_FRAMEBUFFER,fbo_);
           ff::send_media(channel,{{"event","property"},{"name","presentationPath"},{"value","composited"}});
         }
