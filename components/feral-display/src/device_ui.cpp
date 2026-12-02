@@ -425,6 +425,16 @@ const std::optional<Occurrence>& TitleCardClock::artwork(uint64_t now, const std
 }
 
 bool TitleCardClock::visible(uint64_t now,bool titled,bool work_ready,bool can_show) {
+  const bool shown=covering(now,titled,work_ready,can_show);
+  if (shown!=shown_) {
+    fade_from_=opacity(now);
+    fade_at_=now;
+    shown_=shown;
+  }
+  return shown;
+}
+
+bool TitleCardClock::covering(uint64_t now,bool titled,bool work_ready,bool can_show) {
   const auto hour=(now-start_)/hour_ms;
   if (hour!=hour_) {
     hour_=hour;

@@ -117,6 +117,14 @@ int main(int argc,char** argv){
     clock.select("covered",5000000);
     check(!clock.visible(5000000,true,true,false) && clock.visible(5040000,true,true),"Setup cannot consume an unseen title");
     check(!clock.visible(5043000,true,true,false) && clock.visible(5053000,true,true) && !clock.visible(5060000,true,true),"An interruption pauses the readable interval");
+    ff::TitleCardClock fade;
+    fade.select("fade",0);
+    check(fade.visible(0,true,true) && fade.opacity(0)==0 && fade.opacity(450)>0 && fade.opacity(450)<1 && fade.opacity(900)==1,"The card fades in over 900 ms");
+    check(fade.visible(9999,true,true) && !fade.visible(10000,true,true) && fade.opacity(10000)==1,"The fade does not shorten the card's ten seconds");
+    check(fade.opacity(10450)>0 && fade.opacity(10450)<1 && fade.opacity(10900)==0,"The card fades out over 900 ms");
+    fade.select("interrupted",20000);
+    check(fade.visible(20000,true,true) && !fade.visible(20450,true,true,false) && fade.opacity(20450)>0 && fade.opacity(20450)<1 && fade.opacity(21350)==0,
+          "A card covered mid-fade leaves from the opacity on screen");
     const auto moving=ff::render_pointer(40,false),pressed=ff::render_pointer(40,true);
     check(moving.hotspot==pressed.hotspot && moving.image.rgba!=pressed.image.rgba,"Pointer feedback must preserve its hotspot");
     save(moving.image,std::string(argv[2])+"/pointer-moving.png");
@@ -132,9 +140,10 @@ int main(int argc,char** argv){
     for(auto [w,h]:{std::pair{1920,1080},std::pair{1080,1920},std::pair{1920,1920},std::pair{3840,2160}}){
       auto result=ff::render_panel(claim,w,h);check(result.width==w&&result.height==h&&result.rgba[3]==209,"Panel dimensions or 82% dimming changed");
       if(w==1080 && h==1920){
-        // 3.0.1 places the claim frame at y=972. A wrapped title moves it
-        // 41px down; sample the solid white top padding, above the QR cells.
-        check(result.rgba[(size_t(982)*w+w/2)*4]==255,"Portrait claim title wrapped and displaced the QR");
+        // With the 3.1.0 copy (title, one two-line instruction) the claim
+        // frame sits at y=878. A wrapped title moves it 41px down; sample
+        // the solid white top padding, above the QR cells.
+        check(result.rgba[(size_t(888)*w+w/2)*4]==255,"Portrait claim title wrapped and displaced the QR");
       }
       save(result,std::string(argv[2])+"/claim-"+std::to_string(w)+"x"+std::to_string(h)+".png");
       save(ff::render_panel(wifi,w,h),std::string(argv[2])+"/wifi-"+std::to_string(w)+"x"+std::to_string(h)+".png");

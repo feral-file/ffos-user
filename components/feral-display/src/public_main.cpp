@@ -228,9 +228,7 @@ extern "C" int ff_host(int argc, char** argv) {
         transition.reset();
         stage_fading = false;
       }
-      const bool setup_visible = !playback.overlay().is_null() &&
-                                 playback.overlay().value("owner", "") == "setup" &&
-                                 !playback.visible() && !playback.thermal_hold();
+      const bool setup_visible = playback.setup_active() && !playback.visible() && !playback.thermal_hold();
       if (setup_visible) {
         backdrop_fade_at = 0;
         if (!backdrop_attempted) {
@@ -489,7 +487,14 @@ extern "C" int ff_host(int argc, char** argv) {
         auto* outgoing = frames_for(transition->outgoing);
         if (!transition->started && !commit.empty() && configuration_ready &&
             (!transition->staged || stage_requested))
-          transition->started = now_ms;
+          // Under the loading cover there is nothing to fade from: start the
+          // fade at its end, so the next work follows the cover directly and
+          // the previous one never shows again (3.1.0 held the cover until
+          // the new work was up). Decided here and not by skipping the
+          // transition: `started` is kept until a frame is really submitted,
+          // while the cover flag drops on the first draw call, shown or not.
+          transition->started = presentation.loading_cover()
+                                    ? now_ms - int64_t(2 * transition->duration) : now_ms;
         const auto opacity = transition->started
                                  ? ff::artwork_fade(now_ms - *transition->started,
                                                     transition->duration, transition->sequential)

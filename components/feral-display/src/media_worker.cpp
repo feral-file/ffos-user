@@ -215,6 +215,18 @@ class Worker {
       }
       if(want_direct_ && *want_direct_!=bool(feedback_) && !in_flight){
         if(*want_direct_){
+          // Mesa keeps a back buffer it has already handed out through a
+          // resize, and the hidden window's is 16x16: the first frame after
+          // showing would be that buffer stretched over the whole output (a
+          // black flash of about 50 ms, measured on FF1). Spend it now, while
+          // the surface has no role and shows nothing, so the first visible
+          // frame is allocated at the fullscreen size. SDL detaches the
+          // buffer again before it creates the toplevel (traced with
+          // sdl2-compat 2.32.70 on SDL3 3.4.12; an SDL that did not would
+          // fail every direct entry with a Wayland protocol error).
+          ff::require(SDL_GL_SetSwapInterval(0)==0,"media_graphics",SDL_GetError());
+          glBindFramebuffer(GL_FRAMEBUFFER,0);
+          eglSwapBuffers(eglGetCurrentDisplay(),eglGetCurrentSurface(EGL_DRAW));
           SDL_SetWindowSize(window_,width_,height_);
           ff::require(SDL_SetWindowFullscreen(window_,SDL_WINDOW_FULLSCREEN_DESKTOP)==0,"media_graphics",SDL_GetError());
           SDL_ShowWindow(window_);SDL_ShowCursor(SDL_DISABLE);
@@ -223,6 +235,11 @@ class Worker {
           glBindFramebuffer(GL_FRAMEBUFFER,0);
         }else{
           feedback_.reset();SDL_HideWindow(window_);
+          // The hide is only queued on the Wayland connection, and this loop
+          // stops polling SDL once direct output is off. Unsent, the stale
+          // fullscreen surface stays above the host: the next work's loading
+          // cover, its fade, the pointer and failure panels are all hidden.
+          SDL_PumpEvents();
           glBindFramebuffer(GL_FRAMEBUFFER,fbo_);
           ff::send_media(channel,{{"event","property"},{"name","presentationPath"},{"value","composited"}});
         }

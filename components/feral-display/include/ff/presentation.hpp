@@ -1,4 +1,5 @@
 #pragma once
+#include "ff/stage_ease.hpp"
 #include "ff/playback.hpp"
 #include "ff/device_ui.hpp"
 #include "ff/display.hpp"
@@ -51,6 +52,10 @@ class Presentation {
   bool events(const std::function<void(const Json&)>& input);
   Bounds bounds(const Json& display) const;
   bool can_present_direct(const Occurrence& occurrence,const Playback& playback) const;
+  // True when the last draw() call chose the "Loading..." cover. The next work
+  // then follows it directly, as on the 3.1.0 player: a fade would bring the
+  // previous work back from under the cover first.
+  bool loading_cover() const { return loading_cover_; }
   int width() const { return width_; }
   int height() const { return height_; }
   void pointer(double x, double y, bool button_down);
@@ -90,7 +95,9 @@ class Presentation {
   FrameClock draw_clock_;
   GLuint last_frame_texture_ = 0;
   uint64_t last_frame_number_ = 0;
-  using DrawKey = std::tuple<uint64_t, GLuint, uint64_t, std::string, int, int, bool, std::string, bool, double, double, int, GLuint, uint64_t, float, GLuint, uint64_t, float, float>;
+  using DrawKey = std::tuple<uint64_t, GLuint, uint64_t, std::string, int, int, bool, std::string, bool, double, double, int, GLuint, uint64_t, float, GLuint, uint64_t, float, float, float, float>;
+  StageEase stage_ease_;
+  bool loading_cover_ = false;
   std::optional<DrawKey> draw_key_;
   std::string last_frame_occurrence_;
   void activate();
