@@ -81,7 +81,8 @@ func isArtworkPlaying(playerStatus *PlayerStatus) bool {
 	if playerStatus.IsPaused == nil {
 		return false
 	}
-	if playerStatus.Runtime != nil && playerStatus.Runtime.Presented == nil {
+	// IsPaused only says "asleep"; a stopped host is not playing either.
+	if playerStatus.Runtime != nil && (playerStatus.Runtime.Presented == nil || playerStatus.Runtime.Stopped) {
 		return false
 	}
 

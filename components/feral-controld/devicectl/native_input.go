@@ -191,13 +191,27 @@ func gestureSteps(command commands.Type, args []byte) ([]inputStep, error) {
 		if held {
 			button(1, true, 1)
 		}
+		// The host answers input once per drawn frame, so every step costs a
+		// frame while a heavy work is on screen. A plain cursor move only
+		// needs where the cursor ends up: send the batch as one step. A drag
+		// with the button held keeps every point, because the work sees the
+		// path (at most maxClickAndDragCursorOffsets of them).
+		var sumX, sumY float64
 		for _, offset := range in.Offsets {
 			dx, dy := offset.DX, offset.DY
 			if math.Hypot(dx, dy) > 150 {
 				dx = max(-25, min(25, dx))
 				dy = max(-25, min(25, dy))
 			}
-			add(map[string]any{"kind": "move", "dx": dx, "dy": dy, "referenceWidth": 1920})
+			if held {
+				add(map[string]any{"kind": "move", "dx": dx, "dy": dy, "referenceWidth": 1920})
+			}
+			sumX, sumY = sumX+dx, sumY+dy
+		}
+		if !held {
+			// The host bounds one move to 16384 on each axis.
+			sumX, sumY = max(-16384, min(16384, sumX)), max(-16384, min(16384, sumY))
+			add(map[string]any{"kind": "move", "dx": sumX, "dy": sumY, "referenceWidth": 1920})
 		}
 		if held {
 			button(1, false, 1)

@@ -72,6 +72,40 @@ func TestRefreshKeepsPreResolutionFenceAndNeverRetries(t *testing.T) {
 	require.Contains(t, string(body), "outcome_unknown")
 	require.Equal(t, 2, f.calls)
 }
+
+// A phone reads a display reply's error key: absent means "FF1 couldn't
+// display this playlist", "contentBlocked" names the policy, and any other
+// text means "Couldn't reach FF1, try again". Only the host's verdict on the
+// document may take the first two shapes.
+func TestDisplayReplyShapeTellsRefusalFromTransportFailure(t *testing.T) {
+	sleep := commands.Command{Type: commands.CMD_SET_SLEEP_MODE, Arguments: map[string]any{"sleepMode": true}}
+	for _, tc := range []struct {
+		name    string
+		command commands.Command
+		err     error
+		want    map[string]any
+	}{
+		{"host rejects the document", cast(), &playerlink.RemoteError{Code: "playlist_invalid", Message: "Artwork item exceeds 64 KiB"},
+			map[string]any{"ok": false, "code": "playlist_invalid"}},
+		{"policy excludes every work", cast(), &playerlink.RemoteError{Code: "content_blocked", Message: "No item is allowed by the content policy; current playback retained"},
+			map[string]any{"ok": false, "code": "content_blocked", "error": "contentBlocked"}},
+		{"stale fence stays retryable", cast(), &playerlink.RemoteError{Code: "stale_generation", Message: "new cast"},
+			map[string]any{"ok": false, "code": "stale_generation", "error": "new cast"}},
+		{"host unavailable stays retryable", cast(), &playerlink.RemoteError{Code: "unavailable", Message: "Renderer is restarting"},
+			map[string]any{"ok": false, "code": "unavailable", "error": "Renderer is restarting"}},
+		{"transport failure stays retryable", cast(), errors.New("transport lost"),
+			map[string]any{"ok": false, "code": "outcome_unknown", "error": "Native command result is unknown; reconcile status before retrying"}},
+		{"other commands keep the host's explanation", sleep, &playerlink.RemoteError{Code: "playlist_invalid", Message: "not a display request"},
+			map[string]any{"ok": false, "code": "playlist_invalid", "error": "not a display request"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := &Native{Player: &fakePlayer{err: tc.err}}
+			reply, err := n.Send(t.Context(), tc.command)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, reply.(map[string]any)["message"])
+		})
+	}
+}
 func TestDisplayAtCompilesWithoutFilteringAndBootIsAtomic(t *testing.T) {
 	c := cast()
 	c.Arguments["intent"] = map[string]any{"action": "display_at_boot"}
