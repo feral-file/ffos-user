@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -263,4 +264,80 @@ func TestNativePlayerMemoFollowsThePresentedDocument(t *testing.T) {
 	got, err = player.FetchPlayerStatus(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "incoming", got.Playlist.ID)
+}
+
+// isPaused is the controller's "asleep" flag (the 3.1.0 web player set it only
+// on its sleep screen). A phone reads it as "Sleeping" and stops polling, so
+// no other host state may raise it.
+func TestNativeStatusReportsPausedOnlyWhenSleeping(t *testing.T) {
+	tests := []struct {
+		name        string
+		mutate      func(*playerlink.Snapshot)
+		wantPaused  bool
+		wantPlaying bool
+	}{
+		{name: "playing", mutate: func(*playerlink.Snapshot) {}, wantPlaying: true},
+		{name: "sleeping", mutate: func(s *playerlink.Snapshot) { s.Sleeping = true }, wantPaused: true},
+		{name: "stopped", mutate: func(s *playerlink.Snapshot) { s.Stopped = true }},
+		{name: "media held before autoplay", mutate: func(s *playerlink.Snapshot) { s.MediaPaused = true }, wantPlaying: true},
+		{name: "host paused", mutate: func(s *playerlink.Snapshot) { s.Paused = true }, wantPlaying: true},
+		{name: "stopped and sleeping", mutate: func(s *playerlink.Snapshot) { s.Stopped, s.Sleeping = true, true }, wantPaused: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := nativeSnapshot()
+			tt.mutate(&s)
+			got, err := NativePlayerStatus(s)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantPaused, *got.IsPaused)
+			require.Equal(t, s.Stopped, got.Runtime.Stopped)
+			require.Equal(t, s.Sleeping, got.Runtime.Sleeping)
+			require.Equal(t, tt.wantPlaying, isArtworkPlaying(got))
+		})
+	}
+}
+
+func TestNativeStatusReportsPlayOrderWhileShuffled(t *testing.T) {
+	document := json.RawMessage(`{"dpVersion":"1.0.0","id":"p","title":"t","items":[{"id":"a","source":"https://example.org/a"},{"id":"b","source":"https://example.org/b"},{"id":"c","source":"https://example.org/c"}]}`)
+	owns, foreign := true, false
+	occurrence := func(index int) *playerlink.Occurrence {
+		return &playerlink.Occurrence{ID: "occurrence", Index: index, Generation: 2, Stage: "presented", NavigationCommitted: true, Context: "personal",
+			Item: json.RawMessage(`{"id":"a","source":"https://example.org/a"}`), Display: playerlink.Display{Scaling: "fit", Margin: json.RawMessage(`0`), Background: "#000000"}}
+	}
+	for _, tc := range []struct {
+		name      string
+		shuffle   bool
+		order     []int
+		owns      *bool
+		wantItems []string
+		wantIndex int
+	}{
+		{"shuffled order and position", true, []int{2, 0, 1}, &owns, []string{"c", "a", "b"}, 1},
+		{"not shuffled keeps document order", false, []int{2, 0, 1}, &owns, []string{"a", "b", "c"}, 0},
+		{"outgoing work of an older cast keeps document order", true, []int{2, 0, 1}, &foreign, []string{"a", "b", "c"}, 0},
+		{"order of the wrong length is ignored", true, []int{1, 0}, &owns, []string{"a", "b", "c"}, 0},
+		{"order that is not a permutation is ignored", true, []int{0, 0, 1}, &owns, []string{"a", "b", "c"}, 0},
+		{"older host without an order", true, nil, &owns, []string{"a", "b", "c"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := nativeSnapshot()
+			snapshot.Shuffle, snapshot.Order, snapshot.PresentedOwnsCast = tc.shuffle, tc.order, tc.owns
+			snapshot.Playlist, snapshot.PresentedPlaylist = document, document
+			snapshot.Selected, snapshot.Presented = occurrence(0), occurrence(0)
+			got, err := NativePlayerStatus(snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []string
+			for _, item := range *got.Items {
+				ids = append(ids, item.ID)
+			}
+			if !slices.Equal(ids, tc.wantItems) || *got.Index != tc.wantIndex {
+				t.Fatalf("items %v index %d, want %v index %d", ids, *got.Index, tc.wantItems, tc.wantIndex)
+			}
+			if got.Playlist.Items[0].ID != "a" {
+				t.Fatalf("playlist document must stay in document order, got %q first", got.Playlist.Items[0].ID)
+			}
+		})
+	}
 }

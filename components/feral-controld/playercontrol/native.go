@@ -63,6 +63,32 @@ func controlFailure(code, message string) (interface{}, error) {
 	return map[string]any{"message": map[string]any{"ok": false, "code": code, "error": message}}, nil
 }
 
+// displayRefusal shapes the host's answer to a display request for
+// controllers, which tell "the device said no" from "the device could not be
+// reached" by the error key alone (the web player's contract, still what
+// phones in the field parse):
+//
+//   - no error key: the device refused this playlist; nothing to retry.
+//   - error "contentBlocked": every work is excluded by the content policy.
+//   - any other error text: treated as a transport failure, offered a retry.
+//
+// So only the host's verdicts on the document itself take the first two
+// shapes. Every other code (stale fences, deadlines, unavailable) keeps the
+// retryable shape, because a retry can succeed. The host's prose stays in the
+// journal: it is the only place that says which rule the playlist broke.
+func (h *Native) displayRefusal(remote *playerlink.RemoteError) (interface{}, error) {
+	switch remote.Code {
+	case "content_blocked":
+		return map[string]any{"message": map[string]any{"ok": false, "code": remote.Code, "error": "contentBlocked"}}, nil
+	case "playlist_invalid":
+		if h.Logger != nil {
+			h.Logger.Warn("Native player refused the playlist", zap.String("code", remote.Code), zap.String("reason", remote.Message))
+		}
+		return map[string]any{"message": map[string]any{"ok": false, "code": remote.Code}}, nil
+	}
+	return controlFailure(remote.Code, remote.Message)
+}
+
 // Send is the external-command translation boundary. The host sees
 // only typed playback operations; neither controller names nor JavaScript cross
 // the socket. Resolution and admission have already run in Process.
@@ -121,6 +147,9 @@ func (h *Native) Send(ctx context.Context, command commands.Command) (interface{
 	if err = h.Player.Call(ctx, method, params, &receipt, fence); err != nil {
 		var remote *playerlink.RemoteError
 		if errors.As(err, &remote) {
+			if command.Type == commands.CMD_DISPLAY_PLAYLIST {
+				return h.displayRefusal(remote)
+			}
 			return controlFailure(remote.Code, remote.Message)
 		}
 		if h.Logger != nil {

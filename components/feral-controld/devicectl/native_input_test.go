@@ -264,3 +264,23 @@ func TestPhoneKeyboardUsages(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeInputPlainMoveIsOneStep(t *testing.T) {
+	raw := []byte(`{"cursorOffsets":[{"dx":3,"dy":1},{"dx":4,"dy":-2},{"dx":400,"dy":-400}]}`)
+	moved, err := gestureSteps(commands.CMD_MOUSE_DRAG_EVENT, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The jump over 150 is clamped to 25 per axis before it is added.
+	if len(moved) != 1 || moved[0].event["dx"] != float64(32) || moved[0].event["dy"] != float64(-26) {
+		t.Fatalf("plain move = %+v, want one step of (32,-26)", moved)
+	}
+	dragged, err := gestureSteps(commands.CMD_MOUSE_CLICK_AND_DRAG_EVENT, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Press, one move per point, release: the work sees the drag path.
+	if len(dragged) != 5 || dragged[1].event["dx"] != float64(3) || dragged[3].event["dx"] != float64(25) {
+		t.Fatalf("held drag = %+v, want press, three moves, release", dragged)
+	}
+}
