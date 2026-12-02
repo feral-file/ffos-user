@@ -40,9 +40,12 @@ type nativeInput struct {
 	after   func(time.Duration, func()) // nil means time.AfterFunc
 }
 
-// dragRelease is how long after the last batch the button is released. The
-// phone sends a batch about every 60 ms; a longer gap than this is a new press.
-const dragRelease = 150 * time.Millisecond
+// dragRelease is how long after the last batch the button is released; a
+// longer gap is a new press. Batches come about every 60 ms on the LAN but
+// only once per round trip through the relay, about 250 ms, so the wait has
+// to outlast that. Its cost is a later release after the finger lifts, and
+// any other gesture ends the hold at once.
+const dragRelease = 600 * time.Millisecond
 
 func leftButton(down bool, occurrence string) map[string]any {
 	return map[string]any{"kind": "button", "button": 1, "down": down, "clicks": 1, "occurrence": occurrence}
