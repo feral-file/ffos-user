@@ -435,6 +435,9 @@ type Status struct {
 	// unauthenticated status, so a forged one must only ever cost a verified
 	// refusal and a plain retry (feral-file#3597).
 	Features []string `json:"features,omitempty"`
+	// Limits are the playlist sizes this device accepts (§11). Absent on
+	// older firmware, where a sender applies no local playlist check.
+	Limits *Limits `json:"limits,omitempty"`
 	// LAN is the owner's switch, LANOpen or LANClosed, present only while
 	// the device has an owner (§11). Absent means closed or unknown to a
 	// client.
@@ -471,6 +474,37 @@ func Features() []string { return []string{FeatureDP1CallGz, FeaturePlayerStatus
 // A fresh slice each call.
 func DisplayFeatures() []string { return []string{FeatureDP1CallGz} }
 
+// Limits are the playlist sizes this device accepts, for the §11 status
+// block and a display grant's getDeviceStatus reply (feral-file#3597 step 3).
+// A sender refuses a larger document locally, with a "too large" message,
+// and compresses only up to InlineBytes. Like Features, it is read from an
+// unauthenticated status: a wrong value costs a refused cast, nothing more.
+type Limits struct {
+	// PlaylistItems and PlaylistBytes are the player's caps on one playlist:
+	// its item count and its size as compact JSON.
+	PlaylistItems int `json:"playlistItems"`
+	PlaylistBytes int `json:"playlistBytes"`
+	// InlineBytes is the largest document a sender should send as
+	// `dp1_call_gz`: the smaller of the player's byte cap and the inflate cap.
+	InlineBytes int `json:"inlineBytes"`
+}
+
+// The player's caps today (feral-display validate_playlist: 4,096 items,
+// 1 MiB). Step 3 raises them and has the player report them in its hello;
+// until then they are fixed here, and a change to the player's caps must
+// change these with it.
+const (
+	PlayerPlaylistItems = 4096
+	PlayerPlaylistBytes = 1 << 20
+)
+
+// CurrentLimits returns the limits this build advertises. InlineBytes is the
+// player's byte cap: dp1.MaxInflatedInlineBytes (2.25 MiB) is larger, but a
+// document the player refuses is no use inflating. A test pins that order.
+func CurrentLimits() Limits {
+	return Limits{PlaylistItems: PlayerPlaylistItems, PlaylistBytes: PlayerPlaylistBytes, InlineBytes: PlayerPlaylistBytes}
+}
+
 // SetTransports records the configured transports reported in Status. Call
 // once at wiring time.
 func (a *Authority) SetTransports(ts []string) {
@@ -487,7 +521,8 @@ func (a *Authority) DialsRelayV2() bool {
 // Status returns the public status block. A locked device has no profile it
 // can vouch for, so it omits it.
 func (a *Authority) Status() Status {
-	st := Status{V: 1, State: a.State(), Features: Features()}
+	limits := CurrentLimits()
+	st := Status{V: 1, State: a.State(), Features: Features(), Limits: &limits}
 	if ts := a.transports.Load(); ts != nil {
 		st.Transports = slices.Clone(*ts)
 	}

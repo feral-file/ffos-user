@@ -769,8 +769,9 @@ before execution (§6). It may send:
 `op:"cmd"`, `cmd:"displayPlaylist"` whose `req` is **the exact Play shape**
 (`isPlayCastShape`), executed as the principal
 `{controllerId, role:"display"}`; `getDeviceStatus` with `req:{}` over
-relay v2, returning only `res.screenRotation` and `res.features` (the
-§11 `control.features` list, which a display grant cannot otherwise read);
+relay v2, returning only `res.screenRotation`, `res.features` (the
+§11 `control.features` list, which a display grant cannot otherwise read)
+and `res.limits` (the §11 `control.limits` object);
 and its own self-revoke
 (`revokeController{ctl:<own>}`, the site's unpair). Every other command,
 every other `req` shape, and every non-`cmd` op (`enroll`,
@@ -1587,6 +1588,20 @@ reply rather than `bad_envelope`.
   `getDeviceStatus` reply (§5.7), the subset it can use: `"dp1_call_gz"`
   only (it receives no notifications and may not send `setStatusForm` or
   `getPlaylistItems`).
+  `control.limits` is the playlist sizes this device accepts:
+  `{"playlistItems":4096,"playlistBytes":1048576,"inlineBytes":1048576}`
+  on this firmware. `playlistItems` and `playlistBytes` are the player's
+  caps on one playlist (its item count, and its size as compact JSON as
+  the player serializes it, so a sender's own count can differ slightly
+  near the edge); `inlineBytes` is the largest document a sender should
+  send as `dp1_call_gz`: the smaller of the player's byte cap and what the
+  device will inflate. A sender refuses a larger document locally with a
+  "too large" message and compresses only up to `inlineBytes`. An absent
+  `limits`, or an absent member, means older firmware: the sender applies
+  no local check for it and shows the device's own refusal. Clients ignore
+  members they do not know. Like `features`, it is an unauthenticated
+  hint; a wrong value costs a refused cast. A display grant reads the same object
+  as `res.limits` of its `getDeviceStatus` reply (§5.7).
 - With the protocol on, the claim QR appends four pipe fields to the
   existing six in every state but `locked`:
   `…|<setup_phase>|<inv>|<thumb(sig)>|<thumb(enc)>|<gen>`. `<inv>` is the

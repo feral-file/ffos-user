@@ -279,6 +279,8 @@ bool Playback::allowed(const Json& item, const Json& s) const {
 }
 void Playback::validate_playlist(const Json& playlist, bool restoring) const {
   require(playlist.is_object() && playlist.contains("items") && playlist["items"].is_array(), "playlist_invalid", "Playlist must contain items");
+  // These two caps are advertised to senders by feral-controld as constants
+  // (control.CurrentLimits, feral-file#3597 step 3): change them together.
   require(playlist["items"].size() <= 4096, "playlist_invalid", "At most 4096 items are allowed");
   // Leave room for occurrence snapshots and durable history within 4 MiB.
   require(playlist.dump().size()<=1024*1024,"playlist_invalid","Playlist exceeds 1 MiB");

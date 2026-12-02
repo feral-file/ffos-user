@@ -1,7 +1,35 @@
 #include "ff/protocol.hpp"
+#include "ff/sha256.hpp"
 #include <algorithm>
 
 namespace ff {
+namespace {
+// The identity of a mutating request for its receipt: the SHA-256 of the
+// request serialized without `id` and `deadlineMs`, which a retry may change.
+// It replaces the serialized text itself, which made every receipt hold a
+// copy of the playlist it carried; at the receipt bound of 8 frames that was
+// up to 32 MiB at today's frame size (feral-file/feral-file#3597, step 3).
+// Equal requests still give equal fingerprints, and a different operation
+// under a reused key still differs.
+//
+// The text is built member by member, in the object's own (sorted) order, so
+// it is byte-identical to dumping a copy with those two members erased,
+// without one more copy of the request tree. It still holds the serialized
+// request at once; feeding the digest incrementally would avoid that, if a
+// larger frame ever makes it matter.
+std::string request_fingerprint(const Json& request) {
+  std::string text = "{";
+  for (auto it = request.begin(); it != request.end(); ++it) {
+    if (it.key() == "id" || it.key() == "deadlineMs") continue;
+    if (text.size() > 1) text += ',';
+    text += Json(it.key()).dump();
+    text += ':';
+    text += it.value().dump();
+  }
+  text += '}';
+  return sha256_hex(text);
+}
+}
 std::string frame(const Json& value) {
   auto body = value.dump();
   require(!body.empty() && body.size() <= max_frame, "frame_size", "Reply exceeds frame limit");
@@ -53,8 +81,7 @@ Json Protocol::receive(Connection& connection, const Json& r) {
         require(r.value("instance", "") == playback_.instance(), "stale_instance", "Runtime restarted; negotiate and reconcile before retrying");
         auto key = string_field(r, "key", 64);
         receipt_key = Json::array({connection.client,key}).dump();
-        auto canonical = r; canonical.erase("id"); canonical.erase("deadlineMs");
-        fingerprint = canonical.dump();
+        fingerprint = request_fingerprint(r);
         auto prior = receipts_.find(receipt_key);
         if (prior != receipts_.end()) {
           require(prior->second.fingerprint == fingerprint, "idempotency_conflict", "Key reused with a different operation");

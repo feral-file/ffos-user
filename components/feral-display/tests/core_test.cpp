@@ -141,6 +141,12 @@ int main(int argc, char** argv) {
       auto reply = wire.receive(c, request); auto id = p.desired()->id;
       check(reply.contains("result"), "Mutation accepted");
       request["id"] = "again"; check(wire.receive(c, request)["result"] == reply["result"] && p.desired()->id == id, "Duplicate returns receipt without replay");
+      // The receipt fingerprint is a digest of the request without id and
+      // deadlineMs (feral-file#3597 step 3): a retry may change both, and any
+      // other difference is still a different operation.
+      request["deadlineMs"] = ff::wall_ms() + 2000; check(wire.receive(c, request)["result"] == reply["result"] && p.desired()->id == id, "Retry with a new deadline returns the receipt");
+      { auto changed = request; changed["params"] = {{"extra", true}}; check(wire.receive(c, changed)["error"]["code"] == "idempotency_conflict", "Changed params under a reused key conflict"); }
+      { auto changed = request; changed["ifRevision"] = p.revision(); check(wire.receive(c, changed)["error"]["code"] == "idempotency_conflict", "An added member under a reused key conflicts"); }
       request["method"] = "playback.stop"; check(wire.receive(c, request)["error"]["code"] == "idempotency_conflict", "Conflicting retry fails");
       request["key"] = "new"; request["generation"] = uint64_t(0); check(wire.receive(c, request)["error"]["code"] == "stale_generation", "Stale operation fails");
       sqlite3* db; sqlite3_open(path.c_str(), &db); sqlite3_exec(db, "BEGIN EXCLUSIVE", nullptr, nullptr, nullptr);
