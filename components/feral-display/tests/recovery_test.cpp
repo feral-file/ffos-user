@@ -167,7 +167,8 @@ int main(){
     p.tick(now+200000,now+200000);check(!p.desired(),"Stop must cancel pending recovery");
     p.command("playback.replace",{{"playlist",playlist()}});auto outgoing=p.desired()->id;
     p.committed(outgoing);p.presented(outgoing);
-    p.command("playback.replace",{{"playlist",playlist()}});auto incoming=p.desired()->id;
+    auto replacement=playlist();replacement["items"][0]["id"]="replacement-work";
+    p.command("playback.replace",{{"playlist",replacement}});auto incoming=p.desired()->id;
     auto before_release=releases;p.failed(outgoing,"Outgoing renderer terminated");
     check(!p.visible()&&releases>before_release,"Failed outgoing artwork must retire and release its input");
     check(p.desired()->id==incoming&&p.desired()->stage=="loading","Outgoing failure must not change incoming selection");
@@ -176,11 +177,14 @@ int main(){
     revision=p.revision();p.failed(outgoing,"Duplicate");check(p.revision()==revision,"Retired outgoing callback must be ignored");
     p.committed(incoming);p.presented(incoming);
     check(p.snapshot()["presentationFailure"].is_null(),"New presentation must clear outgoing failure");
-    auto held=playlist();held["items"][0]["display"]={{"autoplay",false}};
+    // The device-wide permission is the only source of an autoplay hold.
+    auto held=playlist();held["items"][0]["id"]="held-work";
+    p.command("artworkPermissions.set",{{"autoplay",false}});
     p.command("playback.replace",{{"playlist",held}});check(p.media_paused(),"Fixture must begin on autoplay hold");
     p.command("playback.pause",{{"paused",false}});check(!p.media_paused(),"Resume must release autoplay hold");
     p.failed(p.desired()->id,"Temporary decoder failure");p.tick(now+201000,now+201000);
     check(!p.media_paused(),"Automatic recovery must preserve explicit resume of autoplay-disabled media");
+    p.command("artworkPermissions.set",{{"autoplay",true}});
     p.command("playback.sleep",{{"sleeping",true}});expect_no_artwork();
     p.command("playback.sleep",{{"sleeping",false}});p.command("playback.stop",ff::Json::object());expect_no_artwork();
     auto mixed=playlist();mixed["items"].push_back({{"source","https://example.org/healthy"},{"duration",0}});

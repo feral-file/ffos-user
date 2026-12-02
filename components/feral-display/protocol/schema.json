@@ -1492,6 +1492,14 @@
         "shuffle": {
           "type": "boolean"
         },
+        "order": {
+          "type": "array",
+          "maxItems": 4096,
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
         "artworkPermissions": {
           "$ref": "#/$defs/artworkPermissions"
         },

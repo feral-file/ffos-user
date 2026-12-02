@@ -140,7 +140,8 @@ int main(){
       p.command("policy.set",permissive);
       p.command("playback.replace",{{"playlist",playlist("mature")},{"context","curated"}});
       id=p.desired()->id;p.committed(id);p.presented(id);
-      p.command("playback.replace",{{"playlist",playlist()},{"context","personal"}});
+      auto personal=playlist();personal["items"][0]["id"]="personal-work";
+      p.command("playback.replace",{{"playlist",personal},{"context","personal"}});
       check(p.visible()->id==id,"Test requires outgoing curated frame during incoming personal load");
       auto incoming=p.desired()->id;p.command("policy.set",restrictive);
       check(!p.visible()&&p.desired()->id==incoming,"Policy must retire blocked outgoing frame using its own context");
@@ -212,8 +213,7 @@ int main(){
       ff::Store store(path + ff::uuid()); ff::Playback p(store);
       p.tick(1, 1000);
       auto source = playlist();
-      source["items"][0]["display"] = {{"autoplay",autoplay}};
-      source["items"][1]["display"] = {{"autoplay",!autoplay}};
+      p.command("artworkPermissions.set", {{"autoplay",autoplay}});
       p.command("playback.replace", {{"playlist",source}});
       const auto visible = p.desired()->id; p.committed(visible); p.presented(visible);
       if (resumed) p.command("playback.pause", {{"paused",false}});

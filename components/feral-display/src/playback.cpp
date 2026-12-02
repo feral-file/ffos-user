@@ -360,9 +360,49 @@ void Playback::select(bool recovering,bool skipping_failure) {
     state_["playlist"],state_.value("playlistUrl", ""),cast_id_};
   selected_->playlist_digest = playlist_identity_.digest;
   selected_->playlist_bytes = playlist_identity_.bytes;
-  selected_->autoplay_hold = recovering ? previous_autoplay_hold :
-      !global_policy_.at("autoplay").get<bool>() || !selected_->display.value("autoplay", true);
-  selected_at_ = now_;
+  // Only the device-wide permission holds a work. An authored
+  // `display.autoplay: false` is read nowhere on purpose: the FF1 always
+  // plays, and no controller can release a per-work hold (ff-player 3.1.0).
+  selected_->autoplay_hold = recovering ? previous_autoplay_hold : !global_policy_.at("autoplay").get<bool>();
+  selected_at_ = progress_at_ = now_;
+}
+bool Playback::showing(int index) const {
+  return selected_ && presented_ && presented_->id == selected_->id && selected_->stage == "presented" &&
+         selected_->index == index;
+}
+// A cast that lands on the work already on screen (same slot, identical
+// item) keeps its renderer: re-sending a playlist must not restart a
+// generative work. The occurrence moves to the new cast and generation so
+// status, history and later refreshes describe the document now in force;
+// its display is resolved again because the new document may style it
+// differently.
+bool Playback::adopt_presented() {
+  if (state_["playlist"].is_null() || state_["stopped"] == true || state_["sleeping"] == true || thermal_hold_) return false;
+  const auto& items = state_["playlist"]["items"];
+  const int index = state_["index"].get<int>();
+  if (!showing(index) || index >= static_cast<int>(items.size())) return false;
+  const auto& item = items[index];
+  // The whole item must match: a renderer is built from more than its source
+  // (loop, autoplay, manifest), and only an identical item is surely the same.
+  if (item != selected_->item) return false;
+  if (!allowed(item, state_) || held_slot_blocked(state_["playlist"], index, state_)) return false;
+  // eos_pending_ is kept: a kept renderer that already ended must still advance.
+  exhausted_items_.clear(); clear_recovery(); presentation_failure_ = nullptr;
+  auto& kept = *selected_;
+  kept.item = item; kept.generation = generation_; kept.cast_id = cast_id_;
+  kept.defaults = state_["playlist"].value("defaults", Json::object());
+  kept.context = state_["context"].get<std::string>();
+  kept.playlist_title = state_["playlist"].value("title", ""); kept.curator = state_["playlist"].value("curator", "");
+  kept.playlist = state_["playlist"]; kept.playlist_url = state_.value("playlistUrl", "");
+  kept.playlist_digest = playlist_identity_.digest; kept.playlist_bytes = playlist_identity_.bytes;
+  kept.adjustment = Json::object();
+  refresh_display(kept);
+  presented_ = selected_;
+  // Restart the pause clock too, as presented() does: the time paused so
+  // far belongs to the old slot and must not be added to the new one.
+  offline_slot_started_at_ = pause_at_ = now_;
+  ++revision_;
+  return true;
 }
 bool Playback::media_paused(const std::string& occurrence) const {
   // Decode the first frame while paused, then start only once the host has
@@ -397,8 +437,10 @@ void Playback::replace(Json& next, const Json& p) {
   next["stopped"] = items.empty(); next["paused"] = false; next["schedule"] = nullptr;
   next["scheduleOutcome"] = nullptr;
   next["pendingUpdate"] = nullptr; next["updateOutcome"] = nullptr;
-  // Each explicit cast starts a fresh playback mode, matching CanvasService.
-  next["shuffle"] = false; next["loop"] = "playlist";
+  // Shuffle is an order of the previous list and does not carry over. Repeat
+  // is the device's own setting: a viewer who chose Repeat one keeps it for
+  // every work they display until they change it (ff-player 3.1.0).
+  next["shuffle"] = false;
   std::vector<int> order(items.size()); std::iota(order.begin(), order.end(), 0);
   next["order"] = order;
 }
@@ -407,7 +449,9 @@ int Playback::prepare_replace(Json& next,const Json& p){
     replace(next,p);
     // Conditional fallback is checked at the serialized commit boundary, not
     // before controld performs a network fetch that can race a newer cast.
-    if(p.value("onlyIfNoPlaylist",false)&&!state_["playlist"].is_null()&&!state_["playlist"]["items"].empty())
+    // A stopped playlist is retained but plays nothing, so the fallback may
+    // replace it (ff-player cleared the cast on Disconnect).
+    if(p.value("onlyIfNoPlaylist",false)&&!state_["playlist"].is_null()&&!state_["playlist"]["items"].empty()&&state_["stopped"]==false)
       return 0;
     bool reselection = true;
     if(p.contains("activationTimes")){
@@ -694,10 +738,10 @@ Json Playback::command(std::string_view method, const Json& p) {
         require(sources["gatewayHosts"].is_array() && sources["gatewayHosts"].size() <= 1024, "invalid_params", "Invalid gateway host list");
         for (const auto& host : sources["gatewayHosts"]) require(host.is_string() && host.get_ref<const std::string&>().size() <= 253, "invalid_params", "Invalid gateway host");
       }
-      sources_changed = connectivity_known_ && sources != artwork_sources_;
+      sources_changed = connectivity_known_ && !connectivity_assumed_ && sources != artwork_sources_;
       artwork_sources_ = sources;
     }
-    bool was_online=online_;online_=online;connectivity_known_=true;
+    bool was_online=online_;online_=online;connectivity_known_=true;connectivity_assumed_=false;
     const bool went_offline = was_online && !online_;
     if (went_offline && selected_ && presented_ && selected_->id == presented_->id &&
         !offline_slot_started_at_)
@@ -792,7 +836,11 @@ Json Playback::command(std::string_view method, const Json& p) {
     }
     require(allowed(next["playlist"]["items"][index], next) && !held_slot_blocked(next["playlist"], index, next),
             "content_blocked", "Selected work is blocked");
-    next["index"] = index; next["stopped"] = false; reselection = true;
+    // Jumping to the work already on screen starts its slot again and leaves
+    // the renderer alone, as the 3.1.0 timeline did.
+    const bool on_screen = state_["stopped"] == false && showing(index) && selected_->cast_id == cast_id_;
+    next["index"] = index; next["stopped"] = false; reselection = !on_screen;
+    if (on_screen) offline_slot_started_at_ = pause_at_ = now_;
   } else if (method == "playback.refresh") { fields(p, {}); require(selected_.has_value(), "no_artwork", "No active artwork to refresh"); reselection = true; }
   else if (method == "playback.stop" || method == "playback.cancel") { fields(p, {}); next["stopped"] = true; next["cohortPlan"]=nullptr; next["schedule"]=nullptr; next["pendingUpdate"]=nullptr; next["updateOutcome"]=nullptr; reselection = generation = true; }
   else if (method == "playback.sleep") { fields(p, {"sleeping"}); next["sleeping"] = boolean(p, "sleeping"); reselection = next["sleeping"] != state_["sleeping"]; }
@@ -857,6 +905,7 @@ Json Playback::command(std::string_view method, const Json& p) {
     if (presented_) refresh_display(*presented_);
   }
   if (generation) { ++generation_; cast_id_=uuid(); }
+  if (reselection && method == "playback.replace" && adopt_presented()) reselection = false;
   if (reselection) select();
   if (state_["paused"] == true && !was_paused) pause_at_ = now_;
   if (state_["paused"] == false && was_paused) {
@@ -924,6 +973,10 @@ Json Playback::snapshot(bool references) const {
           {"playlistUrl", state_.value("playlistUrl", "")},
           {"artworkPermissions", global_policy_},
           {"loop", state_["loop"]}, {"shuffle", state_["shuffle"]}, {"settings", state_["settings"]},
+          // Document indices of the current playlist in play order. Controllers
+          // list and step the queue in this order; it differs from document
+          // order only while shuffled.
+          {"order", state_.value("order", Json::array())},
           {"context", state_["context"]}, {"overlay", overlay()}, {"online", online_}, {"connectivityKnown",connectivity_known_}, {"media",media_status_}, {"mediaPaused",media_paused()},
           {"schedule",std::move(schedule)},{"scheduleOutcome",state_.value("scheduleOutcome",Json(nullptr))},
           {"pendingUpdate",state_.value("pendingUpdate",Json(nullptr)).is_null()?Json(nullptr):Json{
@@ -948,6 +1001,9 @@ void Playback::media_status(const std::string& id,const Json& status) {
   if(!selected_||selected_->id!=id||now_-media_status_at_<1000)return;
   media_status_=status;media_status_["occurrence"]=id;media_status_["sampledAtMs"]=wall_ms();
   ++revision_;media_status_at_=now_;
+}
+void Playback::progress(const std::string& id) {
+  if (selected_ && selected_->id == id) progress_at_ = now_;
 }
 void Playback::committed(const std::string& id) {
   if (!selected_ || selected_->id != id || selected_->stage == "failed") return;
@@ -1005,17 +1061,28 @@ void Playback::failed(const std::string& id, std::string reason) {
   if (presented_ && presented_->id == id) presented_.reset();
   ++revision_;
 }
+// DP-1 core 3.1-3.2 and 4.1: the item's own duration, then its override, then
+// the playlist default. Zero or absent holds the slot. Resolved at the point
+// of use and never written into the item, which is re-emitted as admitted.
+static double authored_duration(const Json& item, const Json& defaults) {
+  for (const Json* layer : {&item, item.contains("override") ? &item["override"] : nullptr, &defaults}) {
+    if (!layer || !layer->is_object()) continue;
+    const auto found = layer->find("duration");
+    if (found != layer->end() && found->is_number()) return found->get<double>();
+  }
+  return 0;
+}
 double Playback::duration() const {
   if (!selected_) return 0;
   if (selected_->display.value("loop", true) && allows_display_override(selected_->display,"duration") && state_["settings"].contains("durationSeconds") && !state_["settings"]["durationSeconds"].is_null())
     return state_["settings"]["durationSeconds"].get<double>();
-  return selected_->item.value("duration", 0.0);
+  return authored_duration(selected_->item, selected_->defaults);
 }
 bool Playback::waiting_for_refresh_activation() const {
   const auto plan = state_.find("cohortPlan");
   return plan != state_.end() && !plan->is_null() && !plan->value("started", true);
 }
-void Playback::advance(bool skipping_failure) {
+void Playback::advance(bool skipping_failure, bool source_ended) {
   // The old list only supplies the outgoing frame. Its next slot may itself
   // be a work the refreshed source has scheduled for later.
   if (!selected_ || state_["paused"] == true) return;
@@ -1032,7 +1099,17 @@ void Playback::advance(bool skipping_failure) {
       pos = (pos + 1) % order.size();
     }
     if(skipping_failure && exhausted_items_.contains(order[pos]))continue;
-    if (allowed(items[order[pos]], next)) { next["index"] = order[pos]; persist(std::move(next)); select(false,skipping_failure); return; }
+    if (!allowed(items[order[pos]], next)) continue;
+    // A timer that lands on the work already on screen (Repeat one, or the
+    // only playable item) starts its next slot without replacing the
+    // renderer: a generative work must not restart every slot. A source that
+    // reached its end has nothing left to show and is reloaded instead.
+    if (!skipping_failure && !source_ended && order[pos] == selected_->index && presented_ &&
+        presented_->id == selected_->id && selected_->stage == "presented") {
+      offline_slot_started_at_ = now_;
+      return;
+    }
+    next["index"] = order[pos]; persist(std::move(next)); select(false,skipping_failure); return;
   }
 }
 void Playback::ended(const std::string& id) {
@@ -1061,8 +1138,16 @@ void Playback::execute_schedule(int64_t wall_time_ms){
 }
 void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
   wall_now_=wall_time_ms;
-  if (!clock_started_) { selected_at_ = presented_at_ = pause_at_ = monotonic_ms; clock_started_ = true; }
+  if (!clock_started_) { selected_at_ = presented_at_ = pause_at_ = started_at_ = monotonic_ms; clock_started_ = true; }
   now_ = monotonic_ms;
+  // controld normally reports connectivity within seconds of start. If it
+  // never does (crashed or stuck at boot), do not leave the wall black: start
+  // as offline, which plays kept works and is corrected by the first real
+  // report through the ordinary online edge (failed works retry then).
+  if (!connectivity_known_ && now_ - started_at_ >= 15000) {
+    connectivity_known_ = connectivity_assumed_ = true;
+    ++revision_;
+  }
   if (rejection_until_ && now_ >= rejection_until_) {
     rejection_until_ = 0;
     ++revision_;
@@ -1070,7 +1155,14 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
   // A native QR/approval panel can cover an already captured artwork for an
   // arbitrary time. It has loaded successfully but must not enter history or
   // start its duration until uncovered. Navigation alone still times out.
-  if (selected_ && !selected_->frame_available && (selected_->stage == "loading" || selected_->stage == "committed") && now_ - selected_at_ > 60000) failed(selected_->id, "Artwork produced no presentable frame within 60 seconds");
+  // A work that is still receiving bytes is not stuck: a large file on a slow
+  // link gets 60 seconds from its last progress, up to five minutes in all
+  // (ff-player 3.1.0 waited the same way). The browser reports received
+  // bytes and the media worker its read position through progress().
+  if (selected_ && !selected_->frame_available && (selected_->stage == "loading" || selected_->stage == "committed") &&
+      (now_ - std::max(selected_at_, progress_at_) > 60000 || now_ - selected_at_ > 300000))
+    failed(selected_->id, now_ - selected_at_ > 300000 ? "Artwork produced no presentable frame within 5 minutes"
+                                                       : "Artwork produced no presentable frame within 60 seconds");
   if(now_<storage_retry_at_)return;
   try {
     if(state_.contains("cohortPlan")&&!state_["cohortPlan"].is_null()){
@@ -1128,7 +1220,7 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
     if(recovery_attempt_&&selected_&&presented_&&selected_->id==presented_->id&&now_-presented_at_>=60000){
       clear_recovery();++revision_;
     }
-    if(eos_pending_ && selected_ && presented_ && selected_->id==presented_->id && state_["paused"] == false && state_["sleeping"] == false) { advance(); eos_pending_=false; }
+    if(eos_pending_ && selected_ && presented_ && selected_->id==presented_->id && state_["paused"] == false && state_["sleeping"] == false) { advance(false, true); eos_pending_=false; }
     const bool selected_presented = selected_ && presented_ && selected_->id == presented_->id;
     if (selected_ && (selected_presented || (offline_slot_started_at_ && overlay().is_null())) &&
         (selected_->stage != "failed" || recovery_attempt_ < 3) &&

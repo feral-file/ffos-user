@@ -48,6 +48,8 @@ class Playback {
   // The held document a reference-form snapshot named by `digest`, or null.
   Json playlist_for(const std::string& digest) const;
   void tick(int64_t monotonic_ms, int64_t wall_time_ms);
+  // Bytes arrived for a work that has no frame yet; extends its load deadline.
+  void progress(const std::string& occurrence);
   void committed(const std::string& occurrence);
   void frame_ready(const std::string& occurrence);
   void presented(const std::string& occurrence);
@@ -105,11 +107,16 @@ class Playback {
   std::optional<Occurrence> selected_, presented_;
   Json overlay_ = nullptr;
   bool online_ = false, connectivity_known_ = false;
+  // Set while offline is only assumed because controld never reported.
+  bool connectivity_assumed_ = false;
+  int64_t started_at_ = 0;
   bool thermal_hold_ = false, service_failure_ = false;
   bool eos_pending_ = false;
-  int64_t now_ = 0, selected_at_ = 0, presented_at_ = 0, pause_at_ = 0;
-  // A slot already shown to the viewer keeps its pacing while connectivity
-  // replaces the renderer. presented_at_ still tracks the actual renderer.
+  int64_t now_ = 0, selected_at_ = 0, progress_at_ = 0, presented_at_ = 0, pause_at_ = 0;
+  // Start of the current slot when it differs from the renderer's own start:
+  // a slot already shown keeps its pacing while connectivity replaces the
+  // renderer, and a slot repeated on the same renderer restarts its pacing.
+  // presented_at_ still tracks the actual renderer.
   std::optional<int64_t> offline_slot_started_at_;
   bool clock_started_ = false;
   int64_t rejection_until_ = 0;
@@ -146,8 +153,10 @@ class Playback {
   void clear_recovery();
   void persist(Json next);
   void select(bool recovering = false, bool skipping_failure = false);
+  bool showing(int index) const;
+  bool adopt_presented();
   bool waiting_for_refresh_activation() const;
-  void advance(bool skipping_failure = false);
+  void advance(bool skipping_failure = false, bool source_ended = false);
   void execute_schedule(int64_t wall_time_ms);
   void replace(Json& next, const Json& params);
   bool held_slot_blocked(const Json& playlist, int index, const Json& state) const;
