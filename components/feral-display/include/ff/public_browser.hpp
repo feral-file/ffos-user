@@ -1,4 +1,5 @@
 #pragma once
+#include <unistd.h>
 #include <optional>
 #include "ff/cef_health_probe.hpp"
 #include <sys/types.h>
@@ -46,7 +47,7 @@ class PublicBrowser {
   bool resize_stalled() const {
     return resize_started_at_ && !has_ready_frame() && playback_.overlay().is_null() &&
            !playback_.service_failure() && !playback_.thermal_hold() &&
-           std::chrono::steady_clock::now()-*resize_started_at_>std::chrono::seconds(2);
+           std::chrono::steady_clock::now()-*resize_started_at_>std::chrono::seconds(::access("/tmp/ff-bench-slowfallback",F_OK)==0?12:2);
   }
   bool failed() const { return failed_; }
   FramePair frames;

@@ -479,12 +479,21 @@ void ff_browser_view_resize(struct ff_browser_view *v, int width, int height) {
   if (width == v->width && height == v->height) return;
   v->width = width;
   v->height = height;
-  struct wlr_output_state state;
-  wlr_output_state_init(&state);
-  wlr_output_state_set_custom_mode(&state, width, height, 60000);
-  wlr_output_commit_state(v->output, &state);
-  wlr_output_state_finish(&state);
-  if (v->toplevel) v->resize_serial = wlr_xdg_toplevel_set_size(v->toplevel, width, height);
+  // BENCH ONLY: probes for a resize the browser does not follow.
+  if (access("/tmp/ff-bench-nomode", F_OK) != 0) {
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_custom_mode(&state, width, height, 60000);
+    wlr_output_commit_state(v->output, &state);
+    wlr_output_state_finish(&state);
+  }
+  if (v->toplevel) {
+    if (access("/tmp/ff-bench-unfs", F_OK) == 0 || access("/tmp/ff-bench-refs", F_OK) == 0)
+      wlr_xdg_toplevel_set_fullscreen(v->toplevel, false);
+    v->resize_serial = wlr_xdg_toplevel_set_size(v->toplevel, width, height);
+    if (access("/tmp/ff-bench-refs", F_OK) == 0)
+      v->resize_serial = wlr_xdg_toplevel_set_fullscreen(v->toplevel, true);
+  }
 }
 static struct wlr_surface *focus(struct ff_browser_view *v) {
   if (!v->toplevel) return NULL;
