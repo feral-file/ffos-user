@@ -16,6 +16,7 @@ import (
 
 type inputProbe struct {
 	events         []map[string]any
+	turns          []int
 	fences         []*playerlink.Preconditions
 	failAt, closed int
 	afterCall      func()
@@ -24,19 +25,24 @@ type inputProbe struct {
 func (p *inputProbe) Snapshot(context.Context) (playerlink.Snapshot, error) {
 	return playerlink.Snapshot{Instance: "host", Generation: 3, Revision: 4, Host: "responsive", Presented: &playerlink.Occurrence{ID: "visible", Generation: 2, Index: 0, Stage: "presented", NavigationCommitted: true}, PresentedPlaylist: json.RawMessage(`{"items":[{"source":"https://example.org"}]}`)}, nil
 }
-func (p *inputProbe) Call(_ context.Context, method string, params, result any, fence *playerlink.Preconditions) error {
+func (p *inputProbe) CallEach(ctx context.Context, method string, params []any, fence *playerlink.Preconditions) error {
 	if method != "input.dispatch" {
 		return errors.New("wrong method")
 	}
-	p.events = append(p.events, params.(map[string]any))
-	p.fences = append(p.fences, fence)
-	if p.afterCall != nil {
-		p.afterCall()
+	if len(params) > 0 {
+		p.turns = append(p.turns, len(params))
 	}
-	if len(p.events) == p.failAt {
-		return errors.New("stale_occurrence")
+	for _, event := range params {
+		p.events = append(p.events, event.(map[string]any))
+		p.fences = append(p.fences, fence)
+		if p.afterCall != nil {
+			p.afterCall()
+		}
+		if len(p.events) == p.failAt {
+			return errors.New("stale_occurrence")
+		}
 	}
-	return nil
+	return ctx.Err()
 }
 func (p *inputProbe) Close() error { p.closed++; return nil }
 func inputHarness(p *inputProbe) *nativeInput {
@@ -122,6 +128,26 @@ func TestNativeInputWholeBatchValidation(t *testing.T) {
 		}
 	}
 }
+
+// One turn per gesture is what keeps a drag batch faster than the phone sends
+// them; only a hold splits a gesture, because the release must wait for it.
+func TestNativeInputSendsAGestureInOneTurn(t *testing.T) {
+	for _, tc := range []struct {
+		command commands.Type
+		args    string
+		turns   []int
+	}{
+		{commands.CMD_MOUSE_CLICK_AND_DRAG_EVENT, `{"cursorOffsets":[{"dx":1},{"dx":2},{"dx":3},{"dx":4},{"dx":5},{"dx":6}]}`, []int{8}},
+		{commands.CMD_MOUSE_DRAG_EVENT, `{"cursorOffsets":[{"dx":1},{"dx":2}]}`, []int{1}},
+		{commands.CMD_MOUSE_DOUBLE_TAP_EVENT, `{}`, []int{4}},
+		{commands.CMD_MOUSE_LONG_PRESS_EVENT, `{}`, []int{1, 1}},
+	} {
+		p := &inputProbe{}
+		if _, err := inputHarness(p).execute(context.Background(), tc.command, []byte(tc.args)); err != nil || !reflect.DeepEqual(p.turns, tc.turns) {
+			t.Fatal(tc.command, p.turns, err)
+		}
+	}
+}
 func TestNativeInputFailureNeverRetriesAndDisconnects(t *testing.T) {
 	for _, failAt := range []int{1, 2, 3, 4} {
 		p := &inputProbe{failAt: failAt}
@@ -151,7 +177,7 @@ func TestNativeInputCanceledKeyReleasesConnection(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	p := &inputProbe{afterCall: cancel}
-	if _, err := inputHarness(p).execute(ctx, commands.CMD_KEYBOARD_EVENT, []byte(`{"code":65}`)); !errors.Is(err, context.Canceled) || len(p.events) != 1 || p.closed != 1 {
+	if _, err := inputHarness(p).execute(ctx, commands.CMD_KEYBOARD_EVENT, []byte(`{"code":65}`)); !errors.Is(err, context.Canceled) || !reflect.DeepEqual(p.turns, []int{5}) || p.closed != 1 {
 		t.Fatal(p, err)
 	}
 }

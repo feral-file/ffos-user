@@ -1,6 +1,7 @@
 #include "ff/presentation.hpp"
 #include "ff/overlay.hpp"
 #include "ff/artwork_fade.hpp"
+#include "ff/pointer_ease.hpp"
 #include <EGL/eglext.h>
 #include <GLES2/gl2ext.h>
 #include <drm_fourcc.h>
@@ -224,8 +225,11 @@ static void upload_raster(GLuint& texture, const UIRaster& raster) {
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 }
-void Presentation::pointer(double x, double y, bool button_down) {
+void Presentation::pointer(double x, double y, bool button_down, bool ease) {
   pointer_position(x, y);
+  // Only batched phone motion is eased. A physical pointer reports faster
+  // than the display refreshes; easing it would only leave it behind the hand.
+  if (!ease) { pointer_drawn_x_ = x; pointer_drawn_y_ = y; }
   pointer_active_ = SDL_GetTicks64();
   // A phone can send down and up within a single display refresh.
   if (button_down) pointer_press_until_ = pointer_active_ + 200;
@@ -239,8 +243,8 @@ void Presentation::draw_pointer(bool pressed) {
     pointer_size_ = size;
     pointer_hotspot_ = pointer.hotspot;
   }
-  quad(pointer_texture_, {static_cast<int>(pointer_x_) - pointer_hotspot_,
-                          static_cast<int>(pointer_y_) - pointer_hotspot_, size, size});
+  quad(pointer_texture_, {static_cast<int>(pointer_drawn_x_) - pointer_hotspot_,
+                          static_cast<int>(pointer_drawn_y_) - pointer_hotspot_, size, size});
 }
 void Presentation::draw_loading(uint64_t ticks) {
   if(ui_key_!="loading")upload_ui(render_loading_label(),"loading");
@@ -309,6 +313,15 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
   const auto now = std::chrono::steady_clock::now();
   const auto ticks = SDL_GetTicks64();
   const bool pointer_visible = pointer_active_ && ticks-pointer_active_<5000;
+  // A pointer that was hidden appears where the input is; it does not fly in
+  // from where it was last drawn.
+  if (!pointer_visible || !pointer_drawn_at_) { pointer_drawn_x_ = pointer_x_; pointer_drawn_y_ = pointer_y_; }
+  else {
+    const double elapsed = static_cast<double>(ticks - pointer_drawn_at_);
+    pointer_drawn_x_ = pointer_ease(pointer_drawn_x_, pointer_x_, elapsed, pointer_ease_time_ms);
+    pointer_drawn_y_ = pointer_ease(pointer_drawn_y_, pointer_y_, elapsed, pointer_ease_time_ms);
+  }
+  pointer_drawn_at_ = pointer_visible ? ticks : 0;
   const auto mode = playback.state()["settings"].value("tombstone","timed");
   drawing_occurrence_=occurrence ? occurrence->id : "";
   const auto& selected=playback.desired();
@@ -379,7 +392,7 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
   const bool pointer_pressed = pointer_visible && ticks < pointer_press_until_;
   const DrawKey key{playback.revision(), artwork?artwork->texture:0, artwork?artwork->frames:0,
     occurrence?occurrence->id:"", width_,height_,pointer_visible,card_covering?card_work->id:"",pointer_pressed,
-    pointer_visible?pointer_x_:0,pointer_visible?pointer_y_:0,label_phase,backdrop?backdrop->texture:0,backdrop?backdrop->frames:0,backdrop_opacity,
+    pointer_visible?pointer_drawn_x_:0,pointer_visible?pointer_drawn_y_:0,label_phase,backdrop?backdrop->texture:0,backdrop?backdrop->frames:0,backdrop_opacity,
     blend.outgoing?blend.outgoing->texture:0,blend.outgoing?blend.outgoing->frames:0,blend.outgoing_opacity,blend.opacity,card_opacity,eased.phase};
   // Resubmitting an unchanged texture still consumes GPU/compositor work and
   // can block the next capture. UI revisions, geometry, pointer motion/expiry

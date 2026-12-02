@@ -58,7 +58,7 @@ class Presentation {
   bool loading_cover() const { return loading_cover_; }
   int width() const { return width_; }
   int height() const { return height_; }
-  void pointer(double x, double y, bool button_down);
+  void pointer(double x, double y, bool button_down, bool ease = false);
   void pointer_position(double x, double y) { pointer_x_ = x; pointer_y_ = y; }
   Json metrics() const;
   void browser_feedback(double elapsed_ms, bool fallback);
@@ -81,6 +81,9 @@ class Presentation {
   bool card_visible_ = false;
   int ui_width_ = 0, ui_height_ = 0;
   double pointer_x_ = 0, pointer_y_ = 0;
+  // Where the pointer is drawn; it eases toward the input position above.
+  double pointer_drawn_x_ = 0, pointer_drawn_y_ = 0;
+  uint64_t pointer_drawn_at_ = 0;
   bool pointer_texture_pressed_ = false;
   uint64_t pointer_press_until_ = 0;
   int pointer_size_ = 0, pointer_hotspot_ = 0;

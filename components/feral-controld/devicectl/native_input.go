@@ -19,7 +19,7 @@ import (
 // releases its held state without aborting unrelated playback commands.
 type InputPlayer interface {
 	Snapshot(context.Context) (playerlink.Snapshot, error)
-	Call(context.Context, string, any, any, *playerlink.Preconditions) error
+	CallEach(context.Context, string, []any, *playerlink.Preconditions) error
 	Close() error
 }
 
@@ -90,19 +90,26 @@ func (n *nativeInput) execute(ctx context.Context, command commands.Type, args [
 		return nil, errors.New("no presented artwork accepts input")
 	}
 	fence := snapshot.Preconditions()
+	// Events up to a hold go out as one turn: one call per event costs a pass
+	// of the host loop each, which made a drag batch slower than the phone
+	// sends them and left the pointer seconds behind the finger.
+	var turn []any
 	for _, step := range steps {
-		if err = ctx.Err(); err != nil {
-			return nil, err
-		}
 		step.event["occurrence"] = snapshot.Presented.ID
-		if err = n.player.Call(ctx, "input.dispatch", step.event, nil, fence); err != nil {
+		turn = append(turn, step.event)
+		if step.hold == 0 {
+			continue
+		}
+		if err = n.player.CallEach(ctx, "input.dispatch", turn, fence); err != nil {
 			return nil, err
 		}
-		if step.hold > 0 {
-			if err = n.sleep(ctx, step.hold); err != nil {
-				return nil, err
-			}
+		turn = nil
+		if err = n.sleep(ctx, step.hold); err != nil {
+			return nil, err
 		}
+	}
+	if err = n.player.CallEach(ctx, "input.dispatch", turn, fence); err != nil {
+		return nil, err
 	}
 	return CmdOK, nil
 }
@@ -191,11 +198,10 @@ func gestureSteps(command commands.Type, args []byte) ([]inputStep, error) {
 		if held {
 			button(1, true, 1)
 		}
-		// The host answers input once per drawn frame, so every step costs a
-		// frame while a heavy work is on screen. A plain cursor move only
-		// needs where the cursor ends up: send the batch as one step. A drag
-		// with the button held keeps every point, because the work sees the
-		// path (at most maxClickAndDragCursorOffsets of them).
+		// A plain cursor move only needs where the cursor ends up: send the
+		// batch as one step. A drag with the button held keeps every point,
+		// because the work sees the path (at most
+		// maxClickAndDragCursorOffsets of them); execute sends them in one turn.
 		var sumX, sumY float64
 		for _, offset := range in.Offsets {
 			dx, dy := offset.DX, offset.DY
