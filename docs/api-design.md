@@ -212,7 +212,7 @@ The following command names are routed to `devicectl` and use the standard relay
 | `tapGesture` | `button` | `button` selects left, right, or middle; missing or empty defaults to left. |
 | `doubleTapGesture` | `button` | Same button selection as `tapGesture`. |
 | `longPressGesture` | `button` | Same button selection as `tapGesture`. |
-| `clickAndDragGesture` | `cursorOffsets` | Press, then move. Consecutive batches are one drag: the button stays down across them and is released 150 ms after the last, or at once by another gesture. A failed batch or release closes the input connection, which releases the button in the player. Batches are capped at 16 offsets to keep a single request from monopolizing the executor. |
+| `clickAndDragGesture` | `cursorOffsets` | Press, then move. Consecutive batches are one drag: the button stays down across them and is released 600 ms after the last (longer than a relay round trip), or at once by another gesture. A failed batch or release closes the input connection, which releases the button in the player. Batches are capped at 16 offsets to keep a single request from monopolizing the executor. |
 | `zoomGesture` | `scaleSteps` | Array of positive float scale factors. The executor dispatches non-Ctrl `mouseWheel` input at the current cursor anchor so Chromium does not apply browser/page zoom. |
 | `setSleepSchedule` | `enabled`, optional `sleepTime`, `wakeTime` (HH:MM), optional `days` | Persists the FF1 sleep/wake window plus active weekdays and enables or disables automatic transitions. See the active-days contract below. |
 | `sleepNow` | — | Manual override toward sleep until the next schedule boundary (when the schedule is enabled). |
