@@ -86,7 +86,7 @@ whole-gesture lane prevent interleaving; failure or cancellation disconnects it
 to release held keys/buttons. ASCII phone codes map to physical HID plus
 separate text; the native protocol also supports Unicode text. Reference-width
 deltas preserve existing movement sensitivity using current host geometry.
-All batches are validated before dispatch. A gesture's events go to the host in one connection turn (split only at a long-press hold): the host answers once per pass of its loop, and one call per event made a pressed drag slower than the phone's 58 ms batch cadence. The existing 16-offset pressed-drag
+All batches are validated before dispatch. A gesture's events go to the host in one connection turn (split only at a long-press hold): the host answers once per pass of its loop, and one call per event made a pressed drag slower than the phone's 58 ms batch cadence. A pressed drag holds the button across its batches and releases it 150 ms after the last one: pressed and released within one batch, a work that reads the button once per frame never saw it held. Another gesture, or the work changing, ends the hold at once. The existing 16-offset pressed-drag
 and 16-step zoom limits are retained; ordinary moves are bounded to 128 offsets per request. Oversized input is
 rejected, never silently truncated. No CDP fallback exists. Normal playback and session/watchdog now use this native boundary.
 

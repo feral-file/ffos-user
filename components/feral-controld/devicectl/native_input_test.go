@@ -20,10 +20,12 @@ type inputProbe struct {
 	fences         []*playerlink.Preconditions
 	failAt, closed int
 	afterCall      func()
+	presented      string
+	timers         []func()
 }
 
 func (p *inputProbe) Snapshot(context.Context) (playerlink.Snapshot, error) {
-	return playerlink.Snapshot{Instance: "host", Generation: 3, Revision: 4, Host: "responsive", Presented: &playerlink.Occurrence{ID: "visible", Generation: 2, Index: 0, Stage: "presented", NavigationCommitted: true}, PresentedPlaylist: json.RawMessage(`{"items":[{"source":"https://example.org"}]}`)}, nil
+	return playerlink.Snapshot{Instance: "host", Generation: 3, Revision: 4, Host: "responsive", Presented: &playerlink.Occurrence{ID: p.id(), Generation: 2, Index: 0, Stage: "presented", NavigationCommitted: true}, PresentedPlaylist: json.RawMessage(`{"items":[{"source":"https://example.org"}]}`)}, nil
 }
 func (p *inputProbe) CallEach(ctx context.Context, method string, params []any, fence *playerlink.Preconditions) error {
 	if method != "input.dispatch" {
@@ -45,8 +47,17 @@ func (p *inputProbe) CallEach(ctx context.Context, method string, params []any, 
 	return ctx.Err()
 }
 func (p *inputProbe) Close() error { p.closed++; return nil }
+func (p *inputProbe) id() string {
+	if p.presented == "" {
+		return "visible"
+	}
+	return p.presented
+}
+
+// inputHarness keeps the drag release timers for the test to fire by hand.
 func inputHarness(p *inputProbe) *nativeInput {
-	return &nativeInput{player: p, lane: make(chan struct{}, 1), sleep: func(ctx context.Context, d time.Duration) error { return ctx.Err() }}
+	return &nativeInput{player: p, lane: make(chan struct{}, 1), sleep: func(ctx context.Context, d time.Duration) error { return ctx.Err() },
+		after: func(_ time.Duration, f func()) { p.timers = append(p.timers, f) }}
 }
 func TestNativeInputGestures(t *testing.T) {
 	for _, tc := range []struct {
@@ -59,7 +70,7 @@ func TestNativeInputGestures(t *testing.T) {
 		{"tap", commands.CMD_MOUSE_TAP_EVENT, `{}`, []string{"button", "button"}, []int{1, 1}},
 		{"right", commands.CMD_MOUSE_TAP_EVENT, `{"button":"right"}`, []string{"button", "button"}, []int{3, 3}},
 		{"double", commands.CMD_MOUSE_DOUBLE_TAP_EVENT, `{"button":"middle"}`, []string{"button", "button", "button", "button"}, []int{2, 2, 2, 2}},
-		{"drag", commands.CMD_MOUSE_CLICK_AND_DRAG_EVENT, `{"cursorOffsets":[{"dx":3,"dy":4},{"dx":1000,"dy":-1000}]}`, []string{"button", "move", "move", "button"}, nil},
+		{"drag", commands.CMD_MOUSE_CLICK_AND_DRAG_EVENT, `{"cursorOffsets":[{"dx":3,"dy":4},{"dx":1000,"dy":-1000}]}`, []string{"button", "move", "move"}, nil},
 		{"move", commands.CMD_MOUSE_DRAG_EVENT, `{"cursorOffsets":[{"dx":3,"dy":4}]}`, []string{"move"}, nil},
 		{"wheel", commands.CMD_ZOOM_GESTURE, `{"scaleSteps":[1,2,0.5]}`, []string{"wheel", "wheel"}, nil},
 		{"text", commands.CMD_KEYBOARD_EVENT, `{"code":97}`, []string{"key", "text", "key"}, nil},
@@ -137,7 +148,7 @@ func TestNativeInputSendsAGestureInOneTurn(t *testing.T) {
 		args    string
 		turns   []int
 	}{
-		{commands.CMD_MOUSE_CLICK_AND_DRAG_EVENT, `{"cursorOffsets":[{"dx":1},{"dx":2},{"dx":3},{"dx":4},{"dx":5},{"dx":6}]}`, []int{8}},
+		{commands.CMD_MOUSE_CLICK_AND_DRAG_EVENT, `{"cursorOffsets":[{"dx":1},{"dx":2},{"dx":3},{"dx":4},{"dx":5},{"dx":6}]}`, []int{7}},
 		{commands.CMD_MOUSE_DRAG_EVENT, `{"cursorOffsets":[{"dx":1},{"dx":2}]}`, []int{1}},
 		{commands.CMD_MOUSE_DOUBLE_TAP_EVENT, `{}`, []int{4}},
 		{commands.CMD_MOUSE_LONG_PRESS_EVENT, `{}`, []int{1, 1}},
@@ -148,6 +159,89 @@ func TestNativeInputSendsAGestureInOneTurn(t *testing.T) {
 		}
 	}
 }
+
+// The work must see one press for the whole drag, however many batches the
+// phone cuts it into, and a release when they stop.
+func TestNativeInputHoldsTheButtonAcrossDragBatches(t *testing.T) {
+	drag := func(n *nativeInput) {
+		t.Helper()
+		if _, err := n.execute(context.Background(), commands.CMD_MOUSE_CLICK_AND_DRAG_EVENT, []byte(`{"cursorOffsets":[{"dx":1},{"dx":2}]}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	trace := func(p *inputProbe) (out []string) {
+		for _, e := range p.events {
+			switch {
+			case e["kind"] != "button":
+				out = append(out, "move")
+			case e["down"] == true:
+				out = append(out, "down@"+e["occurrence"].(string))
+			default:
+				out = append(out, "up@"+e["occurrence"].(string))
+			}
+		}
+		return out
+	}
+	expect := func(p *inputProbe, want ...string) {
+		t.Helper()
+		if got := trace(p); !reflect.DeepEqual(got, want) {
+			t.Fatal(got)
+		}
+	}
+	t.Run("released once when the batches stop", func(t *testing.T) {
+		p := &inputProbe{}
+		n := inputHarness(p)
+		drag(n)
+		drag(n)
+		p.timers[0]() // armed by the first batch; a later batch followed
+		expect(p, "down@visible", "move", "move", "move", "move")
+		p.timers[1]()
+		p.timers[1]()
+		expect(p, "down@visible", "move", "move", "move", "move", "up@visible")
+		drag(n)
+		expect(p, "down@visible", "move", "move", "move", "move", "up@visible", "down@visible", "move", "move")
+	})
+	t.Run("another gesture releases first", func(t *testing.T) {
+		p := &inputProbe{}
+		n := inputHarness(p)
+		drag(n)
+		if _, err := n.execute(context.Background(), commands.CMD_MOUSE_TAP_EVENT, []byte(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+		p.timers[0]()
+		expect(p, "down@visible", "move", "move", "up@visible", "down@visible", "up@visible")
+	})
+	t.Run("the player releases when the work changes", func(t *testing.T) {
+		p := &inputProbe{}
+		n := inputHarness(p)
+		drag(n)
+		p.presented = "next"
+		drag(n)
+		expect(p, "down@visible", "move", "move", "down@next", "move", "move")
+		p.presented = "third"
+		p.timers[1]()
+		expect(p, "down@visible", "move", "move", "down@next", "move", "move")
+		if p.closed != 0 {
+			t.Fatal("closed", p.closed)
+		}
+	})
+	t.Run("a failed batch or release drops the connection", func(t *testing.T) {
+		p := &inputProbe{failAt: 4}
+		n := inputHarness(p)
+		drag(n)
+		if _, err := n.execute(context.Background(), commands.CMD_MOUSE_CLICK_AND_DRAG_EVENT, []byte(`{"cursorOffsets":[{"dx":1}]}`)); err == nil || p.closed != 1 || n.held != "" {
+			t.Fatal(err, p.closed, n.held)
+		}
+		p.failAt = 0
+		drag(n)
+		p.failAt = len(p.events) + 1
+		p.timers[len(p.timers)-1]()
+		if p.closed != 2 || n.held != "" {
+			t.Fatal(p.closed, n.held)
+		}
+	})
+}
+
 func TestNativeInputFailureNeverRetriesAndDisconnects(t *testing.T) {
 	for _, failAt := range []int{1, 2, 3, 4} {
 		p := &inputProbe{failAt: failAt}
