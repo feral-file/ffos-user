@@ -741,6 +741,9 @@ Json Playback::command(std::string_view method, const Json& p) {
       sources_changed = connectivity_known_ && !connectivity_assumed_ && sources != artwork_sources_;
       artwork_sources_ = sources;
     }
+    // A work that failed while online was only assumed had no gateway
+    // routing; retry it now that the real report has supplied the sources.
+    const bool was_assumed=connectivity_assumed_;
     bool was_online=online_;online_=online;connectivity_known_=true;connectivity_assumed_=false;
     const bool went_offline = was_online && !online_;
     if (went_offline && selected_ && presented_ && selected_->id == presented_->id &&
@@ -750,7 +753,7 @@ Json Playback::command(std::string_view method, const Json& p) {
     // presentation until the isolated replacement has a frame. An online edge
     // only retries failed/incomplete replay; healthy works keep their state.
     bool incomplete_offline=!media_status_.is_null()&&media_status_.value("offline",false)&&(media_status_.value("cacheMisses",uint64_t{0})>0||media_status_.value("unsupportedWorkerTargets",uint64_t{0})>0);
-    if(selected_&&(sources_changed||went_offline||(!was_online&&online_&&(selected_->stage=="failed"||incomplete_offline)))){clear_recovery();select(true);}
+    if(selected_&&(sources_changed||went_offline||((!was_online||was_assumed)&&online_&&(selected_->stage=="failed"||incomplete_offline)))){clear_recovery();select(true);}
     ++revision_;return {{"outcome","applied"}};
   }
   if (method == "display.rejected") {
