@@ -149,11 +149,7 @@ class Worker {
     auto heartbeat=std::chrono::steady_clock::now();
     while(true) {
       if(std::chrono::steady_clock::now()-heartbeat>=std::chrono::seconds(1)){
-        // Bytes read so far: the host keeps waiting for a large file on a slow
-        // link as long as this moves, instead of failing it at a fixed time.
-        ff::Json beat={{"event","heartbeat"}};int64_t position=0;
-        if(player_&&mpv_get_property(player_,"stream-pos",MPV_FORMAT_INT64,&position)>=0)beat["streamPos"]=position;
-        ff::send_media(channel,beat);heartbeat=std::chrono::steady_clock::now();
+        ff::send_media(channel,{{"event","heartbeat"}});heartbeat=std::chrono::steady_clock::now();
       }
       pollfd socket{channel,POLLIN,0};poll(&socket,1,2);
       for(int i=0;i<8;++i){

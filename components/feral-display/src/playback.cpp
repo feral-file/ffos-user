@@ -1160,7 +1160,7 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
   // A work that is still receiving bytes is not stuck: a large file on a slow
   // link gets 60 seconds from its last progress, up to five minutes in all
   // (ff-player 3.1.0 waited the same way). The browser reports received
-  // bytes and the media worker its read position through progress().
+  // bytes and the media worker its liveness while loading through progress().
   if (selected_ && !selected_->frame_available && (selected_->stage == "loading" || selected_->stage == "committed") &&
       (now_ - std::max(selected_at_, progress_at_) > 60000 || now_ - selected_at_ > 300000))
     failed(selected_->id, now_ - selected_at_ > 300000 ? "Artwork produced no presentable frame within 5 minutes"
