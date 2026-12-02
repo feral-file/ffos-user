@@ -836,7 +836,7 @@ Unknown commands fail closed: they are owner-only.
 | Tier | Commands |
 |---|---|
 | owner | everything not listed below; specifically `sshAccess`, `clearDisplayCache`, `factoryReset`, `startWifiSetup`, `updateToLatestVersion`, `setDeviceName`, `showPairingQRCode`, `getMintPairingSession`, `startMintPairingSession`, `joinMintPairingChannel`, `closeMintPairingSession`, `mintPairingApprovalDecision`, `setContentPolicy`, `setSeriesPlayback`, `analyticsToggle`, `betaFeaturesToggle`, `shutdown`, `sendKeyboardEvent`, `tapGesture`, `doubleTapGesture`, `longPressGesture`, `dragGesture`, `clickAndDragGesture`, `zoomGesture`, `cursorUpdate`, `disconnect`, `approveController`, `revokeController` (a controller may name only its own `ctl`, §5.5), `listControllers`, `registerController`, `releaseOwnership`, `setLanControl` |
-| controller | playback: `displayPlaylist`, `displayDefaultPlaylist`, `refreshArtwork`, `refreshPlaylist`, `checkStatus`, `moveToArtwork`, `updateIndex`, `setShuffle`, `setLoop`, `updateArtFraming`, `updateDisplaySettings`, `updateDefaultDuration`, `getRecentlyPlayed`, `playRecentlyPlayed`; offline cache: `downloadPlaylistItem`, `downloadPlaylist`, `clearPlaylistItemCache`, `clearPlaylistCache`, `getOfflineCacheStatus`; claim: `connect` (see below); device: `getDeviceStatus`, `deviceMetrics`, `rotate`, `setVolume`, `toggleMute`, `ddcPanelControl`, `ddcPanelStatus`, `setSleepSchedule`, `setSleepMode`, `sleepNow`, `wakeNow`, `reboot`, `runNetworkDiagnostics`, `getContentPolicy`, `getSeriesPlayback`, `uploadLogs` |
+| controller | playback: `displayPlaylist`, `displayDefaultPlaylist`, `refreshArtwork`, `refreshPlaylist`, `checkStatus`, `moveToArtwork`, `updateIndex`, `setShuffle`, `setLoop`, `updateArtFraming`, `updateDisplaySettings`, `updateDefaultDuration`, `getRecentlyPlayed`, `playRecentlyPlayed`; status form (§9.1): `setStatusForm`, `getPlaylistItems`; offline cache: `downloadPlaylistItem`, `downloadPlaylist`, `clearPlaylistItemCache`, `clearPlaylistCache`, `getOfflineCacheStatus`; claim: `connect` (see below); device: `getDeviceStatus`, `deviceMetrics`, `rotate`, `setVolume`, `toggleMute`, `ddcPanelControl`, `ddcPanelStatus`, `setSleepSchedule`, `setSleepMode`, `sleepNow`, `wakeNow`, `reboot`, `runNetworkDiagnostics`, `getContentPolicy`, `getSeriesPlayback`, `uploadLogs` |
 | internal | never accepted from any external principal, owner included (`permission_denied`): `resolveRecentlyPlayed` (router-internal), `ping`, `mintPairingDisplay`, `setupDisplay` (controld → player paint/probe commands that would otherwise fall through to the player over CDP), and `ff1Envelope` (an envelope inside an envelope) |
 | display (§5.7) | not a tier but a role outside the table: `displayPlaylist` in the exact Play shape (§5.7), the relay v2 orientation query (`getDeviceStatus` with `{}`), and the self-revoke; everything else `permission_denied`. `control.Permits(principal, cmd, req)` decides it, in the authority and in the router's re-check |
 
@@ -1256,6 +1256,108 @@ every new subscriber: `device_status`, `player_status`, `ddc_status` and
 `offline_cache_status` (`persist_record_count:1`) and both mint pairing types
 (`mint_pairing_approval_request`/`_outcome`, 10).
 
+### 9.1 Player status forms
+
+feral-file#3597 step 2. A `player_status` body and a `checkStatus` reply
+(`message`) come in two forms. A controller uses nothing in this section
+unless `control.features` lists `"player_status_summary"` (§11).
+
+**Members in both forms.** Released apps ignore them.
+
+```json
+"playlistSummary": {"id":"<playlist id or empty>","itemCount":1728,"itemsDigest":"<43 chars>","healthRevision":17},
+"currentItem": { …the item at index, same shape as an entry of items, source "" … },
+"currentItemHealth": { …that item's mediaHealth entry, when present… }
+```
+
+- `playlistSummary` is `null` when nothing is playing. `currentItem` and
+  `currentItemHealth` are absent when there is no valid index (or, for the
+  health, no verdict).
+- `itemsDigest` identifies the ordered list the device reports: base64url,
+  no padding, of the SHA-256 of, for each item in order,
+  `<id or empty> LF <source> LF`, computed over the real `source` before the
+  status blanks it. A controller computes the same value from the document
+  it sent; equal digests mean the same list in the same order. A list the
+  device filtered, expanded or reordered (content policy, series expansion)
+  has another digest. Vectors:
+  `components/feral-controld/status/testdata/items-digest-vectors.json`.
+- `healthRevision` changes whenever any item's media health (or the list)
+  changes, so a controller knows to re-read the pages it shows. Compare it
+  for equality only: it is held in memory and restarts with the daemon (a
+  new `ep`).
+
+**Full form** is today's body plus those members: `player_status` carries
+`items` (sources blanked), `mediaHealth` and an empty `playlist`;
+`checkStatus` carries `playlist` and `items` with their sources, as before.
+**Summary form** is the same body with `items`, `mediaHealth` and `playlist`
+left out; every other member is unchanged.
+
+**Opt-in.** `setStatusForm` (controller tier), sealed only:
+
+```json
+{"playerStatus":"summary"}  →  {"ok":true,"playerStatus":"summary","ttlSeconds":3600}
+{"playerStatus":"full"}     →  {"ok":true,"playerStatus":"full"}
+```
+
+- Held in memory per `ctl`, never persisted. It lapses after `ttlSeconds`
+  unless renewed, and on a daemon restart (a new `ep`); `"full"` cancels it.
+  The expiry is what returns a downgraded app, which never renews, to the
+  full form: its first copy after `ttlSeconds` is full. Nothing is pushed
+  when the opt-in starts or lapses (relay v2 deduplicates on the published
+  body), so the new form shows on the next status change or the
+  controller's own `checkStatus`. Renew well inside the TTL (ff-app: every
+  30 minutes) and on a new `ep`.
+- While it holds, that controller's sealed `player_status` copies, on every
+  channel (LAN WebSocket, legacy relayer, relay v2, including the snapshot a
+  new v2 binding is sent), and its `checkStatus` replies use the summary
+  form. Other controllers and every plaintext copy are unaffected.
+- Refusals (`ok:false`, with `error` and `message`): `invalid_request`
+  (anything but exactly that one member and value), `sealed_request_required`
+  (plaintext: there is no controller to apply it to), `unavailable` (the
+  protocol is off).
+
+**Paged items.** `getPlaylistItems` (controller tier):
+
+```json
+{"itemsDigest":"…","offset":0,"limit":100,"form":"items"}
+→ {"ok":true,"itemsDigest":"…","itemCount":1728,"offset":0,"items":[…],"mediaHealth":[…],"healthRevision":17}
+{"itemsDigest":"…","offset":0,"limit":5000,"form":"ids"}
+→ {"ok":true,"itemsDigest":"…","itemCount":1728,"offset":0,"ids":["<id>",null,…]}
+```
+
+- `itemsDigest` is required; `offset` (default 0), `limit` and `form`
+  (default `"items"`) are optional. Any other member, a value out of range or
+  a fractional number is `invalid_request`.
+- `form:"items"`: entries as in the full status (`source` blanked), at most
+  100 and at most 256 KiB of items per reply (always at least one), with the
+  index-aligned `mediaHealth` for the same range when the device has
+  verdicts. `form:"ids"`: ids only, at most 5,000, `null` for an item
+  without one. Either may return fewer than asked; continue from
+  `offset + len`. An `offset` past the end returns an empty page whose
+  `offset` is clamped to `itemCount`.
+- A digest that is not the current list's:
+  `{"ok":false,"error":"stale_playlist","itemsDigest":"<current>","itemCount":…}`
+  (`null` and `0` when nothing is playing). Drop the pages and start again
+  from the new digest.
+
+**When the full form cannot be sent.** Applied per sealed copy, against
+what one 4 MiB message (relay v2's cap, in the device and in every client)
+can carry once sealed, and never to plaintext:
+- A sealed `player_status` copy (JWE only, one base64 layer) whose full body
+  is over 3 MiB less 16 KiB of compact JSON carries the summary form, opted
+  in or not.
+- A sealed `checkStatus` reply (JWS inside JWE, two base64 layers) whose
+  full reply is over 2.25 MiB less 16 KiB is answered in the summary form.
+- Plaintext copies and plaintext `checkStatus` replies are always the full
+  form, as before: the device sets no outbound bound on them.
+
+Such a sealed copy never arrived before (relay v2 refused it and the push
+was not retried), so a released app loses nothing, and an app that
+understands the summary form can page the list. The bounds are
+`statusform.MaxSealedNotificationBodyBytes` and
+`statusform.MaxSealedReplyBodyBytes`, each pinned by a test that seals a
+body at the bound.
+
 ## 10. Wire carriage of requests
 
 | Route | Request | Reply |
@@ -1476,11 +1578,15 @@ reply rather than `bad_envelope`.
   the keyed channel of §10, and there is no separate token for that). It reports configuration, not whether a socket is
   up right now. Clients treat an absent `transports` as `["lan","relayer"]`.
   `control.features` lists optional request forms this firmware accepts:
-  `"dp1_call_gz"` (§10, compressed inline playlists). Clients ignore names
+  `"dp1_call_gz"` (§10, compressed inline playlists) and
+  `"player_status_summary"` (§9.1, player status without the full item
+  list). Clients ignore names
   they do not know and read an absent `features` as empty. It is a hint from
   an unauthenticated document: a forged entry costs a verified refusal and a
-  plain resend (§10), nothing more. A display grant reads the same list from
-  its `getDeviceStatus` reply (§5.7).
+  plain resend (§10), nothing more. A display grant reads, from its
+  `getDeviceStatus` reply (§5.7), the subset it can use: `"dp1_call_gz"`
+  only (it receives no notifications and may not send `setStatusForm` or
+  `getPlaylistItems`).
 - With the protocol on, the claim QR appends four pipe fields to the
   existing six in every state but `locked`:
   `…|<setup_phase>|<inv>|<thumb(sig)>|<thumb(enc)>|<gen>`. `<inv>` is the

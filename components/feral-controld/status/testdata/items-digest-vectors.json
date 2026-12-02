@@ -1,0 +1,122 @@
+{
+  "description": "itemsDigest vectors (feral-file/feral-file#3597 step 2): base64url, no padding, of SHA-256 over, for each item in order, <id or empty> LF <source> LF. Computed independently of controld (Python hashlib). Each item also carries a field the digest ignores (title), which must not change it.",
+  "cases": [
+    {
+      "name": "empty list",
+      "items": [],
+      "itemsDigest": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+    },
+    {
+      "name": "one item",
+      "items": [
+        {
+          "id": "0f6c4c2e-7d1b-4a63-9f4e-2a1d8c5b9e01",
+          "source": "https://example.com/art/1.html",
+          "title": "ignored"
+        }
+      ],
+      "itemsDigest": "Y6E4MJHvhNWJT8OoamzKLz6MnM0-B8lWKAs6TETT3pQ"
+    },
+    {
+      "name": "item without id",
+      "items": [
+        {
+          "source": "https://example.com/art/1.html",
+          "title": "ignored"
+        }
+      ],
+      "itemsDigest": "1iEPch-5tjDC1mOLfJbxHc7k7D5ZWZj8o5j1OsUiX50"
+    },
+    {
+      "name": "order a,b",
+      "items": [
+        {
+          "id": "a",
+          "source": "https://example.com/a",
+          "title": "ignored"
+        },
+        {
+          "id": "b",
+          "source": "https://example.com/b",
+          "title": "ignored"
+        }
+      ],
+      "itemsDigest": "jFUQN_a0WJJPgUDDGyT6xzKxh-VaIvLpZpyH7XqUtd4"
+    },
+    {
+      "name": "order b,a",
+      "items": [
+        {
+          "id": "b",
+          "source": "https://example.com/b",
+          "title": "ignored"
+        },
+        {
+          "id": "a",
+          "source": "https://example.com/a",
+          "title": "ignored"
+        }
+      ],
+      "itemsDigest": "3N_BF8cQlQnuHBY5TZS1_FqZ2J67DO1dkfvtnIfl0DQ"
+    },
+    {
+      "name": "same id, other source",
+      "items": [
+        {
+          "id": "a",
+          "source": "https://example.com/a?v=2",
+          "title": "ignored"
+        },
+        {
+          "id": "b",
+          "source": "https://example.com/b",
+          "title": "ignored"
+        }
+      ],
+      "itemsDigest": "H2PiMtq4GJUiLr9Z48G9sZK2oK8UcvoRkSbhm3jA0Do"
+    },
+    {
+      "name": "non-ASCII and data: source",
+      "items": [
+        {
+          "id": "é-1",
+          "source": "data:text/html,<p>héllo</p>",
+          "title": "ignored"
+        }
+      ],
+      "itemsDigest": "fI3LJCLP46bCZvL-6ZxkfeO_jjfc7_dNJWCLDKaz7OU"
+    },
+    {
+      "name": "id and source split differently",
+      "items": [
+        {
+          "id": "ab",
+          "source": "c",
+          "title": "ignored"
+        },
+        {
+          "id": "",
+          "source": "d",
+          "title": "ignored"
+        }
+      ],
+      "itemsDigest": "Oyb7qvxVK47SLL6nRtqZa6ztrt7Kiez0OiF7oFdlvbA"
+    },
+    {
+      "name": "id and source split differently (2)",
+      "items": [
+        {
+          "id": "a",
+          "source": "bc",
+          "title": "ignored"
+        },
+        {
+          "id": "",
+          "source": "d",
+          "title": "ignored"
+        }
+      ],
+      "itemsDigest": "bjVg7K1p7gBffgrBvSH-cuwhDdmlvTyZz7PW6Oa6SDw"
+    }
+  ]
+}

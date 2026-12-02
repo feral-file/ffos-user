@@ -16,6 +16,7 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/relayer"
 	"github.com/feral-file/ffos-user/components/feral-controld/screenshot"
 	"github.com/feral-file/ffos-user/components/feral-controld/status"
+	"github.com/feral-file/ffos-user/components/feral-controld/statusform"
 	"github.com/feral-file/ffos-user/components/feral-controld/ws"
 )
 
@@ -36,6 +37,20 @@ type controlWiring struct {
 	v2      relayer.Relayer
 	v2Keyed relayer.Relayer
 	v2Gate  *controlgate.RelayV2
+	// forms is the player_status opt-in (feral-file#3597 step 2): written by
+	// the router's setStatusForm, read by every sealing path. One registry
+	// per daemon run, in memory only, so a restart puts every controller
+	// back on the full form until it opts in again.
+	forms *statusform.Registry
+}
+
+// statusForms returns the player_status opt-in registry, nil when the
+// protocol is off (no sealed traffic, and setStatusForm needs a principal).
+func (c *controlWiring) statusForms() *statusform.Registry {
+	if c == nil {
+		return nil
+	}
+	return c.forms
 }
 
 // unknownDeviceID stands in when the hostname cannot be read but control
@@ -102,7 +117,7 @@ func newControlWiring(cfg config.ControlConfig, deviceID, dir string, fsys contr
 			zap.Error(lerr))
 	}
 	status.SetControlStatusSource(func() any { return auth.Status() })
-	return &controlWiring{auth: auth}
+	return &controlWiring{auth: auth, forms: statusform.NewRegistry(nil)}
 }
 
 // setTransports reports the configured transports in the §11 status block:
@@ -134,7 +149,10 @@ func (c *controlWiring) notificationHandles(r relayer.Relayer, w ws.WS, logger *
 	wrapped.NotifyV2 = func(typ string, body json.RawMessage, snapshot bool) bool {
 		return c.v2Gate != nil && c.v2Gate.Publish(typ, body, snapshot)
 	}
-	return wrapped, controlgate.WrapWS(w, c.auth, logger)
+	wrapped.Forms = c.forms
+	wrappedWS := controlgate.WrapWS(w, c.auth, logger)
+	wrappedWS.Forms = c.forms
+	return wrapped, wrappedWS
 }
 
 // wire plugs the gate into the hub, the mediator and the executor.
@@ -152,6 +170,7 @@ func (c *controlWiring) wire(ctx context.Context, handler commandrouter.Handler,
 		v2Gate := controlgate.New(c.auth, handler, logger)
 		gates = append(gates, v2Gate)
 		c.v2Gate = controlgate.NewRelayV2(v2Gate)
+		c.v2Gate.SetStatusForms(c.forms)
 		v2Gate.SetPublisher(publisher)
 		publisher.SetRelayV2(c.v2Gate)
 		// Revocations and reactivations on the LAN or legacy relayer retire

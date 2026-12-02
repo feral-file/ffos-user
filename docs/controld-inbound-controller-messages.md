@@ -3689,6 +3689,74 @@ player reads it only beside `refresh:true`, so the daemon sends the two together
 on every retirement, including ones whose `intent.action` is `now_display`.
 Controllers do not send it.
 
+## Player Status Form Inbound Messages
+
+feral-file/feral-file#3597 step 2: a controller may receive a small player
+status (a playlist reference and the current item) and read the item list in
+pages. The wire contract, including the members every `player_status` body
+and `checkStatus` reply now carries (`playlistSummary`, `currentItem`,
+`currentItemHealth`), the `itemsDigest` definition and the "cannot fit" rule,
+is `docs/ff1-control-v1.md` §9.1. Both commands are controld-owned (never
+forwarded to the player), controller tier, and advertised by
+`"player_status_summary"` in `control.features`. Implementation:
+`commandrouter/statusform.go`, `statusform/`, and the sealing paths in
+`controlgate`.
+
+Their refusals follow the step 2 design rather than the object-shaped error
+recommended below: `{"ok": false, "error": "<code>", …}` with a string code,
+the shape ff-app implements against.
+
+### setStatusForm
+
+Purpose: opt this controller in (or out) of the summary form of its sealed
+`player_status` copies and its `checkStatus` replies.
+
+Request: exactly `{"playerStatus": "summary" | "full"}`, in a sealed request.
+
+```json
+{ "ok": true, "playerStatus": "summary", "ttlSeconds": 3600 }
+```
+
+The opt-in is held in memory for the sending `ctl` only, lapses after
+`ttlSeconds` unless renewed and on a daemon restart, and `"full"` cancels it.
+It changes nothing for other controllers or for plaintext copies.
+
+Error cases: `invalid_request`, `sealed_request_required` (plaintext has no
+controller to apply it to), `unavailable` (control protocol off). Each also
+carries a human-readable `message`.
+
+### getPlaylistItems
+
+Purpose: read the list the summary form leaves out, one page at a time,
+for the list identified by `itemsDigest`.
+
+Request: `{"itemsDigest": "<43 chars>", "offset"?: int ≥ 0, "limit"?: int,
+"form"?: "items" | "ids"}`. `limit` is 1–100 for `items` (the default form)
+and 1–5000 for `ids`, defaulting to the maximum. Anything else is
+`invalid_request`: the argument space stays bounded because the storm gate
+dedupes this query tier command on type + arguments.
+
+```json
+{ "ok": true, "itemsDigest": "…", "itemCount": 1728, "offset": 0,
+  "items": [ … ], "mediaHealth": [ … ], "healthRevision": 17 }
+```
+
+`items` entries have `source` blanked, like `player_status`; a page holds at
+most 256 KiB of items but always at least one, so continue from
+`offset + items.length`. An `offset` past the end returns an empty page
+with `offset` clamped to `itemCount`. `mediaHealth` is index-aligned with
+`items` and is omitted when the device has no verdicts (and on an empty
+page). `form: "ids"` returns `"ids"` instead (`null` for an item without an
+id) and no health.
+
+Neither command is served while a factory reset is staged (unlike
+`getMediaHealth`): the screen then shows the reset narration, not a
+playlist.
+
+A digest that is not the current list's is
+`{"ok": false, "error": "stale_playlist", "itemsDigest": "<current>", "itemCount": n}`
+(`null` and `0` when nothing is playing): drop the pages and start again.
+
 ## Response Shape Recommendation for New Inbound Commands
 
 Existing commands keep current behavior unless changed intentionally. New

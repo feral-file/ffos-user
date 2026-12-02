@@ -117,21 +117,27 @@ var commandTiers = map[string]Tier{
 	string(commands.CMD_CLEAR_PLAYLIST_CACHE):      TierController,
 	string(commands.CMD_GET_OFFLINE_CACHE_STATUS):  TierController,
 	string(commands.CMD_GET_MEDIA_HEALTH):          TierController,
-	string(commands.CMD_DEVICE_STATUS):             TierController,
-	string(commands.CMD_SYS_METRICS):               TierController, // == CMD_PROFILE
-	string(commands.CMD_SCREEN_ROTATION):           TierController,
-	string(commands.CMD_SET_VOLUME):                TierController,
-	string(commands.CMD_TOGGLE_MUTE):               TierController,
-	string(commands.CMD_DDC_PANEL_CONTROL):         TierController,
-	string(commands.CMD_DDC_PANEL_STATUS):          TierController,
-	string(commands.CMD_SET_SLEEP_SCHEDULE):        TierController,
-	string(commands.CMD_SET_SLEEP_MODE):            TierController,
-	string(commands.CMD_SLEEP_NOW):                 TierController,
-	string(commands.CMD_WAKE_NOW):                  TierController,
-	string(commands.CMD_REBOOT):                    TierController,
-	string(commands.CMD_RUN_NETWORK_DIAGNOSTICS):   TierController,
-	string(commands.CMD_GET_CONTENT_POLICY):        TierController,
-	string(commands.CMD_GET_SERIES_PLAYBACK):       TierController,
+	// Status form (feral-file#3597 step 2). Both pass the undo test (§7.1):
+	// setStatusForm changes only which form of status this controller's own
+	// sealed copies take, for at most an hour, and "full" undoes it;
+	// getPlaylistItems is a read.
+	string(commands.CMD_SET_STATUS_FORM):         TierController,
+	string(commands.CMD_GET_PLAYLIST_ITEMS):      TierController,
+	string(commands.CMD_DEVICE_STATUS):           TierController,
+	string(commands.CMD_SYS_METRICS):             TierController, // == CMD_PROFILE
+	string(commands.CMD_SCREEN_ROTATION):         TierController,
+	string(commands.CMD_SET_VOLUME):              TierController,
+	string(commands.CMD_TOGGLE_MUTE):             TierController,
+	string(commands.CMD_DDC_PANEL_CONTROL):       TierController,
+	string(commands.CMD_DDC_PANEL_STATUS):        TierController,
+	string(commands.CMD_SET_SLEEP_SCHEDULE):      TierController,
+	string(commands.CMD_SET_SLEEP_MODE):          TierController,
+	string(commands.CMD_SLEEP_NOW):               TierController,
+	string(commands.CMD_WAKE_NOW):                TierController,
+	string(commands.CMD_REBOOT):                  TierController,
+	string(commands.CMD_RUN_NETWORK_DIAGNOSTICS): TierController,
+	string(commands.CMD_GET_CONTENT_POLICY):      TierController,
+	string(commands.CMD_GET_SERIES_PLAYBACK):     TierController,
 	// uploadLogs changes nothing on the device; "Send log" must work for a
 	// phone without a grant and for a device nobody owns yet.
 	string(commands.CMD_UPLOAD_LOGS): TierController,

@@ -27,6 +27,7 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/seriesplayback"
 	"github.com/feral-file/ffos-user/components/feral-controld/sigverify"
 	"github.com/feral-file/ffos-user/components/feral-controld/status"
+	"github.com/feral-file/ffos-user/components/feral-controld/statusform"
 	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
 )
 
@@ -70,6 +71,14 @@ type handler struct {
 	// disabled) skips the pass entirely, degrading to the old
 	// accept-anything behavior — fail-open, documented at the call site.
 	mediaHealth MediaHealth
+
+	// statusForms and itemHealths are set by SetStatusForms
+	// (feral-file#3597 step 2): the per-controller player_status opt-in that
+	// setStatusForm writes and checkStatus reads, and the per-item media
+	// verdicts checkStatus and getPlaylistItems annotate with. Either may
+	// be nil (protocol off, media health disabled, tests).
+	statusForms *statusform.Registry
+	itemHealths ItemHealthSource
 
 	// sessionGeneration, when set (SetSessionGeneration), is
 	// playersession.Session.Generation narrowed to a func() uint64 seam
@@ -580,6 +589,12 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 	}
 	if commandType == commands.CMD_GET_MEDIA_HEALTH {
 		return h.handleGetMediaHealth(ctx, command)
+	}
+	if commandType == commands.CMD_SET_STATUS_FORM {
+		return h.handleSetStatusForm(ctx, command)
+	}
+	if commandType == commands.CMD_GET_PLAYLIST_ITEMS {
+		return h.handleGetPlaylistItems(ctx, command)
 	}
 	if commandType == commands.CMD_RESOLVE_RECENTLY_PLAYED {
 		return map[string]interface{}{
