@@ -45,8 +45,16 @@ class WindowDelegate final : public CefWindowDelegate {
     if(!CefCommandLine::GetGlobalCommandLine()->HasSwitch("ff-bench-nofs"))window->SetFullscreen(true);
     window->Show();
   }
-  void OnWindowBoundsChanged(CefRefPtr<CefWindow>,const CefRect& b) override{
-    std::cerr<<"ff-bench window bounds "<<b.width<<"x"<<b.height<<std::endl;
+  void OnWindowBoundsChanged(CefRefPtr<CefWindow> window,const CefRect& b) override{
+    auto cl=CefCommandLine::GetGlobalCommandLine();
+    auto v=view_?view_->GetBounds():CefRect();auto c=window->GetClientAreaBoundsInScreen();
+    std::cerr<<"ff-bench window bounds "<<b.width<<"x"<<b.height<<" view "<<v.width<<"x"<<v.height<<" client "<<c.width<<"x"<<c.height<<std::endl;
+    if(!view_)return;
+    if(cl->HasSwitch("ff-bench-layout")){window->InvalidateLayout();window->Layout();}
+    if(cl->HasSwitch("ff-bench-setsize"))view_->SetBounds(CefRect(0,0,b.width,b.height));
+    if(cl->HasSwitch("ff-bench-layout")||cl->HasSwitch("ff-bench-setsize")){
+      v=view_->GetBounds();std::cerr<<"ff-bench after: view "<<v.width<<"x"<<v.height<<std::endl;
+    }
   }
   void OnWindowFullscreenTransition(CefRefPtr<CefWindow>,bool done) override{
     std::cerr<<"ff-bench fullscreen transition done="<<done<<std::endl;

@@ -143,6 +143,8 @@ int launch_sandbox(int argc, char** argv) {
       lease = browser_cache(args, child, argv[7], argv[8], argv[9]);
       // BENCH ONLY
       if (access("/tmp/ff-bench-nofs", F_OK) == 0) child.push_back("--ff-bench-nofs");
+      if (access("/tmp/ff-bench-layout", F_OK) == 0) child.push_back("--ff-bench-layout");
+      if (access("/tmp/ff-bench-setsize", F_OK) == 0) child.push_back("--ff-bench-setsize");
       if (access("/tmp/ff-bench-nokiosk", F_OK) == 0) std::erase(child, std::string("--kiosk"));
       child.push_back("about:blank");
     } else {
