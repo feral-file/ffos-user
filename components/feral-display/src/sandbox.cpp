@@ -147,6 +147,7 @@ int launch_sandbox(int argc, char** argv) {
         append(child, {"--enable-logging=stderr", "--v=0", "--vmodule=*wayland*=4,*/ozone/*=3,*desktop_window_tree_host*=3"});
       if (access("/tmp/ff-bench-layout", F_OK) == 0) child.push_back("--ff-bench-layout");
       if (access("/tmp/ff-bench-setsize", F_OK) == 0) child.push_back("--ff-bench-setsize");
+      if (access("/tmp/ff-bench-selfsize", F_OK) == 0) child.push_back("--ff-bench-selfsize");
       if (access("/tmp/ff-bench-wasresized", F_OK) == 0) child.push_back("--ff-bench-wasresized");
       if (access("/tmp/ff-bench-nokiosk", F_OK) == 0) std::erase(child, std::string("--kiosk"));
       child.push_back("about:blank");

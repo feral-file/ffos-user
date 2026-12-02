@@ -8,6 +8,7 @@
 #include "include/views/cef_browser_view.h"
 #include "include/views/cef_browser_view_delegate.h"
 #include "include/views/cef_window.h"
+#include "include/views/cef_display.h"
 #include "include/views/cef_fill_layout.h"
 #include "include/views/cef_window_delegate.h"
 #include <csignal>
@@ -42,7 +43,7 @@ class WindowDelegate final : public CefWindowDelegate {
   explicit WindowDelegate(CefRefPtr<CefBrowserView> view):view_(view){}
   void OnWindowCreated(CefRefPtr<CefWindow> window) override{
     window->SetToFillLayout();window->AddChildView(view_);window->SetTitle("Feral File artwork");
-    if(!CefCommandLine::GetGlobalCommandLine()->HasSwitch("ff-bench-nofs"))window->SetFullscreen(true);
+    if(!CefCommandLine::GetGlobalCommandLine()->HasSwitch("ff-bench-nofs")&&!CefCommandLine::GetGlobalCommandLine()->HasSwitch("ff-bench-selfsize"))window->SetFullscreen(true);
     window->Show();
   }
   void OnWindowBoundsChanged(CefRefPtr<CefWindow> window,const CefRect& b) override{
@@ -85,6 +86,26 @@ class ShutdownTask final : public CefTask {
   CefRefPtr<CefWindow> window_;
   IMPLEMENT_REFCOUNTING(ShutdownTask);
 };
+// BENCH ONLY: the window follows the output's size by itself.
+class SelfSizeTask final : public CefTask {
+ public:
+  explicit SelfSizeTask(CefRefPtr<CefWindow> window):window_(window){}
+  void Execute() override{
+    if(!window_||window_->IsClosed())return;
+    auto d=CefDisplay::GetPrimaryDisplay();
+    if(d){
+      auto want=d->GetBounds();auto have=window_->GetBounds();
+      if(want.width>0&&want.height>0&&(want.width!=have.width||want.height!=have.height)){
+        std::cerr<<"ff-bench selfsize "<<have.width<<"x"<<have.height<<" -> "<<want.width<<"x"<<want.height<<std::endl;
+        window_->SetBounds(CefRect(0,0,want.width,want.height));
+      }
+    }
+    CefPostDelayedTask(TID_UI,this,50);
+  }
+ private:
+  CefRefPtr<CefWindow> window_;
+  IMPLEMENT_REFCOUNTING(SelfSizeTask);
+};
 class App final : public CefApp,public CefBrowserProcessHandler {
  public:
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override{return this;}
@@ -111,6 +132,7 @@ class App final : public CefApp,public CefBrowserProcessHandler {
       CefRequestContext::GetGlobalContext(),new BrowserDelegate);
     auto window=CefWindow::CreateTopLevelWindow(new WindowDelegate(view));
     CefPostDelayedTask(TID_UI,new ShutdownTask(window),50);
+    if(CefCommandLine::GetGlobalCommandLine()->HasSwitch("ff-bench-selfsize"))CefPostDelayedTask(TID_UI,new SelfSizeTask(window),50);
   }
  private: IMPLEMENT_REFCOUNTING(App);
 };

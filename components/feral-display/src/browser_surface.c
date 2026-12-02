@@ -69,7 +69,7 @@ static void on_commit(struct wl_listener *listener, void *data) {
   struct ff_browser_view *view = wl_container_of(listener, view, commit);
   if (view->toplevel->base->initial_commit) {
     wlr_xdg_toplevel_set_size(view->toplevel, view->width, view->height);
-    if (access("/tmp/ff-bench-nofs", F_OK) != 0) wlr_xdg_toplevel_set_fullscreen(view->toplevel, true);
+    if (access("/tmp/ff-bench-nofs", F_OK) != 0 && access("/tmp/ff-bench-selfsize", F_OK) != 0) wlr_xdg_toplevel_set_fullscreen(view->toplevel, true);
     wlr_xdg_toplevel_set_activated(view->toplevel, true);
   }
   if (view->resize_serial) {
@@ -487,6 +487,7 @@ void ff_browser_view_resize(struct ff_browser_view *v, int width, int height) {
     wlr_output_commit_state(v->output, &state);
     wlr_output_state_finish(&state);
   }
+  if (v->toplevel && access("/tmp/ff-bench-selfsize", F_OK) == 0) return;
   if (v->toplevel) {
     if (access("/tmp/ff-bench-unfs", F_OK) == 0 || access("/tmp/ff-bench-refs", F_OK) == 0)
       wlr_xdg_toplevel_set_fullscreen(v->toplevel, false);
