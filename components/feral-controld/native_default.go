@@ -2,6 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	neturl "net/url"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -14,16 +20,77 @@ import (
 )
 
 // nativeDefaultPlaylistURL is the playlist an FF1 shows when nothing else is
-// selected. It goes through the same resolution, admission and verification
-// pipeline as an external cast.
+// selected and display.json cannot be read. It goes through the same
+// resolution, admission and verification pipeline as an external cast.
 //
-// It matches ff-player's built-in DEFAULT_PLAYLIST_URL and the URL
-// feral-file/remote-config configs/display.json serves. Keep it on a Feral File zone:
-// the former default named a deleted autonomy-system.workers.dev worker, which
-// answered 404, so every default request failed and an idle FF1 stayed black.
+// Keep it equal to ff-player's built-in DEFAULT_PLAYLIST_URL and to what
+// display.json serves, and on a Feral File zone: the former default named a
+// deleted autonomy-system.workers.dev worker, which answered 404, so every
+// default request failed and an idle FF1 stayed black.
 const nativeDefaultPlaylistURL = "https://feed.feralfile.com/api/v1/playlists/1bbefbc9-0226-439a-921b-12c6cf6a809e"
 
-func wireNativeDefault(player *playercontrol.Native, router commandrouter.Handler) {
+// nativeDisplayConfigURL is the remote config ff-player reads its default
+// from (ffos PUB_DOC_URL + /configs/display.json; PUB_DOC_URL is one
+// repository-wide value, so every branch and environment reads this file).
+// Reading the same file keeps one source of truth for 3.1.0 and native
+// devices, and lets the default move without a release.
+const nativeDisplayConfigURL = "https://raw.githubusercontent.com/feral-file/remote-config/main/configs/display.json"
+
+// displayConfigTimeout bounds the read. raw.githubusercontent.com is
+// unreachable from some networks (mainland China), where every default push
+// waits this long and then falls back to the built-in URL.
+const displayConfigTimeout = 5 * time.Second
+
+// maxDisplayConfigBytes caps the body; the file is a few hundred bytes.
+const maxDisplayConfigBytes = 64 << 10
+
+// defaultPlaylistResolver returns the default playlist URL: display.json's
+// defaultPlaylistURL when it is readable and names an https URL, otherwise
+// the built-in nativeDefaultPlaylistURL. Read on every default push, never
+// cached: pushes are rare (claim, idle player instance) and a fresh read is
+// what makes a changed file take effect. It never fails, because a missing
+// remote config must never leave the wall black.
+func defaultPlaylistResolver(client *http.Client, configURL string, logger *zap.Logger) func(context.Context) string {
+	return func(ctx context.Context) string {
+		url, err := readDisplayConfig(ctx, client, configURL)
+		if err != nil {
+			logger.Warn("display.json unusable; using the built-in default playlist", zap.Error(err))
+			return nativeDefaultPlaylistURL
+		}
+		return url
+	}
+}
+
+func readDisplayConfig(ctx context.Context, client *http.Client, configURL string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, displayConfigTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, configURL, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }() // read-only body; a close error changes nothing
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("display.json: %s", resp.Status)
+	}
+	var config struct {
+		DefaultPlaylistURL string `json:"defaultPlaylistURL"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxDisplayConfigBytes)).Decode(&config); err != nil {
+		return "", fmt.Errorf("display.json: %w", err)
+	}
+	raw := strings.TrimSpace(config.DefaultPlaylistURL)
+	parsed, err := neturl.Parse(raw)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+		return "", fmt.Errorf("display.json: defaultPlaylistURL %q is not an https URL", raw)
+	}
+	return raw, nil
+}
+
+func wireNativeDefault(player *playercontrol.Native, router commandrouter.Handler, playlistURL func(context.Context) string) {
 	player.Default = func(ctx context.Context, only bool) (interface{}, error) {
 		if only {
 			snapshot, err := player.Player.Snapshot(ctx)
@@ -34,7 +101,7 @@ func wireNativeDefault(player *playercontrol.Native, router commandrouter.Handle
 				return map[string]any{"message": map[string]any{"ok": true, "outcome": "applied"}}, nil
 			}
 		}
-		return router.Process(ctx, commands.Command{Type: commands.CMD_DISPLAY_PLAYLIST, Arguments: map[string]any{"playlistUrl": nativeDefaultPlaylistURL, "contentContext": "curated", "onlyIfNoPlaylist": only}})
+		return router.Process(ctx, commands.Command{Type: commands.CMD_DISPLAY_PLAYLIST, Arguments: map[string]any{"playlistUrl": playlistURL(ctx), "contentContext": "curated", "onlyIfNoPlaylist": only}})
 	}
 }
 

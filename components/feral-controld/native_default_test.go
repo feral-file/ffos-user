@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -48,7 +52,7 @@ func TestConditionalDefaultReadsTheReferenceCount(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			route := &defaultRoute{}
 			player := &playercontrol.Native{Player: defaultPlaylistSnapshot{ref: &playerlink.PlaylistRef{Digest: "d", ItemCount: tc.count}}}
-			wireNativeDefault(player, route)
+			wireNativeDefault(player, route, builtInDefault)
 			_, err := player.Default(context.Background(), true)
 			require.NoError(t, err)
 			require.Equal(t, tc.route, len(route.commands) == 1)
@@ -79,7 +83,7 @@ func TestConditionalDefaultPreservesExistingArtwork(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			player := &playercontrol.Native{Player: defaultPlaylistSnapshot{playlist: tc.playlist, err: tc.readErr}}
 			router := &defaultRoute{}
-			wireNativeDefault(player, router)
+			wireNativeDefault(player, router, builtInDefault)
 			reply, err := player.Send(t.Context(), commands.Command{Type: commands.CMD_DISPLAY_DEFAULT_PLAYLIST, Arguments: map[string]any{"onlyIfNoPlaylist": tc.only}})
 			if tc.readErr != nil {
 				require.ErrorIs(t, err, tc.readErr)
@@ -197,4 +201,62 @@ func TestIdleDefaultStopsOnARefusal(t *testing.T) {
 			require.EqualValues(t, 1, calls.Load())
 		})
 	}
+}
+
+func builtInDefault(context.Context) string { return nativeDefaultPlaylistURL }
+
+// The remote config only overrides the built-in default; anything unusable
+// falls back to it, because a missing config must never leave the wall black.
+func TestDefaultPlaylistResolverFallsBackToTheBuiltIn(t *testing.T) {
+	remote := "https://feed.feralfile.com/api/v1/playlists/remote"
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"names a playlist", 200, `{"duration":3600000,"defaultPlaylistURL":" ` + remote + ` "}`, remote},
+		{"not found", 404, `{"defaultPlaylistURL":"` + remote + `"}`, nativeDefaultPlaylistURL},
+		{"names none", 200, `{"duration":3600000}`, nativeDefaultPlaylistURL},
+		{"not https", 200, `{"defaultPlaylistURL":"http://feed.feralfile.com/x"}`, nativeDefaultPlaylistURL},
+		{"not a URL", 200, `{"defaultPlaylistURL":"feed"}`, nativeDefaultPlaylistURL},
+		{"broken JSON", 200, `{"defaultPlaylistURL":`, nativeDefaultPlaylistURL},
+		{"oversized", 200, `{"pad":"` + strings.Repeat("x", maxDisplayConfigBytes) + `","defaultPlaylistURL":"` + remote + `"}`, nativeDefaultPlaylistURL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			got := defaultPlaylistResolver(server.Client(), server.URL, zap.NewNop())(t.Context())
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestDefaultPlaylistResolverFallsBackWhenUnreachable(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	server.Close()
+	require.Equal(t, nativeDefaultPlaylistURL, defaultPlaylistResolver(http.DefaultClient, server.URL, zap.NewNop())(t.Context()))
+}
+
+// A conditional default on a wall that already plays must not touch the
+// network: the snapshot check comes before the remote read.
+func TestConditionalDefaultReadsConfigOnlyWhenItWillPush(t *testing.T) {
+	var reads atomic.Int32
+	resolve := func(context.Context) string { reads.Add(1); return "https://feed.feralfile.com/remote" }
+	player := &playercontrol.Native{Player: defaultPlaylistSnapshot{playlist: `{"items":[{"source":"https://example.org/a"}]}`}}
+	router := &defaultRoute{}
+	wireNativeDefault(player, router, resolve)
+	_, err := player.Default(t.Context(), true)
+	require.NoError(t, err)
+	require.Zero(t, reads.Load())
+
+	player = &playercontrol.Native{Player: defaultPlaylistSnapshot{playlist: `{"items":[]}`}}
+	wireNativeDefault(player, router, resolve)
+	_, err = player.Default(t.Context(), true)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, reads.Load())
+	require.Equal(t, "https://feed.feralfile.com/remote", router.commands[0].Arguments["playlistUrl"])
 }
