@@ -40,15 +40,29 @@ ArtworkRoute artwork_route(const Json& sources, const Json& item, const std::str
   }
   return result;
 }
-// A transparent request rewrite does not change document.baseURI. Carry
-// the slash added by the configured CID gateway into the document URL too,
-// so relative scripts stay under the CID and the edition query survives.
-std::string gateway_document_url(const std::string& source, const std::string& routed) {
-  if (source == routed) return source;
+// A bare CID with a query is navigated in its directory form on every host:
+// gateways answer the bare shape with a redirect that drops the query, so an
+// edition reads a null hash (contentpath.SlashBeforeQuery). A transparent
+// request rewrite does not change document.baseURI either, so the slash has
+// to be in the document URL for relative scripts to stay under the CID.
+std::string gateway_document_url(const std::string& source) {
   auto normalized = ff_gateway_document_url(source.c_str());
   if (!normalized) return source;
   std::string url(normalized);
   std::free(normalized);
   return url;
+}
+// ff-player told every web work how the viewer framed it by appending
+// `display_mode=fit|crop`; works written for the FF1 read it to choose their
+// own layout. Appended exactly as the player did (`&` after any existing `?`,
+// even an empty query, and before the fragment), because controld's replay
+// and media-health matching strip that exact shape. `data:` text is content.
+std::string display_mode_url(const std::string& url, bool fill) {
+  if (url.starts_with("data:")) return url;
+  const auto fragment = url.find('#');
+  const std::string document = url.substr(0, fragment);
+  const std::string hint = std::string("display_mode=") + (fill ? "crop" : "fit");
+  return document + (document.find('?') == std::string::npos ? "?" : "&") + hint +
+         (fragment == std::string::npos ? "" : url.substr(fragment));
 }
 }

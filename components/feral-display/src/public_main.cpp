@@ -155,6 +155,8 @@ extern "C" int ff_host(int argc, char** argv) {
       ff::Json streams;
       std::shared_ptr<const ff::CaptureSnapshot> capture;
     } resolution;
+    // The occurrence whose response turned out to be a 3D model, and its type.
+    std::pair<std::string, std::string> model_mime;
     auto resolve_source = [&](const ff::Occurrence& occurrence) -> std::optional<std::string> {
       const auto capsule_id = occurrence.item.value("ffCapsuleId", "");
       if (occurrence.item.at("source").get<std::string>().starts_with("data:") ||
@@ -288,17 +290,20 @@ extern "C" int ff_host(int argc, char** argv) {
             media.emplace(desired->id,
                           std::make_unique<ff::MediaClient>(playback, presentation, *desired,
                                                             worker, bundle_root, *cache_mode, &artwork_cache, resolution.capture));
-          else if (cache_mode)
+          else if (cache_mode) {
+            auto rendering = *desired;
+            if (model_mime.first == desired->id) rendering.item["mimeType"] = model_mime.second;
             clients.emplace(
                 desired->id,
                 std::make_unique<ff::PublicBrowser>(
-                    playback, presentation, *desired, launcher,
+                    playback, presentation, rendering, launcher,
                     state_path + "/browser/" + ff::uuid(),
                     bundle_root,
                     resources, false, options.contains("--diagnostic-engine-debugger"),
                     *cache_mode, options.contains("--diagnostic-browser-render-ahead"), composed_browser_id!=desired->id,
                     cache_mode->empty() ? ff::Json::object() : resolution.streams,
                     cache_mode->empty() ? nullptr : resolution.capture));
+          }
         } catch (const std::exception& e) {
           playback.failed(desired->id, e.what());
         }
@@ -320,11 +325,21 @@ extern "C" int ff_host(int argc, char** argv) {
           composed_browser_id=desired->id;
           playback.release_input();
           clients.erase(it);
+        } else if (it != clients.end() && it->second->hint_stale()) {
+          playback.release_input();
+          clients.erase(it);
         } else if (it != clients.end() && it->second->needs_live_restart())
           playback.command("playback.refresh", ff::Json::object());
       }
       for (auto it = clients.begin(); it != clients.end();) {
         auto& client = *it->second;
+        if (!client.resolved_model_mime.empty() && playback.desired() && playback.desired()->id == it->first) {
+          // Restart the same occurrence in the bundled model renderer.
+          model_mime = {it->first, client.resolved_model_mime};
+          playback.release_input();
+          it = clients.erase(it);
+          continue;
+        }
         if (!client.resolved_native_mime.empty() && playback.desired() &&
             playback.desired()->id == it->first) {
           auto rendering = *playback.desired();

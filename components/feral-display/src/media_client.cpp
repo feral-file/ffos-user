@@ -258,9 +258,16 @@ void MediaClient::poll(bool hold, const Json* stage,bool allow_direct) {
         }
       }else if (event == "property")
         status[string_field(p, "name", 64)] = p.at("value");
-      else
+      else {
         require(event == "initialized" || event == "heartbeat", "media_protocol",
                 "Unexpected media event");
+        // mpv gives no byte count while it opens a file (measured on FF1:
+        // `stream-pos` stays put until the whole image is in). It does end a
+        // stalled connection itself (`network-timeout`, 15 s) and reports
+        // the error, so a worker that is alive and has not failed is still
+        // loading. Playback's five-minute ceiling bounds the wait.
+        if (event == "heartbeat" && !loaded_) playback_.progress(id);
+      }
     }
     controls(hold, stage,allow_direct);
     const auto& surface = frames.latest();

@@ -131,7 +131,9 @@ class Worker {
       const bool previous_pixelated=display_.value("imageRendering","auto")=="pixelated";
       display_=p.at("display");
       if(previous_pixelated!=(display_.value("imageRendering","auto")=="pixelated"))update_raster_filter();
-      configure("loop-file",display_.value("loop",true)?"inf":"no");
+      // An animated image always repeats, as an <img> did on the 3.1.0
+      // player: `loop: false` there only applied to video and audio.
+      configure("loop-file",(raster_texture_limit_||display_.value("loop",true))?"inf":"no");
       auto scaling=display_.value("scaling","fit");
       configure("keepaspect",scaling=="stretch"?"no":"yes");
       configure("panscan",scaling=="fill"?"1":"0");
