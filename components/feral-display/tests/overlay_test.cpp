@@ -1,4 +1,5 @@
 #include "ff/stage_ease.hpp"
+#include "ff/pointer_ease.hpp"
 #include "ff/device_ui.hpp"
 #include "ff/overlay.hpp"
 #include "ff/playback.hpp"
@@ -137,6 +138,15 @@ int main(){
   work.frame_available=true;check(!ff::awaiting_frame(work),"A captured frame ends the wait so the normal fade applies");
   work.frame_available=false;work.stage="failed";check(!ff::awaiting_frame(work),"A failed work shows its failure, not the loading cover");
   work.stage="presented";check(!ff::awaiting_frame(work),"A presented work is not loading");
+  // The drawn pointer eases toward the input position.
+  check(ff::pointer_ease(0,100,0,45)==0,"No time passed, no movement");
+  check(std::abs(ff::pointer_ease(0,100,45,45)-63.212)<.001,"One time constant closes 63% of the distance");
+  check(std::abs(ff::pointer_ease(ff::pointer_ease(0,100,4,45),100,12,45)-ff::pointer_ease(0,100,16,45))<1e-9,
+        "The same elapsed time gives the same position at any frame rate");
+  check(ff::pointer_ease(99.6,100,1,45)==100&&ff::pointer_ease(100,100,16,45)==100,"The pointer settles exactly on the input position");
+  check(ff::pointer_ease(0,100,16,0)==100,"No time constant means no easing");
+  double drawn=0;int frames=0;while(drawn!=36&&frames<100){drawn=ff::pointer_ease(drawn,36,1000./60,ff::pointer_ease_time_ms);++frames;}
+  check(frames>=4&&frames<=14,"A 36 pixel batch spreads over the frames to the next batch and settles within a quarter second");
   std::filesystem::remove_all(directory);std::cout<<"Native setup panel, QR, ownership, title card fade and loading cover tests passed\n";return 0;
  }catch(const std::exception& e){std::filesystem::remove_all(directory);std::cerr<<e.what()<<'\n';return 1;}
 }

@@ -63,7 +63,28 @@ type Preconditions struct {
 	RequiredCapability string
 }
 
-func (c *Client) Call(ctx context.Context, method string, params, result any, expected *Preconditions) (callErr error) {
+func (c *Client) Call(ctx context.Context, method string, params, result any, expected *Preconditions) error {
+	return c.exchangeAll(ctx, method, []any{params}, result, expected)
+}
+
+// CallEach sends one request per entry of params and then reads the replies
+// in order, on one connection turn. The host handles up to eight buffered
+// requests of a connection in one pass of its loop and replies only once a
+// pass, so a gesture sent this way costs one pass rather than one per event:
+// measured on an FF1, a pressed drag of eight events took 2 ms this way and
+// 45 ms as eight calls, against a phone that sends a batch every 58 ms.
+// Order is the host's read order. The first error ends the turn and always
+// closes the connection, which releases any held key or button.
+func (c *Client) CallEach(ctx context.Context, method string, params []any, expected *Preconditions) error {
+	if len(params) == 0 {
+		return nil
+	}
+	return c.exchangeAll(ctx, method, params, nil, expected)
+}
+
+// exchangeAll is one turn on the command connection. result receives the
+// last reply; only Call, which sends a single request, passes one.
+func (c *Client) exchangeAll(ctx context.Context, method string, all []any, result any, expected *Preconditions) (callErr error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	select {
@@ -86,7 +107,9 @@ func (c *Client) Call(ctx context.Context, method string, params, result any, ex
 	}
 	connection := c.connection
 	defer func() {
-		if callErr != nil && !keepsConnection(callErr) {
+		// After several requests an error can leave replies unread, so the
+		// connection never survives one.
+		if callErr != nil && (len(all) > 1 || !keepsConnection(callErr)) {
 			_ = connection.Close()
 			c.connection = nil
 			c.instance = ""
@@ -121,49 +144,62 @@ func (c *Client) Call(ctx context.Context, method string, params, result any, ex
 	if expected != nil && expected.RequiredCapability != "" && !slices.Contains(c.capabilities, expected.RequiredCapability) {
 		return &RemoteError{Code: "unsupported", Message: "native player lacks " + expected.RequiredCapability}
 	}
-	if method == "overlay.set" {
-		if p, ok := params.(map[string]any); ok && p["owner"] == "setup" && !slices.Contains(c.capabilities, "overlay.setup.v1") {
-			return &RemoteError{Code: "unsupported", Message: "native player lacks overlay.setup.v1"}
-		}
-	}
-	if params == nil {
-		params = map[string]any{}
-	}
-	request := Request{Version: Version, ID: uuid.NewString(), Method: method, Params: params, DeadlineMS: deadline.UnixMilli()}
-	if !readOnly(method) {
-		request.Instance = c.instance
-		generation := c.generation
-		request.Generation = &generation
-		request.Key = uuid.NewString()
-		if expected != nil {
-			request.Instance, request.Generation, request.Revision = expected.Instance, &expected.Generation, expected.Revision
-			if expected.Key != "" {
-				request.Key = expected.Key
+	requests := make([]Request, 0, len(all))
+	for _, params := range all {
+		if method == "overlay.set" {
+			if p, ok := params.(map[string]any); ok && p["owner"] == "setup" && !slices.Contains(c.capabilities, "overlay.setup.v1") {
+				return &RemoteError{Code: "unsupported", Message: "native player lacks overlay.setup.v1"}
 			}
+		}
+		if params == nil {
+			params = map[string]any{}
+		}
+		request := Request{Version: Version, ID: uuid.NewString(), Method: method, Params: params, DeadlineMS: deadline.UnixMilli()}
+		if !readOnly(method) {
+			request.Instance = c.instance
+			generation := c.generation
+			request.Generation = &generation
+			request.Key = uuid.NewString()
+			if expected != nil {
+				request.Instance, request.Generation, request.Revision = expected.Instance, &expected.Generation, expected.Revision
+				// A caller's key names one request; a second would be its replay.
+				if expected.Key != "" && len(all) == 1 {
+					request.Key = expected.Key
+				}
+			}
+		}
+		requests = append(requests, request)
+	}
+	for _, request := range requests {
+		if err := WriteFrame(connection, request); err != nil {
+			return fmt.Errorf("native player write: %w", err)
 		}
 	}
 	var raw json.RawMessage
-	if err := exchange(connection, request, &raw); err != nil {
-		return err
-	}
-	// A successful snapshot or mutation receipt advances the observed fence.
-	// Other clients can still replace playback: stale_generation is surfaced to
-	// the caller, never hidden by an automatic re-read and replay.
-	var stamp struct {
-		Instance   string  `json:"instance"`
-		Generation *uint64 `json:"generation"`
-	}
-	if err := json.Unmarshal(raw, &stamp); err != nil {
-		return err
-	}
-	if stamp.Instance != "" && stamp.Instance != c.instance {
-		return errors.New("native player identity changed on a live connection")
-	}
-	if stamp.Generation != nil {
-		if *stamp.Generation == 0 {
-			return errors.New("native player returned an invalid generation")
+	for _, request := range requests {
+		raw = nil
+		if err := readReply(connection, request, &raw); err != nil {
+			return err
 		}
-		c.generation = *stamp.Generation
+		// A successful snapshot or mutation receipt advances the observed fence.
+		// Other clients can still replace playback: stale_generation is surfaced to
+		// the caller, never hidden by an automatic re-read and replay.
+		var stamp struct {
+			Instance   string  `json:"instance"`
+			Generation *uint64 `json:"generation"`
+		}
+		if err := json.Unmarshal(raw, &stamp); err != nil {
+			return err
+		}
+		if stamp.Instance != "" && stamp.Instance != c.instance {
+			return errors.New("native player identity changed on a live connection")
+		}
+		if stamp.Generation != nil {
+			if *stamp.Generation == 0 {
+				return errors.New("native player returned an invalid generation")
+			}
+			c.generation = *stamp.Generation
+		}
 	}
 	if result == nil {
 		return nil
@@ -213,6 +249,10 @@ func exchange(connection net.Conn, request Request, result any) error {
 	if err := WriteFrame(connection, request); err != nil {
 		return fmt.Errorf("native player write: %w", err)
 	}
+	return readReply(connection, request, result)
+}
+
+func readReply(connection net.Conn, request Request, result any) error {
 	var response Response
 	if err := ReadFrame(connection, &response); err != nil {
 		return fmt.Errorf("native player read (outcome may be unknown): %w", err)

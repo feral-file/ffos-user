@@ -129,15 +129,17 @@ extern "C" int ff_host(int argc, char** argv) {
       input_state.target(target, geometry);
       presentation.pointer_position(input_state.x(), input_state.y());
     };
-    auto input = [&](const ff::Json& event) {
+    // ease: only the phone's batched motion is drawn eased; the physical
+    // pointer paths below call this without it.
+    auto input = [&](const ff::Json& event, bool ease = false) {
       sync_input();
       ff::require(input_ready || event.value("kind", "") == "releaseAll", "input_blocked",
                   "Artwork input geometry is changing");
       input_state.dispatch(event);
       if (event.value("kind", "") == "move" || event.value("kind", "") == "button")
-        presentation.pointer(input_state.x(), input_state.y(), input_state.buttons() != 0);
+        presentation.pointer(input_state.x(), input_state.y(), input_state.buttons() != 0, ease);
     };
-    playback.set_input_handler(input);
+    playback.set_input_handler([&](const ff::Json& event) { input(event, true); });
     playback.set_seek_handler([&](const std::string& id, double seconds) {
       auto it = media.find(id);
       ff::require(it != media.end(), "unsupported",
