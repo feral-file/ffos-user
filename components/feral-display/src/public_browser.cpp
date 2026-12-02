@@ -834,7 +834,7 @@ void PublicBrowser::update() {
   // BENCH ONLY: quiesce the page before the resize reaches the browser.
   {
     using clock=std::chrono::steady_clock;
-    const int mode=::access("/tmp/ff-bench-freeze",F_OK)==0?1:::access("/tmp/ff-bench-scriptoff",F_OK)==0?2:::access("/tmp/ff-bench-hold",F_OK)==0?3:0;
+    const int mode=access("/tmp/ff-bench-freeze",F_OK)==0 ? 1 : access("/tmp/ff-bench-scriptoff",F_OK)==0 ? 2 : access("/tmp/ff-bench-hold",F_OK)==0 ? 3 : 0;
     if(mode && (b.width!=old_bounds.width || b.height!=old_bounds.height) && !session_.empty() && !bench_defer){
       bench_defer=clock::now();bench_mode=mode;
       if(mode==1)send("Page.setWebLifecycleState",{{"state","frozen"}},session_);
