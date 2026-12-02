@@ -6,6 +6,7 @@
 #include "ff/sha256.hpp"
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 #include <chrono>
 #include <numeric>
 #include <random>
@@ -445,34 +446,93 @@ void Playback::import_legacy(const Json& records) {
     if (display.contains(key)) settings[key] = display[key];
   if (records.contains("defaultItemDuration")) settings["durationSeconds"] = records["defaultItemDuration"];
   if (!settings.empty()) command("settings.set", settings);
+  // The updater returns to the old root when this import throws, and the next
+  // nightly OTA would retry the same records forever. A saved boot playlist,
+  // cast or schedule that the native validators reject (oversized playlist,
+  // unsupported source, every work blocked by policy) is therefore dropped,
+  // not fatal: the device upgrades and plays what remains, or idles. The
+  // content policy above stays fatal on purpose: dropping it would fall back
+  // to a more permissive policy.
   const auto& boot = records["boot_playlist"];
   if (!boot.is_null()) {
-    bool wrapped = boot.contains("playlist");
-    command("boot.set", {{"playlist", wrapped ? boot.at("playlist") : boot},
-                         {"context", wrapped ? boot.value("contentContext", "curated") : "curated"}});
+    try {
+      bool wrapped = boot.contains("playlist");
+      command("boot.set", {{"playlist", wrapped ? boot.at("playlist") : boot},
+                           {"context", wrapped ? boot.value("contentContext", "curated") : "curated"}});
+    } catch (const std::exception& error) {
+      std::cerr << "Legacy boot playlist not imported: " << error.what() << '\n';
+    }
   }
   const auto& cast = records["castInfo"];
-  require(cast.is_null() || cast.is_object(), "invalid_params", "Invalid legacy cast record");
-  if (cast.is_null() || !cast.contains("playlist") || cast["playlist"].is_null()) {
-    if (!boot.is_null()) command("playback.replace", state_["boot"]);
-  } else {
-    command("playback.replace", {{"playlist", cast["playlist"]}, {"index", cast.value("index", 0)},
-                               {"context", cast.value("contentContext", "curated")},
-                               {"playlistUrl", cast.value("playlistUrl", "")}});
-    command("playback.mode", {{"loop", cast.value("loopMode", "playlist")}});
-    if (cast.value("shuffle", false)) {
-      // The web player already persisted the shuffled sequence in items.
-      // Keep replace()'s sequential indices and resume from the saved slot.
-      auto next = state_;
-      next["shuffle"] = true;
-      persist(std::move(next));
+  bool cast_imported = false;
+  if (cast.is_object() && cast.contains("playlist") && !cast["playlist"].is_null()) {
+    try {
+      import_legacy_cast(cast);
+      cast_imported = true;
+    } catch (const std::exception& error) {
+      std::cerr << "Legacy cast not imported: " << error.what() << '\n';
     }
-    if (cast.value("isPaused", false)) command("playback.pause", {{"paused", true}});
+  }
+  if (!cast_imported && !state_["boot"].is_null()) {
+    try {
+      command("playback.replace", state_["boot"]);
+    } catch (const std::exception& error) {
+      std::cerr << "Legacy boot playback not started: " << error.what() << '\n';
+    }
   }
   auto schedule = records.value("dp1_scheduled_tasks", Json(nullptr));
   if (!schedule.is_null()) {
-    command("schedule.set", {{"playlist", schedule.at("dp1CallData")}, {"atMs", schedule.at("atMs")},
-                             {"context", schedule.value("contentContext", "curated")}});
+    try {
+      command("schedule.set", {{"playlist", schedule.at("dp1CallData")}, {"atMs", schedule.at("atMs")},
+                               {"context", schedule.value("contentContext", "curated")}});
+    } catch (const std::exception& error) {
+      std::cerr << "Legacy schedule not imported: " << error.what() << '\n';
+    }
+  }
+}
+
+void Playback::import_legacy_cast(const Json& cast) {
+  // ff-player since R7 (3.1.0) keeps playlist.items in document order and
+  // stores a shuffled sequence in playOrder, with index counting playOrder
+  // slots. Older players (3.0.1) reordered items themselves and have no
+  // playOrder. Native state keys index by item and order by item, so map the
+  // slot through playOrder. Only a full permutation is trusted: a malformed
+  // order would otherwise fail validate_state() on every later start.
+  const auto& items = cast["playlist"].value("items", Json::array());
+  int index = cast.value("index", 0);
+  Json order = nullptr;
+  if (cast.contains("playOrder") && cast["playOrder"].is_array() && cast["playOrder"].size() == items.size()) {
+    std::vector<bool> seen(items.size(), false);
+    bool permutation = true;
+    for (const auto& position : cast["playOrder"]) {
+      if (!position.is_number_integer() || position.get<int64_t>() < 0 ||
+          position.get<int64_t>() >= static_cast<int64_t>(items.size()) || seen[position.get<size_t>()]) {
+        permutation = false;
+        break;
+      }
+      seen[position.get<size_t>()] = true;
+    }
+    if (permutation && index >= 0 && index < static_cast<int>(items.size())) {
+      order = cast["playOrder"];
+      index = order[index].get<int>();
+    }
+  }
+  command("playback.replace", {{"playlist", cast["playlist"]}, {"index", index},
+                             {"context", cast.value("contentContext", "curated")},
+                             {"playlistUrl", cast.value("playlistUrl", "")}});
+  // The cast is selected from here on. A bad loop, shuffle or pause value only
+  // loses that intent; it must not discard the cast for the boot playlist.
+  try {
+    command("playback.mode", {{"loop", cast.value("loopMode", "playlist")}});
+    if (cast.value("shuffle", false)) {
+      auto next = state_;
+      next["shuffle"] = true;
+      if (!order.is_null() && order.size() == next["playlist"]["items"].size()) next["order"] = order;
+      persist(std::move(next));
+    }
+    if (cast.value("isPaused", false)) command("playback.pause", {{"paused", true}});
+  } catch (const std::exception& error) {
+    std::cerr << "Legacy playback mode not fully imported: " << error.what() << '\n';
   }
 }
 

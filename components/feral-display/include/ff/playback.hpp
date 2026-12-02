@@ -94,6 +94,7 @@ class Playback {
   void release_input();
   void defer_input_release(bool defer);
  private:
+  void import_legacy_cast(const Json& cast);
   Store& store_;
   Json state_;
   Json global_policy_;

@@ -71,9 +71,30 @@ type Snapshot struct {
 	Storage              StorageStatus        `json:"storage"`
 	Recovery             *RecoveryStatus      `json:"recovery,omitempty"`
 	PresentationFailure  *PresentationFailure `json:"presentationFailure,omitempty"`
-	ScheduleOutcome      *ScheduleOutcome     `json:"scheduleOutcome"`
-	PendingUpdate        *PendingUpdate       `json:"pendingUpdate"`
-	UpdateOutcome        *UpdateOutcome       `json:"updateOutcome"`
+	// Schedule is the pending one-shot cast, null when none. Only its presence
+	// is read here; on version 2 it carries a playlistRef instead of the document.
+	Schedule        json.RawMessage  `json:"schedule"`
+	ScheduleOutcome *ScheduleOutcome `json:"scheduleOutcome"`
+	PendingUpdate   *PendingUpdate   `json:"pendingUpdate"`
+	UpdateOutcome   *UpdateOutcome   `json:"updateOutcome"`
+}
+
+// HoldsPlayback reports whether the player holds any playback intent: a
+// selected playlist with items, a timed cast waiting for its first activation,
+// or a pending scheduled cast. A conditional fallback must yield to all three;
+// the host's own onlyIfNoPlaylist check sees only the first, and its replace
+// would clear the other two.
+func (s Snapshot) HoldsPlayback() bool {
+	if s.WaitingSource != nil || (len(s.Schedule) > 0 && string(s.Schedule) != "null") {
+		return true
+	}
+	if s.PlaylistRef != nil {
+		return s.PlaylistRef.ItemCount > 0
+	}
+	var playlist struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	return json.Unmarshal(s.Playlist, &playlist) == nil && len(playlist.Items) > 0
 }
 
 // PendingUpdate identifies a durable source refresh waiting for a slot boundary.
