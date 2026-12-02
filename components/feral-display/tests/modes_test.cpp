@@ -128,6 +128,10 @@ int main(){
    q.command("playback.replace",{{"playlist",playlist}});auto live=q.desired()->id;q.committed(live);q.presented(live);
    q.command("connectivity.set",{{"online",false}});
    check(!q.online()&&q.desired()->id!=live,"A first report of offline re-creates the work");
+   ff::Playback r(store);r.tick(1000,1000);r.tick(16000,16000);
+   r.command("playback.replace",{{"playlist",playlist}});auto unrouted=r.desired()->id;r.failed(unrouted,"Unavailable");
+   r.command("connectivity.set",{{"online",true},{"sources",{{"bundleRoot","/tmp/bundles"}}}});
+   check(r.desired()->id!=unrouted&&r.desired()->stage=="loading","A work that failed under the assumption is retried on the first real report");
   }
   std::filesystem::remove_all(directory);std::cout<<"Playback mode and shuffle restart tests passed\n";return 0;
  }catch(const std::exception& error){std::filesystem::remove_all(directory);std::cerr<<error.what()<<'\n';return 1;}
