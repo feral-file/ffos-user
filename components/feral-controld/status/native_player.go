@@ -137,7 +137,12 @@ func nativePlayerStatus(s playerlink.Snapshot, decode func(json.RawMessage, *pla
 		return nil, err
 	}
 	loop := LoopMode(s.Loop)
-	paused := s.Paused || s.MediaPaused || s.Stopped || s.Sleeping
+	// isPaused means "asleep" on the controller contract, and nothing else: the
+	// web player set it only on its sleep screen, and a phone without a
+	// sleepMode field reads it as "Sleeping" and stops polling metrics. A
+	// stopped device or a video held before autoplay must not look asleep;
+	// those states are reported in runtime (stopped, media).
+	paused := s.Sleeping
 	out := &PlayerStatus{Ok: true, IsPaused: &paused, LoopMode: &loop, Shuffle: &s.Shuffle,
 		Runtime: &RuntimeStatus{PresentedOwnsCast: s.PresentedOwnsCast, Notice: s.Notice, Media: s.Media, Engine: s.Engine, Instance: s.Instance, Generation: s.Generation, Host: s.Host, Renderer: s.Renderer, Stopped: s.Stopped, Sleeping: s.Sleeping, Storage: s.Storage,
 			Selected: occurrenceStatus(s.Selected), Presented: occurrenceStatus(s.Presented), ScheduleOutcome: s.ScheduleOutcome, PendingUpdate: s.PendingUpdate, UpdateOutcome: s.UpdateOutcome, Recovery: s.Recovery, PresentationFailure: s.PresentationFailure},
@@ -166,6 +171,7 @@ func nativePlayerStatus(s playerlink.Snapshot, decode func(json.RawMessage, *pla
 			out.DeviceSettings.Scaling = &s.Composition.Display.Scaling
 		}
 	}
+	var playPosition *int
 	if len(document) > 0 && string(document) != "null" {
 		playlist, err := decode(document, reference)
 		if err != nil {
@@ -180,6 +186,23 @@ func nativePlayerStatus(s playerlink.Snapshot, decode func(json.RawMessage, *pla
 			out.Playlist = playlist
 			out.Items = &out.Playlist.Items
 			out.Command = "displayPlaylist"
+			// `playlist` stays the document as admitted; `items` is what the
+			// wall plays, in play order, and is what `index` counts in. They
+			// differ only while shuffled (ff-player CanvasStatus). The order
+			// belongs to the current cast, so an outgoing work from an older
+			// cast keeps document order.
+			currentCast := occurrence == nil || s.Presented == nil || (s.PresentedOwnsCast != nil && *s.PresentedOwnsCast)
+			if order := s.PlayOrder(len(playlist.Items)); order != nil && currentCast {
+				played := slices.Clone(playlist.Items)
+				for position, index := range order {
+					played[position] = playlist.Items[index]
+					if occurrence != nil && occurrence.Index == index {
+						at := position
+						playPosition = &at
+					}
+				}
+				out.Items = &played
+			}
 		}
 	}
 	if playlistURL != "" {
@@ -187,6 +210,9 @@ func nativePlayerStatus(s playerlink.Snapshot, decode func(json.RawMessage, *pla
 	}
 	if occurrence != nil {
 		out.Index = &occurrence.Index
+		if playPosition != nil {
+			out.Index = playPosition
+		}
 		render := 1
 		switch occurrence.Stage {
 		case "presented":

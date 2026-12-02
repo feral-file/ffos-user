@@ -1687,6 +1687,11 @@ func initializeApp(
 		session.RegisterReconciler("media-health-cursor", mediaHealthCursorReconciler(mediaHealthSvc))
 	}
 	session.RegisterReconciler("status-force-refresh", statusForceRefreshReconciler(poller))
+	// Publish the new work as soon as the host presents it (after Next, a timed
+	// advance or a cast) instead of at the next 5 s tick. The poller dedupes by
+	// hash, so nothing extra is published; each item change does cost one full
+	// poll round (host read, device status, DDC where supported).
+	session.SetPresentedHook(poller.ForceRefresh)
 	session.RegisterReconciler("pairing", nativePairingReconciler(mintPairing))
 	// After the host has restored its own saved playback: an idle claimed
 	// FF1 shows the default playlist instead of a black screen.

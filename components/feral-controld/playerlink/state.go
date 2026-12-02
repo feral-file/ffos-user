@@ -51,26 +51,29 @@ type Snapshot struct {
 	// documents. Client.Snapshot returns them as sent; SnapshotWithPlaylists
 	// also fills the documents from a cache, so its readers see the same bytes
 	// on either version. Watch deliveries are left as sent.
-	Playlist             json.RawMessage      `json:"playlist"`
-	PlaylistRef          *PlaylistRef         `json:"playlistRef,omitempty"`
-	PlaylistURL          string               `json:"playlistUrl"`
-	PresentedPlaylist    json.RawMessage      `json:"presentedPlaylist"`
-	PresentedPlaylistRef *PlaylistRef         `json:"presentedPlaylistRef,omitempty"`
-	PresentedPlaylistURL string               `json:"presentedPlaylistUrl"`
-	Context              string               `json:"context"`
-	Stopped              bool                 `json:"stopped"`
-	Sleeping             bool                 `json:"sleeping"`
-	Paused               bool                 `json:"paused"`
-	MediaPaused          bool                 `json:"mediaPaused"`
-	Loop                 string               `json:"loop"`
-	Shuffle              bool                 `json:"shuffle"`
-	Online               bool                 `json:"online"`
-	Settings             Settings             `json:"settings"`
-	Overlay              *Overlay             `json:"overlay"`
-	Media                json.RawMessage      `json:"media"`
-	Storage              StorageStatus        `json:"storage"`
-	Recovery             *RecoveryStatus      `json:"recovery,omitempty"`
-	PresentationFailure  *PresentationFailure `json:"presentationFailure,omitempty"`
+	Playlist             json.RawMessage `json:"playlist"`
+	PlaylistRef          *PlaylistRef    `json:"playlistRef,omitempty"`
+	PlaylistURL          string          `json:"playlistUrl"`
+	PresentedPlaylist    json.RawMessage `json:"presentedPlaylist"`
+	PresentedPlaylistRef *PlaylistRef    `json:"presentedPlaylistRef,omitempty"`
+	PresentedPlaylistURL string          `json:"presentedPlaylistUrl"`
+	Context              string          `json:"context"`
+	Stopped              bool            `json:"stopped"`
+	Sleeping             bool            `json:"sleeping"`
+	Paused               bool            `json:"paused"`
+	MediaPaused          bool            `json:"mediaPaused"`
+	Loop                 string          `json:"loop"`
+	Shuffle              bool            `json:"shuffle"`
+	// Order lists the current playlist's document indices in play order. It
+	// differs from document order only while shuffled.
+	Order               []int                `json:"order,omitempty"`
+	Online              bool                 `json:"online"`
+	Settings            Settings             `json:"settings"`
+	Overlay             *Overlay             `json:"overlay"`
+	Media               json.RawMessage      `json:"media"`
+	Storage             StorageStatus        `json:"storage"`
+	Recovery            *RecoveryStatus      `json:"recovery,omitempty"`
+	PresentationFailure *PresentationFailure `json:"presentationFailure,omitempty"`
 	// Schedule is the pending one-shot cast, null when none. Only its presence
 	// is read here; on version 2 it carries a playlistRef instead of the document.
 	Schedule        json.RawMessage  `json:"schedule"`
@@ -258,6 +261,40 @@ func (c *Client) SnapshotWithPlaylists(ctx context.Context) (Snapshot, error) {
 
 // Validate rejects identity contradictions before they can authorize an input
 // target or attach a trusted verdict. Additive unknown fields remain allowed.
+// CurrentItemCount is the number of items in the current playlist, read from
+// the reference when the document itself was not sent.
+func (s Snapshot) CurrentItemCount() int {
+	if s.PlaylistRef != nil {
+		return s.PlaylistRef.ItemCount
+	}
+	var playlist struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	if json.Unmarshal(s.Playlist, &playlist) != nil {
+		return 0
+	}
+	return len(playlist.Items)
+}
+
+// PlayOrder returns the shuffled play order for a current playlist of count
+// items, or nil when playback follows document order. A missing or malformed
+// order (an older host, or one that is not a permutation of the playlist)
+// also yields nil, so callers fall back to document order instead of
+// reporting or selecting a wrong work.
+func (s Snapshot) PlayOrder(count int) []int {
+	if !s.Shuffle || count == 0 || len(s.Order) != count {
+		return nil
+	}
+	seen := make([]bool, count)
+	for _, index := range s.Order {
+		if index < 0 || index >= count || seen[index] {
+			return nil
+		}
+		seen[index] = true
+	}
+	return s.Order
+}
+
 func (s Snapshot) Validate() error {
 	if s.Instance == "" || s.Generation == 0 || s.Revision == 0 || s.Host != "responsive" {
 		return fmt.Errorf("native player returned invalid host identity/health")

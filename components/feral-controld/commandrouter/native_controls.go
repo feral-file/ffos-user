@@ -2,6 +2,7 @@ package commandrouter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -62,6 +63,14 @@ func nativeControlOperation(command commands.Command, state playerlink.Snapshot)
 		keys = []string{"index"}
 		method = "playback.select"
 		params["index"] = args["index"]
+		// Controllers count in the play order status reports, and step past
+		// either end of the list. The host selects by document index.
+		if index, ok := wholeNumber(args["index"]); ok {
+			count := state.CurrentItemCount()
+			if order := state.PlayOrder(count); order != nil {
+				params["index"] = order[((index%count)+count)%count]
+			}
+		}
 	case "setShuffle":
 		keys = []string{"enabled"}
 		method = "playback.mode"
@@ -187,4 +196,23 @@ func (h *handler) processNativeControl(ctx context.Context, command commands.Com
 		h.statusPoller.ForceRefresh()
 	}
 	return map[string]any{"message": reply}, nil
+}
+
+// wholeNumber reads a JSON number that carries an integer value.
+func wholeNumber(value any) (int, bool) {
+	switch number := value.(type) {
+	case int:
+		return number, true
+	case int64:
+		return int(number), true
+	case float64:
+		if number == float64(int(number)) {
+			return int(number), true
+		}
+	case json.Number:
+		if whole, err := number.Int64(); err == nil {
+			return int(whole), true
+		}
+	}
+	return 0, false
 }

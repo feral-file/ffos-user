@@ -203,6 +203,11 @@ type ClearFence interface {
 	ClearedSinceBarrier(playlistID string, barrier uint64, sources ...string) bool
 }
 
+// onchfsBrowserPolicyVersion is the response-policy version saveTree stamps on
+// every resource it writes, and the lowest one the native host will serve
+// (feral-display cache_client). Raise it together with the host's check.
+const onchfsBrowserPolicyVersion = 2
+
 // errOnchfsCleared reports a job whose work was cleared while it was read.
 var errOnchfsCleared = errors.New("onchfs: the work was cleared while it was being read")
 
@@ -321,12 +326,20 @@ func (m *OnchfsMaterializer) Ensure(ctx context.Context, items []dp1playlist.Pla
 // went missing (swept by a store without the publish guard, or removed by
 // hand) would otherwise stay "fresh" and unplayable until it expired; this
 // way the next display request rebuilds it.
+//
+// Likewise a record written under an older response policy: the native host
+// refuses every resource below onchfsBrowserPolicyVersion, so a record a
+// previous release saved would stay "fresh" and unplayable for the rest of
+// its 27 days. Treating it as stale rebuilds it from chain on next use.
 func (m *OnchfsMaterializer) fresh(source string, margin time.Duration) bool {
 	rec, err := m.store.LoadItem(SourceKey(source))
 	if err != nil || rec == nil || !rec.Coverage.Complete || !rec.freshForPlayback(m.now().Add(margin)) {
 		return false
 	}
 	for _, res := range rec.Resources {
+		if res.BrowserPolicyVersion < onchfsBrowserPolicyVersion {
+			return false
+		}
 		if res.SHA256 == "" {
 			continue
 		}
@@ -644,7 +657,7 @@ func onchfsResources(o contentpath.Onchfs, source string, tree *onchfs.Tree, fre
 	add := func(r Resource) {
 		// The virtual origin's complete response policy is synthesized here from
 		// the verified onchfs tree. No artist HTTP headers were discarded.
-		r.BrowserPolicyVersion = 2
+		r.BrowserPolicyVersion = onchfsBrowserPolicyVersion
 		r.HeaderFields = []HeaderField{{Name: "Access-Control-Allow-Origin", Value: "*"}}
 		if r.ContentType != "" {
 			r.HeaderFields = append(r.HeaderFields, HeaderField{Name: "Content-Type", Value: r.ContentType})
