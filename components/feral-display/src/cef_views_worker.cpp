@@ -42,8 +42,14 @@ class WindowDelegate final : public CefWindowDelegate {
   explicit WindowDelegate(CefRefPtr<CefBrowserView> view):view_(view){}
   void OnWindowCreated(CefRefPtr<CefWindow> window) override{
     window->SetToFillLayout();window->AddChildView(view_);window->SetTitle("Feral File artwork");
-    window->SetFullscreen(true);
+    if(!CefCommandLine::GetGlobalCommandLine()->HasSwitch("ff-bench-nofs"))window->SetFullscreen(true);
     window->Show();
+  }
+  void OnWindowBoundsChanged(CefRefPtr<CefWindow>,const CefRect& b) override{
+    std::cerr<<"ff-bench window bounds "<<b.width<<"x"<<b.height<<std::endl;
+  }
+  void OnWindowFullscreenTransition(CefRefPtr<CefWindow>,bool done) override{
+    std::cerr<<"ff-bench fullscreen transition done="<<done<<std::endl;
   }
   void OnWindowDestroyed(CefRefPtr<CefWindow>) override{view_=nullptr;}
   bool CanClose(CefRefPtr<CefWindow>) override{

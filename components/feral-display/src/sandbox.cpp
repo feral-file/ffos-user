@@ -141,6 +141,9 @@ int launch_sandbox(int argc, char** argv) {
       child.push_back(std::string_view(argv[6]) == "auto" ? "--autoplay-policy=no-user-gesture-required"
                                                           : "--autoplay-policy=user-gesture-required");
       lease = browser_cache(args, child, argv[7], argv[8], argv[9]);
+      // BENCH ONLY
+      if (access("/tmp/ff-bench-nofs", F_OK) == 0) child.push_back("--ff-bench-nofs");
+      if (access("/tmp/ff-bench-nokiosk", F_OK) == 0) std::erase(child, std::string("--kiosk"));
       child.push_back("about:blank");
     } else {
       const auto runtime = env("XDG_RUNTIME_DIR");
