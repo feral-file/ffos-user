@@ -42,12 +42,15 @@ std::string sha256_hex(std::string_view bytes) {
   std::array<uint32_t, 8> state = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
   const auto* data = reinterpret_cast<const unsigned char*>(bytes.data());
-  size_t offset = 0;
-  for (; offset + 64 <= bytes.size(); offset += 64) compress(state, data + offset);
+  // Written as a remainder so the bound (at most 63) is visible to the
+  // compiler: GCC 15 at -O3 cannot derive it from the block loop and flags
+  // the padding write below as a possible overflow.
+  const size_t remaining = bytes.size() % 64;
+  const size_t offset = bytes.size() - remaining;
+  for (size_t block = 0; block < offset; block += 64) compress(state, data + block);
   // Final padding: 0x80, zeros, then the bit length as a 64-bit big-endian
   // integer, spilling into a second block when fewer than 9 bytes remain.
   std::array<unsigned char, 128> tail{};
-  const size_t remaining = bytes.size() - offset;
   for (size_t i = 0; i < remaining; ++i) tail[i] = data[offset + i];
   tail[remaining] = 0x80;
   const size_t padded = remaining + 9 <= 64 ? 64 : 128;
