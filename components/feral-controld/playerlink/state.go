@@ -80,13 +80,19 @@ type Snapshot struct {
 }
 
 // HoldsPlayback reports whether the player holds any playback intent: a
-// selected playlist with items, a timed cast waiting for its first activation,
+// selected playlist with items that has not been stopped, a timed cast waiting for its first activation,
 // or a pending scheduled cast. A conditional fallback must yield to all three;
 // the host's own onlyIfNoPlaylist check sees only the first, and its replace
 // would clear the other two.
 func (s Snapshot) HoldsPlayback() bool {
 	if s.WaitingSource != nil || (len(s.Schedule) > 0 && string(s.Schedule) != "null") {
 		return true
+	}
+	// A stopped playlist (Disconnect) is kept by the host but holds nothing:
+	// ff-player cleared the cast there, so the next boot fell back to the
+	// default playlist instead of a black screen.
+	if s.Stopped {
+		return false
 	}
 	if s.PlaylistRef != nil {
 		return s.PlaylistRef.ItemCount > 0

@@ -33,3 +33,23 @@ func TestPresentationURLPreservesPhoneQRHintWithoutArtworkCredentials(t *testing
 		t.Fatal(s.PresentationURL())
 	}
 }
+
+func TestHoldsPlayback(t *testing.T) {
+	items := json.RawMessage(`{"items":[{"source":"https://example.org/a"}]}`)
+	for _, tc := range []struct {
+		name     string
+		snapshot Snapshot
+		want     bool
+	}{
+		{"playing playlist", Snapshot{Playlist: items}, true},
+		{"empty playlist", Snapshot{Playlist: json.RawMessage(`{"items":[]}`)}, false},
+		{"playlist reference", Snapshot{PlaylistRef: &PlaylistRef{ItemCount: 2}}, true},
+		{"stopped playlist holds nothing", Snapshot{Playlist: items, Stopped: true}, false},
+		{"stopped reference holds nothing", Snapshot{PlaylistRef: &PlaylistRef{ItemCount: 2}, Stopped: true}, false},
+		{"pending schedule outlives a stop", Snapshot{Stopped: true, Schedule: json.RawMessage(`{"atMs":1}`)}, true},
+	} {
+		if got := tc.snapshot.HoldsPlayback(); got != tc.want {
+			t.Errorf("%s: HoldsPlayback() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

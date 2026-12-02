@@ -156,12 +156,13 @@ int main(int argc, char** argv) {
       sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr); sqlite3_close(db);
       auto manual = playlist(); manual["items"][0]["display"] = {{"autoplay",false}};
       p.command("playback.replace",{{"playlist",manual}});
-      check(p.media_paused(),"An autoplay false item remains paused despite periodic controls");
+      check(!p.media_paused(),"An authored autoplay false is ignored: the FF1 always plays");
       p.command("settings.set",{{"volume",0.5}});
       check(p.storage_error().empty(),"Successful durable write clears storage failure");
-      check(p.media_paused(),"Volume does not override autoplay false");
+      p.command("playback.pause",{{"paused",true}});
+      check(p.media_paused(),"A device pause still holds the work");
       p.command("playback.pause",{{"paused",false}});
-      check(!p.media_paused(),"Explicit resume releases the autoplay hold");
+      check(!p.media_paused(),"Explicit resume releases the pause");
       auto active=p.desired()->id;p.committed(active);p.presented(active);
       p.committed(active);
       int input_count=0;p.set_input_handler([&](const ff::Json&){++input_count;});
@@ -171,7 +172,7 @@ int main(int argc, char** argv) {
       fails([&]{p.command("input.dispatch",{{"kind","move"},{"occurrence",active},{"x",10},{"referenceWidth",1920}});},"invalid_params");
       check(input_count==1,"Invalid coordinate units dispatch no input");
       check(p.desired()->stage=="presented","Seek restart does not demote a presented occurrence");
-      auto incoming=playlist();incoming["title"]="Incoming exhibition";
+      auto incoming=playlist();incoming["title"]="Incoming exhibition";incoming["items"][0]["id"]="incoming-work";
       p.command("playback.replace",{{"playlist",incoming}});
       check(p.visible()->playlist_title=="Two occurrences"&&p.desired()->playlist_title=="Incoming exhibition",
         "Outgoing label keeps its exhibition while another playlist loads");

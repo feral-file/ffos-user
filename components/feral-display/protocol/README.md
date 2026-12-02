@@ -187,15 +187,15 @@ replay promise.
 | `state.get`, `health.get` | `{}`; full current state, including host and renderer health |
 | `state.subscribe` | `{}`; complete snapshot stream |
 | `playlist.get` | `{digest}`; version 2 only. The playlist document a snapshot named by reference |
-| `playback.replace` | `{playlist,index?,context?,playlistUrl?}`; validate/persist a new cast before selection. Context defaults to curated; no allowed item rejects and retains the current cast; an empty list clears it. |
+| `playback.replace` | `{playlist,index?,context?,playlistUrl?}`; validate/persist a new cast before selection. Context defaults to curated; no allowed item rejects and retains the current cast; an empty list clears it. Repeat (`loop`) is kept; shuffle resets. When the landing item is identical to the work on screen at the same index, that occurrence is kept and moved to the new cast. `onlyIfNoPlaylist` is a no-op only while a playlist is playing; a stopped one is replaced. |
 | `playback.update` | `{items,context?,retireBlockedCurrent?}`; source refresh of the current cast; requires `playback.update.v1`. Receipt includes `updateId`; see refresh semantics below. |
-| `playback.select` | `{index}`; select an allowed item as a new occurrence |
+| `playback.select` | `{index}`; select an allowed item as a new occurrence. Selecting the index already on screen keeps its occurrence and restarts its slot. |
 | `playback.refresh` | `{}`; reload the selected work as a new occurrence, resetting its recovery budget. No active selection returns `no_artwork` without changing durable state. |
 | `artworkCache.clear` | `{}`. Requires `artworkCache.clear.v1`. Future artwork loads use a fresh HTTP/media cache. Existing renderers can finish with their current data. Background cleanup reclaims the retired cache when its leases are released. Downloaded offline artwork stays available. |
 | `playback.stop`, `playback.cancel` | `{}`; durable stop, release input and presentation |
 | `playback.pause` | `{paused}`; pause/resume progression and native media; explicit resume releases an autoplay hold |
 | `playback.sleep` | `{sleeping}`; durable sleep intent; suspend presentation, restore selection on wake |
-| `playback.mode` | `{loop?,shuffle?}`; loop is none, playlist or one; shuffle order is host-owned and durable |
+| `playback.mode` | `{loop?,shuffle?}`; loop is none, playlist or one; shuffle order is host-owned and durable. Snapshots carry it as `order`: document indices of the current playlist in play order (identity while not shuffled) |
 | `media.seek` | `{occurrence,seconds}`; only the currently presented seekable native media; acceptance is not seek completion |
 | `settings.set` | Saved device settings. Framing is artwork/fit/fill and respects authored userOverrides; the authored DP-1 permissions map is merged per field. Effective snapshots preserve the original native boolean default and carry field exceptions in `overridePermissions`. |
 | `presentation.set` | `{occurrence,display:{scaling?,margin?,background?}}`; ephemeral preview on the currently selected AND presented occurrence; requires `presentation.v1`. A loading replacement or stale occurrence rejects; a locked field rejects the whole preview with `presentation_locked`. No implicit target. |
@@ -479,7 +479,7 @@ these grants. No external controller command is wired to this API.
 | --- | --- | --- |
 | cache.maxAgeDays | 30 | Reclaim automatic media and inactive browser caches after this many days since use. |
 | cache.maxBytes | 1073741824 | Retained asset budget shared by browser and media workers. Storage pressure can reclaim entries sooner. |
-| autoplay | true | Artwork can start audio and video without a phone click. Authored pause and device pause still apply. |
+| autoplay | true | Artwork can start audio and video without a phone click. Device pause still applies. An authored `display.autoplay: false` is ignored: the FF1 always plays. |
 | localNetwork | false | Online workers use public HTTP(S). Enabling this permits unicast LAN destinations through the same proxy. Host-local, link-local, multicast and offline access stay blocked. |
 | geolocation | false | Controls browser permission to request a position. |
 | camera, microphone | false | Controls browser capture permission. A grant still requires an available capture device inside the sandbox. |
