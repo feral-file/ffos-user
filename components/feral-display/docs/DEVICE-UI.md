@@ -21,8 +21,17 @@ the pairing title measures 1,127 px; installed Chrome measured 1,127.02 px.
 Font licensing remains the existing product's distribution responsibility.
 
 The native panel follows SetupOverlay's short-edge font sizes, line heights,
-82% scrim, rounded QR panel and two-module quiet margin. Claim copy follows the
-newer installed homelab player. The exhibition title card is specified in [TITLE-CARD.md](TITLE-CARD.md).
+82% scrim, rounded QR panel and two-module quiet margin. Panel copy and the
+set of states that paint follow ff-player 3.1.0: the Wi-Fi join panel does not
+change when a phone attaches, the claim panel asks only for a scan, and
+`scanning`, `connecting`, `finalizing`, `join_failed` and `setup_error` paint
+nothing. The exhibition title card is specified in [TITLE-CARD.md](TITLE-CARD.md).
+
+A work that has produced no frame two seconds after it was selected gets a
+full-screen black `Loading...` label with a three-second animated bar. It
+covers the previous work, as on 3.1.0, and leaves when the new work can be
+presented, so the normal fade follows. Setup and pairing panels, failure
+cards, sleep and the title card take precedence over it.
 
 The bundled setup artwork is the original p5 sketch and seed. Its two inline
 scripts were extracted unchanged to permit strict CSP. Provenance and hashes

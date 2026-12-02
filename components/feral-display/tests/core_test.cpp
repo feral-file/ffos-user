@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
       auto a = p.desired()->id; check(!p.visible(), "No frame has been presented");
       p.presented(a); check(!p.visible(), "Cannot present before commit");
       p.committed(a);
-      check(!p.overlay().is_null(), "Reconnect advisory stays until a frame is ready");
+      check(p.overlay().is_null(), "Narration that paints nothing never holds the wall");
       p.frame_ready(a);
       check(p.overlay().is_null(), "Offline artwork can reach first presentation");
       auto wifi=ff::Json{{"owner","setup"},{"state","softap_qr"},{"fields",{{"ssid","FF1-test"},{"passive",true}}}};
