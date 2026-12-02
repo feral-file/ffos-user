@@ -69,7 +69,7 @@ The coordinated release requires all setup states; unknown states fail with
 manifest helper has an explicit removal condition: migration of devicectl boot
 recovery and media-health capability consumers. It is not a narration fallback.
 
-Native setup includes the Wi-Fi join/attached-portal QR phases, credential
+Native setup includes the Wi-Fi join QR phase, credential
 escaping, claim QR and device-name guidance, neutral connecting copy, failures,
 update progress and reset instructions. `ready` clears setup without clearing
 another overlay owner. Native PP Mori, QR layout, tombstone timing and the

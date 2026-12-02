@@ -877,12 +877,21 @@ bool Playback::offline_playback_degraded() const {
     return false;
   return selected_->stage == "failed" || !recovery_error_.empty() || !presentation_failure_.is_null();
 }
+bool Playback::setup_active() const {
+  if (!overlay_.is_object() || overlay_.value("owner", "") != "setup") return false;
+  // A saved work that is loading gets the loading cover, not the artwork.
+  return !overlay().is_null() || !selected_;
+}
 Json Playback::overlay() const {
   // A reconnect advisory can yield before presentation. Waiting for presented()
   // here would deadlock because the overlay itself blocks presentation.
+  // Setup narration that paints nothing (scanning, connecting, finalizing,
+  // join_failed, setup_error) must not hold the wall either: with no panel
+  // to explain it, a held work would look frozen. The request stays stored
+  // so a later hide by its owner still matches.
+  if (overlay_.is_object() && overlay_panel(overlay_).empty()) return nullptr;
   if (overlay_.is_object() && overlay_.value("owner", "") == "setup" &&
-      (overlay_.value("state", "") == "connecting" ||
-       (overlay_.contains("fields") && overlay_["fields"].value("passive",false))) && connectivity_known_ && !online_ &&
+      overlay_.contains("fields") && overlay_["fields"].value("passive",false) && connectivity_known_ && !online_ &&
       (presented_ || (selected_ && selected_->frame_available && selected_->stage != "failed")))
     return nullptr;
   return overlay_;

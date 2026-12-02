@@ -248,7 +248,7 @@ void Presentation::draw_loading(uint64_t ticks) {
   glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
   quad(ui_,{x,y,ui_width_,ui_height_});
   // Shipping loader has two identical bars moving consecutively over 3s.
-  const double t=((ticks-loading_started_-2000)%3000)/3000.;
+  const double t=((ticks-loading_started_-loading_cover_delay_ms)%3000)/3000.;
   const double phase=t<.66?t/.66:(t-.66)/.34;
   const int left=int(ui_width_*(-.6+1.6*artwork_ease(phase)));
   const int start=std::max(0,left),end=std::min(ui_width_,left+int(.6*ui_width_));
@@ -338,25 +338,42 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
                      !playback.presentation_failure().is_null() || !playback.storage_error().empty() ||
                      show_notice;
   const bool can_show=mode!="off" && !overlay_panel && !playback.display_rejected() && !playback.state()["sleeping"].get<bool>();
-  card_visible_=card_clock_.visible(ticks,card_work && has_tombstone(*card_work),work_ready,can_show);
-  if(external && blend.opacity==1 && !pointer_visible && !card_visible_ && !overlay_panel && !playback.display_rejected()){
-    browser_overlay_.reset();draw_key_.reset();return std::nullopt;
-  }
-  if(!external && browser_overlay_){browser_overlay_.reset();draw_key_.reset();}
-  const bool loading=!external && !artwork && playback.desired() && !overlay_panel && !playback.display_rejected() &&
-                     playback.state()["sleeping"]==false;
+  const bool card_covering=card_clock_.visible(ticks,card_work && has_tombstone(*card_work),work_ready,can_show);
+  // The card eases in and out. It owns the screen until its fade-out ends,
+  // by which time its work may have changed or gone (card_work can be null).
+  const float card_opacity=card_clock_.opacity(ticks);
+  card_visible_=card_covering || card_opacity>0;
+  // The cover also goes over the outgoing work, composited or direct, while
+  // the selected work has no frame to present. Failure cards, setup and
+  // pairing panels, the rejection notice and sleep all take precedence.
+  const bool loading=playback.desired() && !overlay_panel && !playback.display_rejected() &&
+                     playback.state()["sleeping"]==false &&
+                     ((!external && !artwork) || (!work_ready && awaiting_frame(*playback.desired())));
   if(!loading)loading_occurrence_.clear();
   else if(loading_occurrence_!=playback.desired()->id){
     loading_occurrence_=playback.desired()->id;
     loading_started_=ticks;
   }
-  const bool show_loading=loading && ticks-loading_started_>=2000;
-  const int label_phase=show_loading?1+int((ticks-loading_started_-2000)%3000/16):0;
+  const bool show_loading=loading && ticks-loading_started_>=loading_cover_delay_ms;
+  if(external && blend.opacity==1 && !pointer_visible && !card_visible_ && !show_loading && !overlay_panel && !playback.display_rejected()){
+    browser_overlay_.reset();draw_key_.reset();return std::nullopt;
+  }
+  if(!external && browser_overlay_){browser_overlay_.reset();draw_key_.reset();}
+  const auto* stage = blend.stage ? blend.stage : (occurrence ? &occurrence->display : nullptr);
+  auto background=display_color(stage?stage->value("background","#000000"):"#000000");
+  unsigned rgb=0;
+  if(background.size()==7&&background[0]=='#'&&background.find_first_not_of("0123456789abcdefABCDEF",1)==std::string::npos)
+    rgb=std::stoul(background.substr(1),nullptr,16);
+  // A direct (Cage) work is relaunched for a new margin or colour, so only
+  // host-composited works ease.
+  const auto eased=stage_ease_.step(stage&&!external&&occurrence?occurrence->id:"",width_,height_,
+                                    stage?bounds(*stage):Bounds{0,0,width_,height_},rgb,ticks);
+  const int label_phase=show_loading?1+int((ticks-loading_started_-loading_cover_delay_ms)%3000/16):0;
   const bool pointer_pressed = pointer_visible && ticks < pointer_press_until_;
   const DrawKey key{playback.revision(), artwork?artwork->texture:0, artwork?artwork->frames:0,
-    occurrence?occurrence->id:"", width_,height_,pointer_visible,card_visible_?card_work->id:"",pointer_pressed,
+    occurrence?occurrence->id:"", width_,height_,pointer_visible,card_covering?card_work->id:"",pointer_pressed,
     pointer_visible?pointer_x_:0,pointer_visible?pointer_y_:0,label_phase,backdrop?backdrop->texture:0,backdrop?backdrop->frames:0,backdrop_opacity,
-    blend.outgoing?blend.outgoing->texture:0,blend.outgoing?blend.outgoing->frames:0,blend.outgoing_opacity,blend.opacity};
+    blend.outgoing?blend.outgoing->texture:0,blend.outgoing?blend.outgoing->frames:0,blend.outgoing_opacity,blend.opacity,card_opacity,eased.phase};
   // Resubmitting an unchanged texture still consumes GPU/compositor work and
   // can block the next capture. UI revisions, geometry, pointer motion/expiry
   // and timed label expiry all independently invalidate composition.
@@ -367,12 +384,7 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
     if(!browser_overlay_)browser_overlay_=std::make_unique<CageOverlay>(window_,width_,height_);
     browser_overlay_->begin(overlay_panel);
   }
-  const auto* stage = blend.stage ? blend.stage : (occurrence ? &occurrence->display : nullptr);
-  auto background=display_color(stage?stage->value("background","#000000"):"#000000");
-  unsigned rgb=0;
-  if(background.size()==7&&background[0]=='#'&&background.find_first_not_of("0123456789abcdefABCDEF",1)==std::string::npos)
-    rgb=std::stoul(background.substr(1),nullptr,16);
-  glBindFramebuffer(GL_FRAMEBUFFER,0);glViewport(0,0,width_,height_);glClearColor(((rgb>>16)&255)/255.f,((rgb>>8)&255)/255.f,(rgb&255)/255.f,1);glClear(GL_COLOR_BUFFER_BIT);
+  glBindFramebuffer(GL_FRAMEBUFFER,0);glViewport(0,0,width_,height_);glClearColor(eased.red,eased.green,eased.blue,1);glClear(GL_COLOR_BUFFER_BIT);
   if(external){
     // Cover the live outgoing Cage surface with the stage colour. At the
     // midpoint the nested incoming worker can take over against the same matte.
@@ -388,15 +400,18 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
   }
   glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
   if (stage && blend.outgoing && blend.outgoing->texture && blend.outgoing_opacity > 0)
-    artwork_quad(*blend.outgoing, bounds(*stage), blend.outgoing_opacity);
+    artwork_quad(*blend.outgoing, eased.bounds, blend.outgoing_opacity);
   if (stage && artwork && artwork->texture && blend.opacity > 0)
-    artwork_quad(*artwork, bounds(*stage), blend.opacity);
+    artwork_quad(*artwork, eased.bounds, blend.opacity);
   if(backdrop&&backdrop->texture&&backdrop_opacity>0)artwork_quad(*backdrop,{0,0,width_,height_},backdrop_opacity);
   auto overlay = playback.overlay();
   if (!overlay.is_null()) {
-    auto key="panel:"+overlay.dump()+std::to_string(width_)+":"+std::to_string(height_);
-    if(key!=ui_key_)upload_ui(render_panel(overlay,width_,height_),key);
-    quad(ui_,{0,0,width_,height_});
+    // A narration-only setup state has no panel: paint nothing, dimmer included.
+    if (!ff::overlay_panel(overlay).empty()) {
+      auto key="panel:"+overlay.dump()+std::to_string(width_)+":"+std::to_string(height_);
+      if(key!=ui_key_)upload_ui(render_panel(overlay,width_,height_),key);
+      quad(ui_,{0,0,width_,height_});
+    }
   } else if (playback.thermal_hold()) ui("Cooling down\nPlayback will resume when the device cools.","",true);
   else if(playback.service_failure()) ui("Service failed\nReconnecting device controls.","",true);
   else if (playback.offline_playback_degraded())
@@ -415,9 +430,12 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
   else if (show_loading && !card_visible_) draw_loading(ticks);
   else if(show_notice) ui("Offline artwork is incomplete\n"+playback.runtime_notice().value("message","Unavailable live dependencies"),"",!artwork);
   else if (card_visible_) {
-    auto key="card:"+card_work->id+card_work->item.dump()+card_work->playlist_title+std::to_string(width_)+":"+std::to_string(height_);
-    if(key!=ui_key_)upload_ui(render_title_card(*card_work,width_,height_),key);
-    quad(ui_,{0,0,width_,height_});
+    if (card_covering) {
+      auto key="card:"+card_work->id+card_work->item.dump()+card_work->playlist_title+std::to_string(width_)+":"+std::to_string(height_);
+      if(key!=ui_key_)upload_ui(render_title_card(*card_work,width_,height_),key);
+    }
+    // Fading out, the card keeps the raster it last showed.
+    if (ui_key_.starts_with("card:")) quad(ui_,{0,0,width_,height_},card_opacity);
   }
   if (pointer_visible && overlay.is_null() && !card_visible_) draw_pointer(pointer_pressed);
   return FrameSubmission{external, blend.opacity > 0 ? artwork : nullptr};

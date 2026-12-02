@@ -407,8 +407,10 @@ clamped to 0–100 for display). Text fields are at most 2,048 UTF-8 bytes witho
 NUL; SSID is required for SoftAP, and SSID/password are limited to 128 bytes. Claim requires an
 HTTP(S) URL. Credential fields must not be logged.
 
-The host constructs the single Wi-Fi QR, then switches to the HTTP(S) portal
-QR when `client_attached` is true and the portal URL is valid. Setup narration
+The host constructs the single Wi-Fi QR and shows the portal address as text
+below it. `client_attached` is admitted and does not change the panel. The
+`scanning`, `connecting`, `finalizing`, `join_failed` and `setup_error` states
+are admitted and paint nothing. Setup narration
 is transient; controld replays current intent on host reconnect. It remains
 independent of artwork navigation, renderer health, and playback persistence.
 The receipt means the host accepted the overlay state. Neither a receipt nor

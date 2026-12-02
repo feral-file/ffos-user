@@ -226,9 +226,7 @@ extern "C" int ff_host(int argc, char** argv) {
         transition.reset();
         stage_fading = false;
       }
-      const bool setup_visible = !playback.overlay().is_null() &&
-                                 playback.overlay().value("owner", "") == "setup" &&
-                                 !playback.visible() && !playback.thermal_hold();
+      const bool setup_visible = playback.setup_active() && !playback.visible() && !playback.thermal_hold();
       if (setup_visible) {
         backdrop_fade_at = 0;
         if (!backdrop_attempted) {

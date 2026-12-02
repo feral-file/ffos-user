@@ -72,6 +72,10 @@ class Playback {
   bool thermal_hold() const { return thermal_hold_; }
   bool service_failure() const { return service_failure_; }
   Json overlay() const;
+  // Whether the bundled setup artwork may fill an otherwise empty screen. It
+  // follows the stored setup request, not overlay(): narration that paints no
+  // panel still keeps the artwork on a unit with nothing saved to play.
+  bool setup_active() const;
   const Json& composition() const { return composition_; }
   bool composition_pending() const {
     return presented_ && !composition_.is_null() &&
