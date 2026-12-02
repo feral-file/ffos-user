@@ -1688,6 +1688,11 @@ func initializeApp(
 	}
 	session.RegisterReconciler("status-force-refresh", statusForceRefreshReconciler(poller))
 	session.RegisterReconciler("pairing", nativePairingReconciler(mintPairing))
+	// After the host has restored its own saved playback: an idle claimed
+	// FF1 shows the default playlist instead of a black screen.
+	// nativeCommands.Default is wired by wireNativeDefault above.
+	session.RegisterReconciler("idle-default", nativeIdleDefaultReconciler(
+		nativeCommands.Default, func() bool { return state.ClaimSnapshot().Claimed }, logger))
 	// Guarded on kioskReplay, not on the refresher. This is not an
 	// optimization: ForceRefresh signals a full processPlayingPlaylist pass,
 	// which re-resolves the playlist over the network and re-sends

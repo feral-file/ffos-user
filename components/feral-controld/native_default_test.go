@@ -4,10 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
+	"github.com/feral-file/ffos-user/components/feral-controld/commandrouter"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/playercontrol"
 	"github.com/feral-file/ffos-user/components/feral-controld/playerlink"
@@ -90,6 +96,105 @@ func TestConditionalDefaultPreservesExistingArtwork(t *testing.T) {
 			require.Len(t, router.commands, 1)
 			require.Equal(t, commands.CMD_DISPLAY_PLAYLIST, router.commands[0].Type)
 			require.Equal(t, map[string]any{"playlistUrl": nativeDefaultPlaylistURL, "contentContext": "curated", "onlyIfNoPlaylist": tc.only}, router.commands[0].Arguments)
+		})
+	}
+}
+
+func shortIdleDefaultRetry(t *testing.T) {
+	first, ceiling := idleDefaultFirstRetry, idleDefaultMaxRetry
+	idleDefaultFirstRetry, idleDefaultMaxRetry = time.Millisecond, 2*time.Millisecond
+	t.Cleanup(func() { idleDefaultFirstRetry, idleDefaultMaxRetry = first, ceiling })
+}
+
+// An FF1 that boots before its network is up must still reach the default
+// once the feed answers, and must never replace playback while doing so.
+func TestIdleDefaultRetriesUntilTheDefaultStarts(t *testing.T) {
+	shortIdleDefaultRetry(t)
+	var mu sync.Mutex
+	var flags []bool
+	started := make(chan struct{})
+	def := func(_ context.Context, only bool) (interface{}, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		flags = append(flags, only)
+		if len(flags) <= 2 {
+			return nil, errors.New("fetch playlist failed: no route to host")
+		}
+		close(started)
+		return "routed", nil
+	}
+	nativeIdleDefaultReconciler(def, func() bool { return true }, zap.NewNop())(t.Context())
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the default never started")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []bool{true, true, true}, flags, "two failures, one success, every push onlyIfNoPlaylist")
+}
+
+func TestIdleDefaultSkipsAnUnclaimedDevice(t *testing.T) {
+	var calls atomic.Int32
+	def := func(context.Context, bool) (interface{}, error) { calls.Add(1); return nil, nil }
+	nativeIdleDefaultReconciler(def, func() bool { return false }, zap.NewNop())(t.Context())
+	time.Sleep(20 * time.Millisecond)
+	require.Zero(t, calls.Load(), "the setup screen owns an unclaimed FF1; the claim pushes the default")
+}
+
+// A player restart while the first push is in flight starts no second loop.
+func TestIdleDefaultRunsOneLoopAtATime(t *testing.T) {
+	release := make(chan struct{})
+	var calls atomic.Int32
+	def := func(context.Context, bool) (interface{}, error) {
+		calls.Add(1)
+		<-release
+		return nil, nil
+	}
+	run := nativeIdleDefaultReconciler(def, func() bool { return true }, zap.NewNop())
+	run(t.Context())
+	require.Eventually(t, func() bool { return calls.Load() == 1 }, 5*time.Second, time.Millisecond)
+	run(t.Context())
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	require.EqualValues(t, 1, calls.Load())
+}
+
+func TestIdleDefaultStopsWithTheDaemon(t *testing.T) {
+	shortIdleDefaultRetry(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	var calls atomic.Int32
+	def := func(context.Context, bool) (interface{}, error) {
+		if calls.Add(1) == 3 {
+			cancel()
+		}
+		return nil, errors.New("feed unreachable")
+	}
+	nativeIdleDefaultReconciler(def, func() bool { return true }, zap.NewNop())(ctx)
+	require.Eventually(t, func() bool { return calls.Load() == 3 }, 5*time.Second, time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	require.EqualValues(t, 3, calls.Load(), "retries must end with the daemon context")
+}
+
+// A refusal is a typed error from the router, not a reply: retrying it would
+// re-probe the feed and count a playback failure every minute, forever.
+func TestIdleDefaultStopsOnARefusal(t *testing.T) {
+	shortIdleDefaultRetry(t)
+	for name, refusal := range map[string]error{
+		"content policy":   &commandrouter.ContentBlockedError{},
+		"dead media":       &commandrouter.SourceUnreachableError{},
+		"invalid playlist": &commandrouter.PlaylistInvalidError{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			def := func(context.Context, bool) (interface{}, error) {
+				calls.Add(1)
+				return nil, fmt.Errorf("display default: %w", refusal)
+			}
+			nativeIdleDefaultReconciler(def, func() bool { return true }, zap.NewNop())(t.Context())
+			require.Eventually(t, func() bool { return calls.Load() == 1 }, 5*time.Second, time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
+			require.EqualValues(t, 1, calls.Load())
 		})
 	}
 }
