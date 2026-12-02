@@ -104,7 +104,7 @@ snapshot=obj({'instance':identifier,'generation':uint,'revision':uint,'host':enu
     'selected':nullable(ref('occurrence')),'presented':nullable(ref('occurrence')),
     'composition':nullable(obj({'occurrence':identifier,'revision':uint,'displayRevision':uint,'display':ref('display')},('occurrence','revision','displayRevision','display'))),
     'playlist':nullable(ref('playlist')),'playlistUrl':{'type':'string'},'presentedPlaylist':nullable(ref('playlist')),'presentedPlaylistUrl':{'type':'string'},
-    'stopped':boolean,'sleeping':boolean,'paused':boolean,'mediaPaused':boolean,'loop':enum('none','playlist','one'),'shuffle':boolean,
+    'stopped':boolean,'sleeping':boolean,'paused':boolean,'mediaPaused':boolean,'loop':enum('none','playlist','one'),'shuffle':boolean,'order':{'type':'array','maxItems':4096,'items':{'type':'integer','minimum':0}},
     'artworkPermissions':ref('artworkPermissions'),'online':boolean,'context':context,'settings':ref('settings'),'overlay':nullable({'type':'object'}),'media':nullable({'type':'object'}),
     'schedule':nullable({'type':'object'}),'scheduleOutcome':nullable(ref('scheduleOutcome')),'recovery':ref('recovery'),
     'pendingUpdate':nullable(obj({'id':identifier,'itemCount':number(0,4096,True)},('id','itemCount'))),
