@@ -59,6 +59,7 @@ class Playback {
   const std::string& instance() const { return instance_; }
   bool online() const { return online_; }
   bool connectivity_known() const { return connectivity_known_; }
+  bool offline_playback_degraded() const;
   bool thermal_hold() const { return thermal_hold_; }
   bool service_failure() const { return service_failure_; }
   Json overlay() const;
@@ -97,6 +98,9 @@ class Playback {
   bool thermal_hold_ = false, service_failure_ = false;
   bool eos_pending_ = false;
   int64_t now_ = 0, selected_at_ = 0, presented_at_ = 0, pause_at_ = 0;
+  // A slot already shown to the viewer keeps its pacing while connectivity
+  // replaces the renderer. presented_at_ still tracks the actual renderer.
+  std::optional<int64_t> offline_slot_started_at_;
   bool clock_started_ = false;
   int64_t rejection_until_ = 0;
   uint64_t rejection_generation_ = 0;

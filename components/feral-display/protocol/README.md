@@ -144,6 +144,7 @@ replay promise.
 | `playback.update` | `{items,context?,retireBlockedCurrent?}`; source refresh of the current cast; requires `playback.update.v1`. Receipt includes `updateId`; see refresh semantics below. |
 | `playback.select` | `{index}`; select an allowed item as a new occurrence |
 | `playback.refresh` | `{}`; reload the selected work as a new occurrence, resetting its recovery budget. No active selection returns `no_artwork` without changing durable state. |
+| `artworkCache.clear` | `{}`. Requires `artworkCache.clear.v1`. Future artwork loads use a fresh HTTP/media cache. Existing renderers can finish with their current data. Background cleanup reclaims the retired cache when its leases are released. Downloaded offline artwork stays available. |
 | `playback.stop`, `playback.cancel` | `{}`; durable stop, release input and presentation |
 | `playback.pause` | `{paused}`; pause/resume progression and native media; explicit resume releases an autoplay hold |
 | `playback.sleep` | `{sleeping}`; durable sleep intent; suspend presentation, restore selection on wake |

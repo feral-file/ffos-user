@@ -49,6 +49,7 @@
             "playback.mode",
             "media.seek",
             "presentation.set",
+            "artworkCache.clear",
             "artworkPermissions.set",
             "settings.set",
             "policy.set",
@@ -618,6 +619,20 @@
           "required": [
             "params"
           ]
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "artworkCache.clear"
+            },
+            "params": {
+              "type": "object",
+              "properties": {},
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          "required": []
         },
         {
           "properties": {

@@ -958,6 +958,16 @@ Current error cases:
 
 Current relayer error response: none standardized; command failure is logged.
 
+### clearDisplayCache
+
+Send a signed `ff1Envelope` as an enrolled Owner with command
+`clearDisplayCache` and an empty request object. An applied response contains
+`message.ok: true` and `message.outcome: "applied"`.
+
+The display uses a fresh HTTP and media cache for subsequent artwork loads.
+An already-running renderer can keep data it has loaded. The display reclaims
+retired data after renderers release it. Saved offline artwork stays available.
+
 ### sendKeyboardEvent
 
 Purpose: dispatch a keyboard event to Chromium.

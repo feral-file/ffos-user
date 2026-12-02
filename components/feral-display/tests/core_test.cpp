@@ -113,6 +113,17 @@ int main(int argc, char** argv) {
       ff::Protocol wire(p); ff::Connection c;
       auto hello = wire.receive(c, ff::parse(R"({"v":1,"id":"h","method":"hello","params":{"client":"test","versions":[1]}})"));
       check(hello.contains("result"), "Negotiate");
+      ff::Json clear = {{"v",1},{"id","clear"},{"method","artworkCache.clear"},
+                        {"params",ff::Json::object()},{"instance",p.instance()},
+                        {"generation",p.generation()},{"key","clear-once"},{"deadlineMs",ff::wall_ms()+1000}};
+      check(wire.receive(c, clear)["error"]["code"] == "unsupported", "Core backend has no artwork cache");
+      int clears = 0;
+      wire.set_cache_clear([&] { ++clears; });
+      auto invalid_clear = clear;
+      invalid_clear["params"] = {{"path", "/"}};
+      check(wire.receive(c, invalid_clear)["error"]["code"] == "invalid_params", "Cache clear accepts no arguments");
+      check(wire.receive(c, clear)["result"]["outcome"] == "applied", "Cache clear reports completion");
+      check(wire.receive(c, clear)["result"]["outcome"] == "applied" && clears == 1, "Cache clear retry returns its original receipt");
       for(const auto& fixture:fixtures["requests"]){
         ff::Json request={{"v",1},{"id","fixture"},{"method","state.get"},{"params",ff::Json::object()},
           {"instance",p.instance()},{"generation",p.generation()},{"key",ff::uuid()},{"deadlineMs",ff::wall_ms()+1000}};
