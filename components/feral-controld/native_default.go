@@ -18,7 +18,7 @@ import (
 // pipeline as an external cast.
 //
 // It matches ff-player's built-in DEFAULT_PLAYLIST_URL and the URL
-// feral-file-docs configs/display.json serves. Keep it on a Feral File zone:
+// feral-file/remote-config configs/display.json serves. Keep it on a Feral File zone:
 // the former default named a deleted autonomy-system.workers.dev worker, which
 // answered 404, so every default request failed and an idle FF1 stayed black.
 const nativeDefaultPlaylistURL = "https://feed.feralfile.com/api/v1/playlists/1bbefbc9-0226-439a-921b-12c6cf6a809e"
