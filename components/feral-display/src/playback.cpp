@@ -1142,10 +1142,12 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
   now_ = monotonic_ms;
   // controld normally reports connectivity within seconds of start. If it
   // never does (crashed or stuck at boot), do not leave the wall black: start
-  // as offline, which plays kept works and is corrected by the first real
-  // report through the ordinary online edge (failed works retry then).
+  // as online, as the 3.1.0 player did on its own. Works load directly,
+  // without controld's gateway routing; on a device that is really offline
+  // they fail and the first real report re-creates the work from its kept
+  // copy through the ordinary offline edge.
   if (!connectivity_known_ && now_ - started_at_ >= 15000) {
-    connectivity_known_ = connectivity_assumed_ = true;
+    connectivity_known_ = connectivity_assumed_ = online_ = true;
     ++revision_;
   }
   if (rejection_until_ && now_ >= rejection_until_) {
