@@ -177,7 +177,7 @@ def observe(args, stack):
                          renderer=media.get("backend"), path=media.get("presentationPath"),
                          document=public_text(media.get("documentUrl","")),
                          process=process_stats(media.get("browserPid") or media.get("workerPid")),
-                         counters={k:media[k] for k in ("presentedFrames","exportedFrames",
+                         counters={k:media[k] for k in ("exportedFrames",
                                    "importedFrames","frame-drop-count","decoder-frame-drop-count",
                                    "cacheHits","cacheMisses","time-pos","offline",
                                    "inlineScriptBlocked","startupReferenceError") if k in media})

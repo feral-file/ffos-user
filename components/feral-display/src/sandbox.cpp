@@ -73,16 +73,9 @@ int launch_sandbox(int argc, char** argv) {
     const std::string self = fs::canonical("/proc/self/exe");
     const fs::path root = fs::path(self).parent_path();
     bool browser = std::string_view(argv[1]) == "--launch-browser";
-    if ((browser && argc != 12) || (!browser && argc != 3)) return 2;
+    if ((browser && argc != 11) || (!browser && argc != 3)) return 2;
     bool online = browser ? std::string_view(argv[3]) == "online" : std::string_view(argv[2]) != "--offline";
-    bool lan = browser ? std::string_view(argv[6]) == "lan" : std::string_view(argv[2]) == "--lan";
-    std::string mode = browser ? argv[5] : "";
-    if (mode == "cage") {
-      Args relay{self, "--wayland-relay", self};
-      relay.insert(relay.end(), argv + 1, argv + argc);
-      relay[7] = "filtered";
-      return execute(relay);
-    }
+    bool lan = browser ? std::string_view(argv[5]) == "lan" : std::string_view(argv[2]) == "--lan";
     Args args;
     if (online) append(args, {self, lan ? "host-lan" : "host"});
     append(args, {"/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all", "--clearenv",
@@ -131,15 +124,10 @@ int launch_sandbox(int argc, char** argv) {
           auto hash = resource.at("hash").get<std::string>();
           if (hash.size()!=64 || hash.find_first_not_of("0123456789abcdef")!=hash.npos) return 2;
           if (mounted.insert(hash).second)
-            append(args, {"--ro-bind", (fs::path(argv[11]) / "blobs" / hash).string(), "/streams/" + hash});
+            append(args, {"--ro-bind", (fs::path(argv[10]) / "blobs" / hash).string(), "/streams/" + hash});
         }
       }
-      if (mode == "filtered") {
-        fs::path relay = fs::path(env("XDG_RUNTIME_DIR")) / env("WAYLAND_DISPLAY");
-        append(args, {"--ro-bind", relay.string(), "/display/wayland", "--setenv", "WAYLAND_DISPLAY", "/display/wayland"});
-      } else {
-        append(args, {"--setenv", "WAYLAND_DISPLAY", "/profile/wayland"});
-      }
+      append(args, {"--setenv", "WAYLAND_DISPLAY", "/profile/wayland"});
       append(child, {self, "--cef", "--ozone-platform=wayland", "--kiosk", "--no-first-run",
                      "--no-default-browser-check", "--disable-extensions", "--disable-background-networking",
                      "--disable-dev-shm-usage", "--deny-permission-prompts", "--test-type=gpu", "--enable-gpu",
@@ -150,10 +138,9 @@ int launch_sandbox(int argc, char** argv) {
                      "--hide-scrollbars"});
       if (std::string_view(argv[4]) == "debug") append(child, {"--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"});
       if (online) append(child, {"--proxy-server=http://127.0.0.1:17873", "--proxy-bypass-list=<-loopback>"});
-      if (mode == "filtered") child.push_back("--ff-direct-cage");
-      child.push_back(std::string_view(argv[7]) == "auto" ? "--autoplay-policy=no-user-gesture-required"
+      child.push_back(std::string_view(argv[6]) == "auto" ? "--autoplay-policy=no-user-gesture-required"
                                                           : "--autoplay-policy=user-gesture-required");
-      lease = browser_cache(args, child, argv[8], argv[9], argv[10]);
+      lease = browser_cache(args, child, argv[7], argv[8], argv[9]);
       child.push_back("about:blank");
     } else {
       const auto runtime = env("XDG_RUNTIME_DIR");

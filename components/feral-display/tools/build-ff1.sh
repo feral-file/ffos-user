@@ -32,12 +32,6 @@ strip --strip-unneeded "$stage/usr/lib/feral-display/libcef.so"
 sandbox="$stage/usr/lib/feral-display/chrome-sandbox"
 test "$(stat -c %u:%g "$sandbox")" = 0:0
 chmod 4755 "$sandbox"
-root="$stage/usr/lib/feral-display"
-sh tools/build-cage-client.sh
-install -m644 build-cage-client/target/release/libff_wayland.so "$root/"
-for license in LICENSE-MIT LICENSE-APACHE; do
-  install -Dm644 "build-cage-client/licenses/$license" "$stage/usr/share/licenses/feral-display/wl-proxy/$license"
-done
 install -m644 maintenance/ffos-worker-packages.lock "$stage/usr/share/feral-display/"
 python3 - "$stage/usr/share/feral-display/dependencies.json" "$pin" <<'PYTHON'
 import json

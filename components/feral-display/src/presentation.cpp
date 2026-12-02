@@ -56,7 +56,6 @@ Presentation::Presentation(bool diagnostic_cpu, bool timing_samples, const std::
   std::cerr << "presentation driver=" << SDL_GetCurrentVideoDriver() << " renderer=" << glGetString(GL_RENDERER) << " size=" << width_ << 'x' << height_ << '\n';
 }
 Presentation::~Presentation() {
-  browser_overlay_.reset();
   feedback_.reset();
   activate();
   glDeleteTextures(1, &ui_);
@@ -309,7 +308,7 @@ bool Presentation::can_present_direct(const Occurrence& occurrence,const Playbac
 }
 std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const Occurrence* occurrence,
                         const Playback& playback, const Surface* backdrop,
-                        float backdrop_opacity, const ArtworkBlend& blend,bool external) {
+                        float backdrop_opacity, const ArtworkBlend& blend) {
   const auto now = std::chrono::steady_clock::now();
   const auto ticks = SDL_GetTicks64();
   const bool pointer_visible = pointer_active_ && ticks-pointer_active_<5000;
@@ -340,9 +339,9 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
     }
     card_clock_.select(identity,ticks);
   }
-  const bool work_ready=selected && occurrence && occurrence->id==selected->id && (artwork || external) && blend.opacity>0;
+  const bool work_ready=selected && occurrence && occurrence->id==selected->id && artwork && blend.opacity>0;
   const auto& card_work=card_clock_.artwork(ticks,selected,playback.visible());
-  const bool show_notice=!artwork && !external && !playback.runtime_notice().is_null();
+  const bool show_notice=!artwork && !playback.runtime_notice().is_null();
   auto schedule=playback.state().value("scheduleOutcome",Json(nullptr));
   auto update=playback.state().value("updateOutcome",Json(nullptr));
   bool overlay_panel=(schedule.is_object() && schedule.value("outcome","")=="failed") ||
@@ -357,12 +356,12 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
   // by which time its work may have changed or gone (card_work can be null).
   const float card_opacity=card_clock_.opacity(ticks);
   card_visible_=card_covering || card_opacity>0;
-  // The cover also goes over the outgoing work, composited or direct, while
+  // The cover also goes over the outgoing work while
   // the selected work has no frame to present. Failure cards, setup and
   // pairing panels, the rejection notice and sleep all take precedence.
   const bool loading=playback.desired() && !overlay_panel && !playback.display_rejected() &&
                      playback.state()["sleeping"]==false &&
-                     ((!external && !artwork) ||
+                     (!artwork ||
                       (!work_ready && (awaiting_frame(*playback.desired()) ||
                                        // Once up, the cover stays until this work is drawn, not
                                        // merely until its first frame exists: the frames between
@@ -375,18 +374,12 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
   }
   const bool show_loading=loading && ticks-loading_started_>=loading_cover_delay_ms;
   loading_cover_=show_loading && !card_visible_;
-  if(external && blend.opacity==1 && !pointer_visible && !card_visible_ && !show_loading && !overlay_panel && !playback.display_rejected()){
-    browser_overlay_.reset();draw_key_.reset();return std::nullopt;
-  }
-  if(!external && browser_overlay_){browser_overlay_.reset();draw_key_.reset();}
   const auto* stage = blend.stage ? blend.stage : (occurrence ? &occurrence->display : nullptr);
   auto background=display_color(stage?stage->value("background","#000000"):"#000000");
   unsigned rgb=0;
   if(background.size()==7&&background[0]=='#'&&background.find_first_not_of("0123456789abcdefABCDEF",1)==std::string::npos)
     rgb=std::stoul(background.substr(1),nullptr,16);
-  // A direct (Cage) work is relaunched for a new margin or colour, so only
-  // host-composited works ease.
-  const auto eased=stage_ease_.step(stage&&!external&&occurrence?occurrence->id:"",width_,height_,
+  const auto eased=stage_ease_.step(stage&&occurrence?occurrence->id:"",width_,height_,
                                     stage?bounds(*stage):Bounds{0,0,width_,height_},rgb,ticks);
   const int label_phase=show_loading?1+int((ticks-loading_started_-loading_cover_delay_ms)%3000/16):0;
   const bool pointer_pressed = pointer_visible && ticks < pointer_press_until_;
@@ -400,23 +393,12 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
   if (draw_key_ == key || !draw_clock_.due(now)) return std::nullopt;
   draw_key_ = key;
   activate();
-  if(external){
-    if(!browser_overlay_)browser_overlay_=std::make_unique<CageOverlay>(window_,width_,height_);
-    browser_overlay_->begin(overlay_panel);
-  }
   glBindFramebuffer(GL_FRAMEBUFFER,0);glViewport(0,0,width_,height_);glClearColor(eased.red,eased.green,eased.blue,1);glClear(GL_COLOR_BUFFER_BIT);
-  if(external){
-    // Cover the live outgoing Cage surface with the stage colour. At the
-    // midpoint the nested incoming worker can take over against the same matte.
-    const float cover=1.f-blend.opacity;
-    glClearColor(((rgb>>16)&255)/255.f*cover,((rgb>>8)&255)/255.f*cover,(rgb&255)/255.f*cover,cover);
-    glClear(GL_COLOR_BUFFER_BIT);
-  }
   // Device setup can explicitly own the screen while playback sleeps. In its
   // absence sleep is black, including recent cursor and retained error UI.
   if(playback.state()["sleeping"]==true&&playback.overlay().is_null()){
     glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
-    return FrameSubmission{false, nullptr};
+    return FrameSubmission{nullptr};
   }
   glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
   if (stage && blend.outgoing && blend.outgoing->texture && blend.outgoing_opacity > 0)
@@ -435,7 +417,7 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
   } else if (playback.thermal_hold()) ui("Cooling down\nPlayback will resume when the device cools.","",true);
   else if(playback.service_failure()) ui("Service failed\nReconnecting device controls.","",true);
   else if (playback.offline_playback_degraded())
-    ui("No internet connection\nSome artwork may be unavailable.", "", !artwork && !external);
+    ui("No internet connection\nSome artwork may be unavailable.", "", !artwork);
   else if (playback.display_rejected()) ui("Artwork could not be displayed\nThe requested artwork source could not be reached.","",false);
   else if (playback.desired() && playback.desired()->stage == "failed") ui("Artwork could not be displayed\n"+playback.desired()->error,"",true);
   else if (playback.desired() && playback.desired()->stage != "presented" && !playback.recovery_error().empty())
@@ -458,11 +440,10 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
     if (ui_key_.starts_with("card:")) quad(ui_,{0,0,width_,height_},card_opacity);
   }
   if (pointer_visible && overlay.is_null() && !card_visible_) draw_pointer(pointer_pressed);
-  return FrameSubmission{external, blend.opacity > 0 ? artwork : nullptr};
+  return FrameSubmission{blend.opacity > 0 ? artwork : nullptr};
 }
 void Presentation::submit(const FrameSubmission& frame) {
-  if (frame.overlay) browser_overlay_->submit();
-  else swap(frame.artwork);
+  swap(frame.artwork);
 }
 bool Presentation::events(const std::function<void(const Json&)>& input) {
   activate();

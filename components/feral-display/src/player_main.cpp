@@ -18,9 +18,6 @@ __attribute__((no_stack_protector)) int main(int argc, char** argv) {
   } else if (role == "--decode") {
     library = "media/libff_decode.so";
     symbol = "ff_decode";
-  } else if (role == "--wayland-relay") {
-    library = "libff_wayland.so";
-    symbol = "ff_wayland";
   } else {
     for (int i = 1; i < argc; ++i) {
       if (std::string_view(argv[i]) == "--cef" || std::string_view(argv[i]).starts_with("--type=")) {

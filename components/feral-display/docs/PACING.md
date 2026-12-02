@@ -232,3 +232,18 @@ An earlier build that woke on the same two descriptors (`e0e915e9`,
 HOMELAB-PARITY.md) measured *Transparent Grit* slower than the build before it
 and was reverted to the fixed sleep. That build carried other changes and had no
 floor between passes; on this build and device the heavy work's p50 and p95 did not move.
+
+### Direct browser path removed, 2026-12-03
+
+With the event wait a web work drawn through the host holds 60 fps on the
+light page (p50 and p95 16 ms above), which was the direct path's only
+purpose. That path sent a fullscreen browser's buffers to Cage through a
+filtered Wayland relay, and it restarted the browser, reloading the work,
+whenever a panel, the thermal or service notice or a display change needed
+host composition. With `transitionMs` 0 the second and later direct works
+also covered the host's overlay toplevel, so the pointer and the label did
+not appear (observed on the FF1). Every web work is now drawn through the
+host. The relay (`libff_wayland.so`), the overlay toplevel and the
+`presentationPath` and `presentedFrames` fields of a browser's media status
+are gone. A libmpv worker still presents its own output when the host has
+nothing to draw over it.
