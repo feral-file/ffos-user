@@ -21,11 +21,13 @@ type fakePlayer struct {
 	// Selected playlist reported by Snapshot, in either protocol form.
 	playlist    json.RawMessage
 	playlistRef *playerlink.PlaylistRef
+	waiting     *playerlink.WaitingSource
+	schedule    json.RawMessage
 }
 
 func (f *fakePlayer) Snapshot(context.Context) (playerlink.Snapshot, error) {
 	return playerlink.Snapshot{Instance: "new-runtime", Generation: 7, Revision: 9, Host: "responsive",
-		Playlist: f.playlist, PlaylistRef: f.playlistRef}, nil
+		Playlist: f.playlist, PlaylistRef: f.playlistRef, WaitingSource: f.waiting, Schedule: f.schedule}, nil
 }
 func (f *fakePlayer) Call(_ context.Context, method string, params, result any, fence *playerlink.Preconditions) error {
 	f.calls++
@@ -261,6 +263,9 @@ func TestConditionalFallbackRefusedOverSelectedPlaylist(t *testing.T) {
 		{"no playlist", &fakePlayer{}, true},
 		{"version 1 document", &fakePlayer{playlist: json.RawMessage(`{"items":[{"source":"https://example.org/cast"}]}`)}, false},
 		{"version 2 reference", &fakePlayer{playlistRef: &playerlink.PlaylistRef{ItemCount: 1}}, false},
+		{"timed cast awaiting activation", &fakePlayer{waiting: &playerlink.WaitingSource{PlaylistURL: "https://example.org/later"}}, false},
+		{"pending scheduled cast", &fakePlayer{schedule: json.RawMessage(`{"atMs":4102444800000}`)}, false},
+		{"no pending schedule", &fakePlayer{schedule: json.RawMessage(`null`)}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := cast()
