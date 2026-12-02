@@ -45,6 +45,19 @@ int main(){
     ease.step("a",1920,1080,full,0xffffff,3000);
     auto retarget=ease.step("a",1920,1080,inset,0xffffff,3100);
     if(retarget.bounds.width>=1920||retarget.bounds.width<=1728)throw std::runtime_error("A retarget continues from the eased position");
+    {
+      // Native media stays host-composited until its stage has come to rest.
+      ff::StageEase hold;
+      if(hold.unsettled("m",full,0))throw std::runtime_error("An untracked work is never held");
+      hold.step("m",1920,1080,inset,0xffffff,1000);
+      if(!hold.unsettled("m",full,0))throw std::runtime_error("A new target holds before the ease has seen it");
+      hold.step("m",1920,1080,full,0x000000,2000);hold.step("m",1920,1080,full,0x000000,2004);
+      if(!hold.unsettled("m",full,0))throw std::runtime_error("A running ease holds direct presentation");
+      hold.step("m",1920,1080,full,0x000000,2200);
+      if(hold.unsettled("m",full,0))throw std::runtime_error("A finished ease releases it");
+      hold.step("",1920,1080,full,0x000000,2300);
+      if(hold.unsettled("m",full,0))throw std::runtime_error("A work presented directly is not held again");
+    }
     auto other=ease.step("b",1920,1080,full,0x000000,3150);
     if(other.bounds.width!=1920||other.red!=0||other.phase!=1)throw std::runtime_error("Another work snaps");
     auto resized=ease.step("b",1280,720,{0,0,1280,720},0x000000,3160);

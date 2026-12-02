@@ -292,6 +292,7 @@ bool Presentation::can_present_direct(const Occurrence& occurrence,const Playbac
   auto rect=bounds(occurrence.display);
   if(rect.width!=width_ || rect.height!=height_ ||
      display_color(occurrence.display.value("background","#000000"))!="#000000")return false;
+  if(stage_ease_.unsettled(occurrence.id,rect,0))return false;
   auto now=SDL_GetTicks64();
   if(pointer_active_ && now-pointer_active_<5000)return false;
   if(playback.display_rejected() || !playback.presentation_failure().is_null() ||
