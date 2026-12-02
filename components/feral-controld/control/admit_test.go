@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
 	"github.com/feral-file/ffos-user/components/feral-controld/relaywire"
 	"github.com/feral-file/ffos-user/components/feral-controld/statusform"
 )
@@ -574,6 +575,33 @@ func TestStatusFeatures(t *testing.T) {
 	st.Features[0] = "x" // the returned slice is not shared
 	if got := d.a.Status().Features[0]; got != FeatureDP1CallGz {
 		t.Fatalf("features aliased: %s", got)
+	}
+}
+
+// Limits ride in every status, a locked device's included, at the player's
+// caps today (feral-file#3597 step 3). The JSON names are what senders read.
+func TestStatusLimits(t *testing.T) {
+	d, _, _ := ownerDevice(t)
+	st := d.a.Status()
+	if st.Limits == nil || *st.Limits != CurrentLimits() {
+		t.Fatalf("limits = %+v", st.Limits)
+	}
+	body, err := json.Marshal(st.Limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != `{"playlistItems":4096,"playlistBytes":1048576,"inlineBytes":1048576}` {
+		t.Fatalf("limits JSON = %s", body)
+	}
+}
+
+// InlineBytes is the player's byte cap, which must not exceed what the
+// compressed inline form can inflate to: advertising more would invite a
+// document the device refuses after the sender compressed it.
+func TestLimitsInlineWithinInflateCap(t *testing.T) {
+	l := CurrentLimits()
+	if l.InlineBytes > dp1.MaxInflatedInlineBytes || l.InlineBytes > l.PlaylistBytes {
+		t.Fatalf("inlineBytes %d exceeds inflate cap %d or playlist cap %d", l.InlineBytes, dp1.MaxInflatedInlineBytes, l.PlaylistBytes)
 	}
 }
 

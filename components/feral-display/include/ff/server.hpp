@@ -22,6 +22,8 @@ class Server {
     size_t sent = 0;
     int64_t connected = 0, reading = 0, writing = 0;
     bool waits_for_frame = false;
+    // The peer ended its input; buffered requests still run (Server::service).
+    bool eof = false;
   };
   int listener_ = -1, lock_ = -1;
   std::string path_;

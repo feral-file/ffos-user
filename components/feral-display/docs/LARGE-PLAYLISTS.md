@@ -24,6 +24,14 @@ events, and fetches a document once with `playlist.get`. The "Status" row above
 describes version 1. The caps, the saved-state layout and the frame limit are
 unchanged by that step.
 
+Socket intake was itself a limit. The server read one 16 KiB `recv` per pass of
+the frame loop, about 1 MB/s at 60 Hz: on an FF1 a 1 MiB frame took 1.15 s and
+a 4 MB frame 4.55 s, so the 5 s partial-frame deadline cut off any frame over
+about 4.4 MB. It now reads and writes until the socket would block, up to 4 MiB
+per pass, and stops reading, rather than disconnecting, once a whole frame is
+buffered. Receipts keep a digest of the request instead of its text. Both are
+the first part of step 3 (feral-file/feral-file#3597).
+
 An isolated core test submitted a 143,419-byte request with 4,097 items and
 received `At most 4096 items are allowed`. A separate 1,124,024-byte request with
 1,000 items received `Playlist exceeds 1 MiB`. Both were below the socket frame

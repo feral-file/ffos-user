@@ -110,6 +110,9 @@ delimiter collisions. A retry must preserve method, params and preconditions;
 only `id` and deadline may change. An exact retained retry returns the original
 receipt without executing again, even if its generation has since advanced.
 Reusing a key with changed content returns `idempotency_conflict`.
+A receipt keeps the SHA-256 of the request without `id` and `deadlineMs`, not
+the request itself, so the window's bytes are its responses and a retained
+`playback.replace` does not keep a copy of its playlist.
 
 Receipts are not durable across host restarts and can be evicted. Do not blindly
 replay after an unknown result, eviction or new instance. Reconnect, reconcile
@@ -120,8 +123,14 @@ Playback cancellation is an explicit `playback.cancel` operation, fenced to the
 current instance/generation; it stops the cast and advances its generation.
 
 At most eight clients are admitted. Each input buffer is bounded to one maximum
-frame plus its prefix; each output buffer to 8 MiB. A loop handles at most eight
-requests per client before returning to presentation. Handshake, incomplete
+frame plus its prefix; each output buffer to 8 MiB. A peer whose input buffer
+is full is not disconnected: the host stops reading, and the peer waits on its
+own socket until requests are handled (back-pressure). One pass of the loop
+reads, and separately writes, at most 4 MiB per client, until the socket would
+block. A loop handles at most eight requests per client before returning to
+presentation. A peer that shuts down its side after sending still has its
+buffered requests handled and their replies written before the host closes
+the connection. Handshake, incomplete
 frame and stalled output each have a five-second absolute monotonic deadline;
 trickling bytes cannot extend it. Idle negotiated peers may remain connected.
 
