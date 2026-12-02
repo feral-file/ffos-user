@@ -117,13 +117,17 @@ int main(){
    // A controller that never reports connectivity must not leave the wall black.
    ff::Store store((directory/"silent.sqlite").string());ff::Playback p(store);p.tick(1000,1000);
    p.tick(15999,15999);check(!p.connectivity_known(),"Connectivity is awaited for the first 15 seconds");
-   p.tick(16000,16000);check(p.connectivity_known()&&!p.online(),"A silent controller is treated as offline");
+   p.tick(16000,16000);check(p.connectivity_known()&&p.online(),"A silent controller is treated as online");
    p.command("playback.replace",{{"playlist",playlist}});auto shown=p.desired()->id;
    p.committed(shown);p.presented(shown);
    p.command("connectivity.set",{{"online",true},{"sources",{{"bundleRoot","/tmp/bundles"}}}});
    check(p.online()&&p.desired()->id==shown,"The first real report keeps a healthy work");
    p.command("connectivity.set",{{"online",true},{"sources",{{"bundleRoot","/tmp/other"}}}});
    check(p.desired()->id!=shown,"A later source change still reloads");
+   ff::Playback q(store);q.tick(1000,1000);q.tick(16000,16000);
+   q.command("playback.replace",{{"playlist",playlist}});auto live=q.desired()->id;q.committed(live);q.presented(live);
+   q.command("connectivity.set",{{"online",false}});
+   check(!q.online()&&q.desired()->id!=live,"A first report of offline re-creates the work");
   }
   std::filesystem::remove_all(directory);std::cout<<"Playback mode and shuffle restart tests passed\n";return 0;
  }catch(const std::exception& error){std::filesystem::remove_all(directory);std::cerr<<error.what()<<'\n';return 1;}
