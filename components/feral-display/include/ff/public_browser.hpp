@@ -28,6 +28,9 @@ class PublicBrowser {
   void did_present();
   bool has_ready_frame() const;
   bool direct() const { return feedback_fd_>=0; }
+  // Readable when the browser has committed to the private compositor. A
+  // direct browser's frames go to Cage, and poll() never drains this for it.
+  int wake_fd() const { return server_ && !direct() ? ff_browser_server_fd(server_) : -1; }
   bool needs_live_restart() const {
     return restart_on_online_ && playback_.online() && cache_misses_ > 0;
   }

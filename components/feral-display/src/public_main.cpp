@@ -9,6 +9,7 @@
 #include <thread>
 #include <utility>
 
+#include "ff/loop_wait.hpp"
 #include "ff/artwork_fade.hpp"
 #include "ff/media_client.hpp"
 #include "ff/profile_gc.hpp"
@@ -590,7 +591,11 @@ extern "C" int ff_host(int argc, char** argv) {
     };
     while (!stopping) {
       frame();
-      std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      // Wake for the two events a composited frame waits on: Cage presenting
+      // the last one and the browser committing the next (see loop_wait.hpp).
+      std::vector<int> wake{presentation.wake_fd()};
+      for (const auto& [id, client] : clients) wake.push_back(client->wake_fd());
+      ff::loop_wait(wake, std::chrono::milliseconds(1), std::chrono::milliseconds(4));
     }
     playback.release_input();
     clients.clear();

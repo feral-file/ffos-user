@@ -186,3 +186,49 @@ It qualifies neither the older homelab numbers nor whole-player parity: the
 current offscreen host remains slower; a native Views diagnostic is measured
 separately. The source/input commits 3d0734a6 and 9ad0b05a passed clean Linux CI
 runs 44226732243 and 44228336255 respectively.
+
+## Host loop wait, 2026-12-03 (FF1-8EVTK3RE, 3840×2160, 60 Hz)
+
+A web work shown through the host (every work after the first in a playlist
+with a transition) ran at about 47 fps even when it rendered in time. The
+host imported its buffers without a copy (`directTextureImports` 1965,
+`gpuCopies` 0). The loss was the host loop's fixed 4 ms sleep: a frame waits
+for Cage to report the previous presentation and then for the browser to
+commit, and each hand-over waited for the next pass.
+
+Measured with bench-only switches on a build of `develop`, composited path,
+60 to 70 s per run, intervals from `waylandPresentation.changedFrameIntervals`:
+
+| Loop wait | Light WebGL page | *Transparent Grit* | `state.get` median |
+| --- | --- | --- | --- |
+| 4 ms sleep | p50 16 ms, p95 33 ms, mean 24.7 ms | p50 83 ms, p95 100 ms | 3.3 ms |
+| 1 ms sleep | p50 16 ms, p95 16 ms, p99 16 ms, mean 19.6 ms | p50 83 ms, p95 100 ms | 1.4 ms |
+| 4 ms sleep, no draw clock | p50 16 ms, p95 33 ms | p50 83 ms, p95 100 ms | 3.3 ms |
+| 4 ms sleep, two submissions (`--diagnostic-browser-render-ahead`) | p50 16 ms, p95 16 ms | p50 83 ms, p95 166 ms | 4.7 ms |
+
+The means include the load at the start of each run. The draw clock was not
+the cause, and a second submission in flight repeated the uneven heavy-work
+pacing recorded in HOMELAB-PARITY.md.
+
+The loop now waits in `loop_wait` (`include/ff/loop_wait.hpp`): it wakes when
+Cage's connection or a nested browser compositor is readable, at most once per
+millisecond, and otherwise runs every 4 ms as before. One build with a switch
+for the wait, same works and run length, host CPU over 30 s of playback:
+
+| Loop wait | Light WebGL page | *Transparent Grit* | Host CPU, light / Grit | `state.get` median |
+| --- | --- | --- | --- | --- |
+| 4 ms sleep | p50 16 ms, p95 33 ms | p50 83 ms, p95 100 ms, p99 100 ms | 12.1% / 9.5% of a core | 3.2 ms |
+| 1 ms sleep | p50 16 ms, p95 16 ms | p50 83 ms, p95 100 ms, p99 166 ms | 15.4% / 20.0% | 1.6 ms |
+| Event wait, run 1 | p50 16 ms, p95 16 ms, p99 33 ms | p50 83 ms, p95 100 ms, p99 166 ms | 14.7% / 10.3% | 3.4 ms |
+| Event wait, run 2 | p50 16 ms, p95 16 ms, p99 16 ms | p50 83 ms, p95 100 ms, p99 100 ms | 14.5% / 10.3% | 3.5 ms |
+
+The event wait gives the light page the 1 ms sleep's pacing at about the 4 ms
+sleep's CPU on the heavy work. The heavy work's p99 moved between 100 and
+166 ms across runs of every wait, the 4 ms sleep included in the earlier
+table's runs (116 ms), so about 500 frames do not resolve it. Command latency
+is unchanged: the command socket is not one of the watched descriptors.
+
+An earlier build that woke on the same two descriptors (`e0e915e9`,
+HOMELAB-PARITY.md) measured *Transparent Grit* slower than the build before it
+and was reverted to the fixed sleep. That build carried other changes and had no
+floor between passes; on this build and device the heavy work's p50 and p95 did not move.

@@ -13,6 +13,9 @@ class PresentationFeedback {
   ~PresentationFeedback();
   void before_swap(uint64_t artwork_serial, uint64_t swap_serial);
   void poll();
+  // Cage's connection, readable when presentation feedback may have arrived.
+  // SDL reads it; this is only for waiting.
+  int fd() const;
   Json metrics() const;
   PresentedFrame latest() const;
   PresentedFrame outcome(uint64_t serial) const;

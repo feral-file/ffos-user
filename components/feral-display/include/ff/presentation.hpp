@@ -66,6 +66,7 @@ class Presentation {
   uint64_t frame_serial() const { return frame_serial_; }
   PresentedFrame outcome(uint64_t serial) const { return feedback_->outcome(serial); }
   PresentedFrame latest_presented() const { return feedback_->latest(); }
+  int wake_fd() const { return feedback_->fd(); }
  private:
   std::unique_ptr<PresentationFeedback> feedback_;
   std::unique_ptr<CageOverlay> browser_overlay_;
