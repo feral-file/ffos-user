@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 
 	"github.com/feral-file/ffos-user/components/feral-controld/commandrouter"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
@@ -21,10 +20,7 @@ func wireNativeDefault(player *playercontrol.Native, router commandrouter.Handle
 			if err != nil {
 				return nil, err
 			}
-			var playlist struct {
-				Items []json.RawMessage `json:"items"`
-			}
-			if json.Unmarshal(snapshot.Playlist, &playlist) == nil && len(playlist.Items) > 0 {
+			if snapshot.HoldsPlayback() {
 				return map[string]any{"message": map[string]any{"ok": true, "outcome": "applied"}}, nil
 			}
 		}

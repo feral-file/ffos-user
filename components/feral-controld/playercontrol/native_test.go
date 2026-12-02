@@ -18,10 +18,15 @@ type fakePlayer struct {
 	fence  *playerlink.Preconditions
 	err    error
 	calls  int
+	// Selected playback intent reported by Snapshot.
+	playlist json.RawMessage
+	waiting  *playerlink.WaitingSource
+	schedule json.RawMessage
 }
 
 func (f *fakePlayer) Snapshot(context.Context) (playerlink.Snapshot, error) {
-	return playerlink.Snapshot{Instance: "new-runtime", Generation: 7, Revision: 9, Host: "responsive"}, nil
+	return playerlink.Snapshot{Instance: "new-runtime", Generation: 7, Revision: 9, Host: "responsive",
+		Playlist: f.playlist, WaitingSource: f.waiting, Schedule: f.schedule}, nil
 }
 func (f *fakePlayer) Call(_ context.Context, method string, params, result any, fence *playerlink.Preconditions) error {
 	f.calls++
@@ -244,4 +249,41 @@ func TestNativeStartItemPrecedence(t *testing.T) {
 			require.Equal(t, true, p["onlyIfNoPlaylist"])
 		})
 	}
+}
+
+// A conditional fallback that lands after a cast must not be reported as
+// applied: the router would then record the fallback over the cast on screen.
+func TestConditionalFallbackRefusedOverSelectedPlaylist(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		player *fakePlayer
+		sent   bool
+	}{
+		{"no playlist", &fakePlayer{}, true},
+		{"selected playlist", &fakePlayer{playlist: json.RawMessage(`{"items":[{"source":"https://example.org/cast"}]}`)}, false},
+		{"timed cast awaiting activation", &fakePlayer{waiting: &playerlink.WaitingSource{PlaylistURL: "https://example.org/later"}}, false},
+		{"pending scheduled cast", &fakePlayer{schedule: json.RawMessage(`{"atMs":4102444800000}`)}, false},
+		{"no pending schedule", &fakePlayer{schedule: json.RawMessage(`null`)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := cast()
+			cmd.Arguments["onlyIfNoPlaylist"] = true
+			reply, err := (&Native{Player: tc.player}).Send(context.Background(), cmd)
+			require.NoError(t, err)
+			body, _ := json.Marshal(reply)
+			if tc.sent {
+				require.Equal(t, 1, tc.player.calls)
+				require.Contains(t, string(body), `"ok":true`)
+				return
+			}
+			require.Zero(t, tc.player.calls, "no write may reach the host")
+			require.Contains(t, string(body), `"code":"playlist_present"`)
+			require.Contains(t, string(body), `"ok":false`)
+		})
+	}
+	// An unconditional cast still replaces a selected playlist.
+	f := &fakePlayer{playlist: json.RawMessage(`{"items":[{"source":"https://example.org/cast"}]}`)}
+	_, err := (&Native{Player: f}).Send(context.Background(), cast())
+	require.NoError(t, err)
+	require.Equal(t, 1, f.calls)
 }

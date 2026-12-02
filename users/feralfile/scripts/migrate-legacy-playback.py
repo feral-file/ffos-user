@@ -38,9 +38,11 @@ PAGE = b"""<!doctype html><script>
   })));
   const data = Object.fromEntries(keys.map((k, i) => [k, JSON.parse(values[i])]));
   if (data.dp1_scheduled_tasks) {
+    // A bad record is dropped, never fatal: failing here returns the updater
+    // to the old root, and every nightly OTA would fail on the same record.
     const atMs = Date.parse(data.dp1_scheduled_tasks.scheduleTime);
-    if (!Number.isFinite(atMs)) throw Error("Invalid scheduled time");
-    data.dp1_scheduled_tasks.atMs = atMs;
+    if (Number.isFinite(atMs)) data.dp1_scheduled_tasks.atMs = atMs;
+    else data.dp1_scheduled_tasks = null;
   }
   await fetch("/export", {method: "POST", body: JSON.stringify(data)});
 })().catch(() => fetch("/error", {method: "POST"}));
@@ -61,8 +63,14 @@ class StorageReader(http.server.BaseHTTPRequestHandler):
         self.wfile.write(PAGE)
 
     def do_POST(self):
+        # The cap only guards this loopback reader. Record validation belongs
+        # to `feral-display --import-legacy`, which drops a cast, boot or
+        # schedule playlist it rejects (over 1 MiB, among others). A tighter cap
+        # here fails the whole export before that, and the updater would then
+        # return to the old root every night. The web player fetched playlists
+        # of up to 16 MiB and may hold three (cast, boot, schedule).
         size = int(self.headers.get("Content-Length", 0))
-        if self.path == "/export" and 0 < size <= 4 * 1024 * 1024:
+        if self.path == "/export" and 0 < size <= 64 * 1024 * 1024:
             self.server.export = self.rfile.read(size)
         else:
             self.server.export = b""
