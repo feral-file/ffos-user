@@ -440,19 +440,28 @@ void Playback::import_legacy(const Json& records) {
   for (auto key : {"contentPolicy", "castInfo", "boot_playlist"})
     require(records.contains(key), "invalid_params", "Incomplete legacy storage export");
   if (!records["contentPolicy"].is_null()) command("policy.set", records["contentPolicy"]);
+  // The updater returns to the old root when this import throws, and the next
+  // nightly OTA would retry the same records forever. A saved setting, boot
+  // playlist, cast or schedule that the native validators reject (unknown
+  // scaling or label mode, oversized playlist, unsupported source, every work
+  // blocked by policy) is therefore dropped, not fatal: the device upgrades
+  // and plays what remains, or idles. The content policy above stays fatal on
+  // purpose: dropping it would fall back to a more permissive policy.
+  //
+  // Each setting is imported on its own so one bad value keeps the defaults
+  // of that key only, not of every saved preference.
   Json settings = Json::object();
   auto display = records.value("displaySettings", Json(nullptr));
   for (auto key : {"scaling", "framing", "tombstone"})
     if (display.contains(key)) settings[key] = display[key];
   if (records.contains("defaultItemDuration")) settings["durationSeconds"] = records["defaultItemDuration"];
-  if (!settings.empty()) command("settings.set", settings);
-  // The updater returns to the old root when this import throws, and the next
-  // nightly OTA would retry the same records forever. A saved boot playlist,
-  // cast or schedule that the native validators reject (oversized playlist,
-  // unsupported source, every work blocked by policy) is therefore dropped,
-  // not fatal: the device upgrades and plays what remains, or idles. The
-  // content policy above stays fatal on purpose: dropping it would fall back
-  // to a more permissive policy.
+  for (const auto& [key, value] : settings.items()) {
+    try {
+      command("settings.set", {{key, value}});
+    } catch (const std::exception& error) {
+      std::cerr << "Legacy setting " << key << " not imported: " << error.what() << '\n';
+    }
+  }
   const auto& boot = records["boot_playlist"];
   if (!boot.is_null()) {
     try {
