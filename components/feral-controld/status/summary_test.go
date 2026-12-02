@@ -19,31 +19,42 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
 )
 
-// The digest is a wire contract a controller reproduces from the document it
-// sent; the vectors were computed outside controld (Python hashlib) and are
-// the file ff-app checks against too.
+// Both digests are wire contracts a controller reproduces from the document
+// it sent; the vectors were computed outside controld (Python hashlib) and
+// are the file ff-app checks against too.
 func TestItemsDigest_SharedVectors(t *testing.T) {
 	raw, err := os.ReadFile("testdata/items-digest-vectors.json")
 	require.NoError(t, err)
 	var vectors struct {
 		Cases []struct {
-			Name        string                     `json:"name"`
-			Items       []dp1playlist.PlaylistItem `json:"items"`
-			ItemsDigest string                     `json:"itemsDigest"`
+			Name          string                     `json:"name"`
+			Items         []dp1playlist.PlaylistItem `json:"items"`
+			ItemsDigest   string                     `json:"itemsDigest"`
+			ItemIdsDigest string                     `json:"itemIdsDigest"`
 		} `json:"cases"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &vectors))
 	require.NotEmpty(t, vectors.Cases)
 	seen := map[string]string{}
+	byName := map[string]string{}
 	for _, c := range vectors.Cases {
 		got := ItemsDigest(c.Items)
 		assert.Equal(t, c.ItemsDigest, got, c.Name)
 		assert.Len(t, got, 43, "%s: base64url of 32 bytes, unpadded", c.Name)
 		if other, dup := seen[got]; dup {
-			t.Errorf("%q and %q share a digest", c.Name, other)
+			t.Errorf("%q and %q share an itemsDigest", c.Name, other)
 		}
 		seen[got] = c.Name
+		gotIDs := ItemIdsDigest(c.Items)
+		assert.Equal(t, c.ItemIdsDigest, gotIDs, c.Name)
+		assert.Len(t, gotIDs, 43, c.Name)
+		byName[c.Name] = gotIDs
 	}
+	// The cases the ids digest exists for.
+	assert.Equal(t, byName["order a,b"], byName["signed source rotated (vs order a,b)"], "a rotated source keeps the works' identity")
+	assert.Equal(t, byName["order a,b"], byName["padded id is trimmed (ids digest only)"], "ids are compared trimmed")
+	assert.NotEqual(t, byName["id equal to another item source"], byName["no id, that source"], "an id never matches an id-less item's source")
+	assert.NotEqual(t, byName["order a,b"], byName["order b,a"], "order still matters")
 }
 
 func summaryTestStatus() *PlayerStatus {
@@ -65,7 +76,7 @@ func TestSummarize(t *testing.T) {
 	Summarize(ps, &health, 7)
 
 	require.NotNil(t, ps.PlaylistSummary)
-	assert.Equal(t, PlaylistSummary{ID: "playlist-1", ItemCount: 3, ItemsDigest: ItemsDigest(*ps.Items), HealthRevision: 7}, *ps.PlaylistSummary)
+	assert.Equal(t, PlaylistSummary{ID: "playlist-1", ItemCount: 3, ItemsDigest: ItemsDigest(*ps.Items), ItemIdsDigest: ItemIdsDigest(*ps.Items), HealthRevision: 7}, *ps.PlaylistSummary)
 	require.NotNil(t, ps.CurrentItem)
 	assert.Equal(t, "b", ps.CurrentItem.ID)
 	assert.Empty(t, ps.CurrentItem.Source, "the current item obeys the status egress rule")

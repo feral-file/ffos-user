@@ -180,17 +180,21 @@ func (h *handler) handleGetPlaylistItems(ctx context.Context, command commands.C
 		return nil, err
 	}
 	if playerStatus == nil || playerStatus.Items == nil {
-		return map[string]any{"ok": false, "error": "stale_playlist", "itemsDigest": nil, "itemCount": 0}, nil
+		return map[string]any{"ok": false, "error": "stale_playlist", "itemsDigest": nil, "itemIdsDigest": nil, "itemCount": 0}, nil
 	}
 	items := *playerStatus.Items
 	digest := status.ItemsDigest(items)
+	// Both digests on every answer, so a caller holding pages for a list whose
+	// sources rotated (same itemIdsDigest, new itemsDigest) can tell that from
+	// a different list.
+	idsDigest := status.ItemIdsDigest(items)
 	if digest != query.digest {
-		return map[string]any{"ok": false, "error": "stale_playlist", "itemsDigest": digest, "itemCount": len(items)}, nil
+		return map[string]any{"ok": false, "error": "stale_playlist", "itemsDigest": digest, "itemIdsDigest": idsDigest, "itemCount": len(items)}, nil
 	}
 
 	start := min(query.offset, len(items))
 	end := min(start+query.limit, len(items))
-	reply := map[string]any{"ok": true, "itemsDigest": digest, "itemCount": len(items), "offset": start}
+	reply := map[string]any{"ok": true, "itemsDigest": digest, "itemIdsDigest": idsDigest, "itemCount": len(items), "offset": start}
 	if query.ids {
 		ids := make([]*string, 0, end-start)
 		for i := start; i < end; i++ {

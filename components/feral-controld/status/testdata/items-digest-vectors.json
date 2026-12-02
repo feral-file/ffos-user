@@ -1,10 +1,11 @@
 {
-  "description": "itemsDigest vectors (feral-file/feral-file#3597 step 2): base64url, no padding, of SHA-256 over, for each item in order, <id or empty> LF <source> LF. Computed independently of controld (Python hashlib). Each item also carries a field the digest ignores (title), which must not change it.",
+  "description": "Digest vectors (feral-file/feral-file#3597 step 2). itemsDigest: base64url, no padding, of SHA-256 over, for each item in order, <id or empty> LF <source> LF (id as sent, untrimmed). itemIdsDigest: same encoding over, for each item, \"i:\" + trimmed id when the trimmed id is not empty, else \"s:\" + source, then LF. Computed independently of controld (Python hashlib). Items also carry a field neither digest reads (title), which must not change them. Pairs worth checking: \"order a,b\" and \"signed source rotated\" share itemIdsDigest but not itemsDigest; \"padded id is trimmed\" shares itemIdsDigest with \"order a,b\"; \"id equal to another item source\" and \"no id, that source\" differ.",
   "cases": [
     {
       "name": "empty list",
       "items": [],
-      "itemsDigest": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+      "itemsDigest": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU",
+      "itemIdsDigest": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
     },
     {
       "name": "one item",
@@ -15,7 +16,8 @@
           "title": "ignored"
         }
       ],
-      "itemsDigest": "Y6E4MJHvhNWJT8OoamzKLz6MnM0-B8lWKAs6TETT3pQ"
+      "itemsDigest": "Y6E4MJHvhNWJT8OoamzKLz6MnM0-B8lWKAs6TETT3pQ",
+      "itemIdsDigest": "imXdg0HNo2TGDETOPPu0dXJlYArruRZdvxLLs2NRnTk"
     },
     {
       "name": "item without id",
@@ -25,7 +27,8 @@
           "title": "ignored"
         }
       ],
-      "itemsDigest": "1iEPch-5tjDC1mOLfJbxHc7k7D5ZWZj8o5j1OsUiX50"
+      "itemsDigest": "1iEPch-5tjDC1mOLfJbxHc7k7D5ZWZj8o5j1OsUiX50",
+      "itemIdsDigest": "5AHAmkGTwcRF9q3veWn1zVqS7eH0sJIRJS4i77WO0bs"
     },
     {
       "name": "order a,b",
@@ -41,7 +44,8 @@
           "title": "ignored"
         }
       ],
-      "itemsDigest": "jFUQN_a0WJJPgUDDGyT6xzKxh-VaIvLpZpyH7XqUtd4"
+      "itemsDigest": "jFUQN_a0WJJPgUDDGyT6xzKxh-VaIvLpZpyH7XqUtd4",
+      "itemIdsDigest": "HbeDQtB_aXOZ2U3eWUYcZnPYjJaftVGrQjpuDcZw94k"
     },
     {
       "name": "order b,a",
@@ -57,7 +61,8 @@
           "title": "ignored"
         }
       ],
-      "itemsDigest": "3N_BF8cQlQnuHBY5TZS1_FqZ2J67DO1dkfvtnIfl0DQ"
+      "itemsDigest": "3N_BF8cQlQnuHBY5TZS1_FqZ2J67DO1dkfvtnIfl0DQ",
+      "itemIdsDigest": "o7jElY6KsOOv9SM07p7l6-_HPKa8zW0ijt8LwOf70Y4"
     },
     {
       "name": "same id, other source",
@@ -73,7 +78,8 @@
           "title": "ignored"
         }
       ],
-      "itemsDigest": "H2PiMtq4GJUiLr9Z48G9sZK2oK8UcvoRkSbhm3jA0Do"
+      "itemsDigest": "H2PiMtq4GJUiLr9Z48G9sZK2oK8UcvoRkSbhm3jA0Do",
+      "itemIdsDigest": "HbeDQtB_aXOZ2U3eWUYcZnPYjJaftVGrQjpuDcZw94k"
     },
     {
       "name": "non-ASCII and data: source",
@@ -84,7 +90,8 @@
           "title": "ignored"
         }
       ],
-      "itemsDigest": "fI3LJCLP46bCZvL-6ZxkfeO_jjfc7_dNJWCLDKaz7OU"
+      "itemsDigest": "fI3LJCLP46bCZvL-6ZxkfeO_jjfc7_dNJWCLDKaz7OU",
+      "itemIdsDigest": "MyOAb5ziLd_jiFqrxea3Je38ka27VgaOyvlMA_jB8tU"
     },
     {
       "name": "id and source split differently",
@@ -100,7 +107,8 @@
           "title": "ignored"
         }
       ],
-      "itemsDigest": "Oyb7qvxVK47SLL6nRtqZa6ztrt7Kiez0OiF7oFdlvbA"
+      "itemsDigest": "Oyb7qvxVK47SLL6nRtqZa6ztrt7Kiez0OiF7oFdlvbA",
+      "itemIdsDigest": "6auuujH2zUKhq4x9Wg8fT2XNUxvCPbdYtYyZXbglGzU"
     },
     {
       "name": "id and source split differently (2)",
@@ -116,7 +124,77 @@
           "title": "ignored"
         }
       ],
-      "itemsDigest": "bjVg7K1p7gBffgrBvSH-cuwhDdmlvTyZz7PW6Oa6SDw"
+      "itemsDigest": "bjVg7K1p7gBffgrBvSH-cuwhDdmlvTyZz7PW6Oa6SDw",
+      "itemIdsDigest": "QMmdAN9O2qe6dNwsToGobjeTLAG8ls6M84Y0_Epuhf8"
+    },
+    {
+      "name": "signed source rotated (vs order a,b)",
+      "items": [
+        {
+          "id": "a",
+          "source": "https://example.com/a?token=new",
+          "title": "ignored"
+        },
+        {
+          "id": "b",
+          "source": "https://example.com/b?token=new",
+          "title": "ignored"
+        }
+      ],
+      "itemsDigest": "KDHrPK98_B0bDkURz0yxNisHJNSFugcQDmuihFR3W2M",
+      "itemIdsDigest": "HbeDQtB_aXOZ2U3eWUYcZnPYjJaftVGrQjpuDcZw94k"
+    },
+    {
+      "name": "blank id falls back to source",
+      "items": [
+        {
+          "id": "  ",
+          "source": "https://example.com/x",
+          "title": "ignored"
+        }
+      ],
+      "itemsDigest": "52YwaFjUog-LrjlveTWbtZMmzB45Owv6mPKNzSu9x1Y",
+      "itemIdsDigest": "mgLYA-sJ3o_GeHr-wbVAQwVpoOp3MJ9J6JtedPGZNDE"
+    },
+    {
+      "name": "padded id is trimmed (ids digest only)",
+      "items": [
+        {
+          "id": " a ",
+          "source": "https://example.com/a",
+          "title": "ignored"
+        },
+        {
+          "id": "b",
+          "source": "https://example.com/b",
+          "title": "ignored"
+        }
+      ],
+      "itemsDigest": "voDcUoDjZF2LNvXdMu40dKhK91ya7etIAJSo_CZDk-o",
+      "itemIdsDigest": "HbeDQtB_aXOZ2U3eWUYcZnPYjJaftVGrQjpuDcZw94k"
+    },
+    {
+      "name": "id equal to another item source",
+      "items": [
+        {
+          "id": "https://example.com/x",
+          "source": "https://example.com/y",
+          "title": "ignored"
+        }
+      ],
+      "itemsDigest": "KH4EJ5s7LPzSbO2Xwouo3y6lpVgrxVJWEgkDaVqkbTM",
+      "itemIdsDigest": "wykDeFuG3fOcj6LoVWiXI4ZuIA5lfAYonRKbsD9K0gA"
+    },
+    {
+      "name": "no id, that source",
+      "items": [
+        {
+          "source": "https://example.com/x",
+          "title": "ignored"
+        }
+      ],
+      "itemsDigest": "fp9fkhLP58t6uvXUUm00zyAN18uQ1MlL86F2iQUaMZk",
+      "itemIdsDigest": "mgLYA-sJ3o_GeHr-wbVAQwVpoOp3MJ9J6JtedPGZNDE"
     }
   ]
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"strings"
 	"sync"
 
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
@@ -22,8 +23,12 @@ type PlaylistSummary struct {
 	// policy, series expansion and any device-side narrowing), which is the
 	// list getPlaylistItems pages through.
 	ItemCount int `json:"itemCount"`
-	// ItemsDigest identifies that ordered list; see ItemsDigest.
+	// ItemsDigest identifies that ordered list, sources included; see
+	// ItemsDigest. It keys getPlaylistItems.
 	ItemsDigest string `json:"itemsDigest"`
+	// ItemIdsDigest identifies the same works in the same order, ignoring a
+	// source that changed under a stable id; see ItemIdsDigest.
+	ItemIdsDigest string `json:"itemIdsDigest"`
 	// HealthRevision changes whenever any item's media health changes, so a
 	// controller knows to re-read the pages it is showing. Compare it for
 	// equality only: it is held in memory and restarts with the daemon (a
@@ -60,6 +65,38 @@ func ItemsDigest(items []dp1playlist.PlaylistItem) string {
 	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
 }
 
+// ItemIdsDigest identifies "the same works in the same order": base64url
+// without padding of the SHA-256 of, for each item in order, `i:<id>` LF
+// when its id, trimmed, is not empty, and `s:<source>` LF otherwise.
+//
+// Why a second digest: ItemsDigest covers every source, and a signed source
+// URL legitimately rotates its token between pushes (a playlist refresh can
+// re-fetch the same works with new tokens). A controller that asks "is this
+// still the list I was showing, the jump I queued still valid?" compares by
+// id, as ff-app's samePlayingDocument does: a trimmed, non-blank id against
+// the same; with no id on either side, the source. ItemsDigest still keys
+// getPlaylistItems, where the exact list matters.
+//
+// The `i:`/`s:` prefix keeps an id-less item from matching an item whose id
+// happens to equal its source. Same newline framing caveat as ItemsDigest.
+//
+// WIRE CONTRACT: reproduced byte for byte by controllers; pinned by
+// status/testdata/items-digest-vectors.json.
+func ItemIdsDigest(items []dp1playlist.PlaylistItem) string {
+	h := sha256.New()
+	for i := range items {
+		if id := strings.TrimSpace(items[i].ID); id != "" {
+			_, _ = io.WriteString(h, "i:")
+			_, _ = io.WriteString(h, id)
+		} else {
+			_, _ = io.WriteString(h, "s:")
+			_, _ = io.WriteString(h, items[i].Source)
+		}
+		_, _ = io.WriteString(h, "\n")
+	}
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
+}
+
 // Summarize fills the members both status forms carry: PlaylistSummary,
 // CurrentItem and CurrentItemHealth. It must run while ps.Items still holds
 // the real sources (before lightweightPlayerStatus blanks them), because the
@@ -76,7 +113,7 @@ func Summarize(ps *PlayerStatus, currentHealth *mediahealth.ItemHealth, healthRe
 		return
 	}
 	items := *ps.Items
-	summary := &PlaylistSummary{ItemCount: len(items), ItemsDigest: ItemsDigest(items), HealthRevision: healthRevision}
+	summary := &PlaylistSummary{ItemCount: len(items), ItemsDigest: ItemsDigest(items), ItemIdsDigest: ItemIdsDigest(items), HealthRevision: healthRevision}
 	if ps.Playlist != nil {
 		summary.ID = ps.Playlist.ID
 	}
