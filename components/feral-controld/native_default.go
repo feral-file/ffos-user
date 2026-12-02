@@ -20,7 +20,7 @@ func wireNativeDefault(player *playercontrol.Native, router commandrouter.Handle
 			if err != nil {
 				return nil, err
 			}
-			if snapshot.PlaylistItemCount() > 0 {
+			if snapshot.HoldsPlayback() {
 				return map[string]any{"message": map[string]any{"ok": true, "outcome": "applied"}}, nil
 			}
 		}

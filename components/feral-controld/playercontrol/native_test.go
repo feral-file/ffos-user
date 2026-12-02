@@ -18,13 +18,15 @@ type fakePlayer struct {
 	fence  *playerlink.Preconditions
 	err    error
 	calls  int
-	// Selected playlist reported by Snapshot.
+	// Selected playback intent reported by Snapshot.
 	playlist json.RawMessage
+	waiting  *playerlink.WaitingSource
+	schedule json.RawMessage
 }
 
 func (f *fakePlayer) Snapshot(context.Context) (playerlink.Snapshot, error) {
 	return playerlink.Snapshot{Instance: "new-runtime", Generation: 7, Revision: 9, Host: "responsive",
-		Playlist: f.playlist}, nil
+		Playlist: f.playlist, WaitingSource: f.waiting, Schedule: f.schedule}, nil
 }
 func (f *fakePlayer) Call(_ context.Context, method string, params, result any, fence *playerlink.Preconditions) error {
 	f.calls++
@@ -259,6 +261,9 @@ func TestConditionalFallbackRefusedOverSelectedPlaylist(t *testing.T) {
 	}{
 		{"no playlist", &fakePlayer{}, true},
 		{"selected playlist", &fakePlayer{playlist: json.RawMessage(`{"items":[{"source":"https://example.org/cast"}]}`)}, false},
+		{"timed cast awaiting activation", &fakePlayer{waiting: &playerlink.WaitingSource{PlaylistURL: "https://example.org/later"}}, false},
+		{"pending scheduled cast", &fakePlayer{schedule: json.RawMessage(`{"atMs":4102444800000}`)}, false},
+		{"no pending schedule", &fakePlayer{schedule: json.RawMessage(`null`)}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := cast()
