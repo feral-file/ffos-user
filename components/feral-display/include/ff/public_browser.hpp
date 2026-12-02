@@ -47,7 +47,7 @@ class PublicBrowser {
   bool resize_stalled() const {
     return resize_started_at_ && !has_ready_frame() && playback_.overlay().is_null() &&
            !playback_.service_failure() && !playback_.thermal_hold() &&
-           std::chrono::steady_clock::now()-*resize_started_at_>std::chrono::seconds(::access("/tmp/ff-bench-slowfallback",F_OK)==0?12:2);
+           std::chrono::steady_clock::now()-*resize_started_at_>std::chrono::seconds(::access("/tmp/ff-bench-slowfallback",F_OK)==0?45:2);
   }
   bool failed() const { return failed_; }
   FramePair frames;

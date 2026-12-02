@@ -830,6 +830,15 @@ void PublicBrowser::update() {
      composed.value("displayRevision",uint64_t(0))==occurrence_.display_revision)
     resize_started_at_.reset();
   ff_browser_view_resize(view_, b.width, b.height);
+  // BENCH ONLY
+  if((b.width!=old_bounds.width || b.height!=old_bounds.height) && !session_.empty()){
+    if(::access("/tmp/ff-bench-cdp",F_OK)==0)
+      send("Emulation.setDeviceMetricsOverride",{{"width",b.width},{"height",b.height},{"deviceScaleFactor",0},{"mobile",false}},session_);
+    if(::access("/tmp/ff-bench-cdpclear",F_OK)==0){
+      send("Emulation.setDeviceMetricsOverride",{{"width",b.width},{"height",b.height},{"deviceScaleFactor",0},{"mobile",false}},session_);
+      send("Emulation.clearDeviceMetricsOverride",Json::object(),session_);
+    }
+  }
   if(previous_revision!=occurrence_.display_revision &&
      b.width==old_bounds.width && b.height==old_bounds.height)ff_browser_view_redraw(view_);
 }

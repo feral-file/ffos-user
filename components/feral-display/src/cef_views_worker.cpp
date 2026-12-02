@@ -52,6 +52,10 @@ class WindowDelegate final : public CefWindowDelegate {
     if(!view_)return;
     if(cl->HasSwitch("ff-bench-layout")){window->InvalidateLayout();window->Layout();}
     if(cl->HasSwitch("ff-bench-setsize"))view_->SetBounds(CefRect(0,0,b.width,b.height));
+    if(cl->HasSwitch("ff-bench-wasresized")){
+      if(auto browser=view_->GetBrowser()){browser->GetHost()->NotifyScreenInfoChanged();browser->GetHost()->WasResized();
+        browser->GetHost()->NotifyMoveOrResizeStarted();std::cerr<<"ff-bench WasResized sent"<<std::endl;}
+    }
     if(cl->HasSwitch("ff-bench-layout")||cl->HasSwitch("ff-bench-setsize")){
       v=view_->GetBounds();std::cerr<<"ff-bench after: view "<<v.width<<"x"<<v.height<<std::endl;
     }
