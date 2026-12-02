@@ -96,6 +96,15 @@ func (h *Native) Send(ctx context.Context, command commands.Command) (interface{
 	if err != nil {
 		return controlFailure("invalid_params", err.Error())
 	}
+	// A conditional (onlyIfNoPlaylist) replace that the host would no-op still
+	// returns "applied", and the router would then record the fallback's
+	// verdict, replay scope and refresh source over a cast that is on screen.
+	// The router calls Send under its player-push lock, after the fallback's
+	// own fetch, so this snapshot already includes any cast that landed during
+	// that fetch. Refuse here so the router restores instead of committing.
+	if only, _ := params["onlyIfNoPlaylist"].(bool); only && method == "playback.replace" && state.PlaylistItemCount() > 0 {
+		return controlFailure("playlist_present", "A playlist is already selected; fallback playback skipped")
+	}
 	fence := state.Preconditions()
 	if prior, ok := ctx.Value(fenceKey{}).(*playerlink.Preconditions); ok && prior != nil {
 		fence = prior

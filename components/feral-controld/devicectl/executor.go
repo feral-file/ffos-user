@@ -1045,27 +1045,43 @@ func (e *executor) connect(ctx context.Context, args []byte) (interface{}, error
 		// invitation must not outlive it (review F6).
 		e.clearControlInvitation()
 		// First pair: put artwork on screen immediately instead of leaving the
-		// player idle until the cloud gets around to sending content. The claim
-		// QR only paints after the relayer topic-wait, so the device is online
-		// and the player's playlist fetch will succeed. Best-effort: the claim
-		// itself already landed and must not fail on a player hiccup.
-		if err := e.sendDisplayDefaultPlaylist(); err != nil {
-			e.logger.Warn("Failed to start default playlist after first pair",
-				zap.Error(err))
-		}
+		// player idle until the cloud gets around to sending content.
+		// Best-effort: the claim itself already landed and must not fail on a
+		// player hiccup.
+		//
+		// Asynchronous on purpose. The native path fetches, verifies and
+		// admits the default playlist before replying (up to the 30 s HTTP
+		// timeout where the feed host is slow or blocked), while the app
+		// waits only a few seconds for this connect reply. Blocking here made
+		// a claim that had landed look failed to the app. The goroutine is
+		// bounded by its own timeout, not by the request context, which ends
+		// with the reply, and it must not inherit the controller's request
+		// values (the push is device-internal, as it was before).
+		go func() { //nolint:gosec // G118: detached on purpose, see above.
+			ctx, cancel := context.WithTimeout(context.Background(), claimDefaultPlaybackTimeout)
+			defer cancel()
+			if err := e.sendDisplayDefaultPlaylist(ctx); err != nil {
+				e.logger.Warn("Failed to start default playlist after first pair",
+					zap.Error(err))
+			}
+		}()
 	}
 
 	return CmdOK, nil
 }
 
+// claimDefaultPlaybackTimeout bounds the claim-time default playlist push:
+// one source fetch (30 s HTTP timeout) plus verification and admission.
+const claimDefaultPlaybackTimeout = 90 * time.Second
+
 // sendDisplayDefaultPlaylist forwards the displayDefaultPlaylist command to the
-// player over CDP — the same command OOM recovery uses to restore playback.
+// native player. OOM recovery historically used the same command.
 // Unlike OOM recovery's unconditional reset, the claim-time push sets
 // onlyIfNoPlaylist: the player's own boot-fallback loop may have already put
 // artwork on screen by the time the user pairs (e.g. connectivity recovered
 // before the claim), and a force push would visibly restart it. The player
 // treats the flag as "make sure something is playing" and no-ops otherwise.
-func (e *executor) sendDisplayDefaultPlaylist() error {
+func (e *executor) sendDisplayDefaultPlaylist(ctx context.Context) error {
 	if e.player == nil {
 		return fmt.Errorf("native player unavailable")
 	}
@@ -1075,7 +1091,7 @@ func (e *executor) sendDisplayDefaultPlaylist() error {
 		if e.verdictInvalidator != nil {
 			e.verdictInvalidator()
 		}
-		result, err = e.player.Send(context.Background(), commands.Command{Type: commands.CMD_DISPLAY_DEFAULT_PLAYLIST, Arguments: map[string]any{"onlyIfNoPlaylist": true}})
+		result, err = e.player.Send(ctx, commands.Command{Type: commands.CMD_DISPLAY_DEFAULT_PLAYLIST, Arguments: map[string]any{"onlyIfNoPlaylist": true}})
 	}
 	if e.withPlayerPush != nil {
 		e.withPlayerPush(send)

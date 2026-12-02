@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 
 	"github.com/feral-file/ffos-user/components/feral-controld/commandrouter"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
@@ -21,20 +20,7 @@ func wireNativeDefault(player *playercontrol.Native, router commandrouter.Handle
 			if err != nil {
 				return nil, err
 			}
-			// Protocol version 2 reports the count in the reference; a
-			// version 1 player sends the document instead.
-			count := 0
-			if snapshot.PlaylistRef != nil {
-				count = snapshot.PlaylistRef.ItemCount
-			} else {
-				var playlist struct {
-					Items []json.RawMessage `json:"items"`
-				}
-				if json.Unmarshal(snapshot.Playlist, &playlist) == nil {
-					count = len(playlist.Items)
-				}
-			}
-			if count > 0 {
+			if snapshot.PlaylistItemCount() > 0 {
 				return map[string]any{"message": map[string]any{"ok": true, "outcome": "applied"}}, nil
 			}
 		}
