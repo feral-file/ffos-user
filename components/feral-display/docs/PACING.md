@@ -247,3 +247,22 @@ host. The relay (`libff_wayland.so`), the overlay toplevel and the
 `presentationPath` and `presentedFrames` fields of a browser's media status
 are gone. A libmpv worker still presents its own output when the host has
 nothing to draw over it.
+
+Checked on the FF1 at 3840x2160 with a work that is the first after the
+player starts, which used to be direct:
+
+| Check | Result |
+| --- | --- |
+| Light WebGL page, 4274 frames | p50, p95 and p99 16 ms, longest 50 ms; host 14.0% of a core |
+| *Transparent Grit*, 1558 frames | p50 83 ms, p95 100 ms, p99 100 ms, longest 166 ms; host 9.9% of a core; 1564 direct imports, no copies |
+| Pairing panel shown and hidden | same occurrence and browser processes |
+| Background colour changed | same browser processes |
+| Margin changed from 0 to 10 | browser reopened 2.2 s later |
+| `transitionMs` 0, three works | pointer drawn on each work |
+
+The margin row is not what this change intended. The CEF window kept its
+fullscreen buffer after the resize, so the resize fallback in
+`PublicBrowser::update` reopened it after 2 s. The direct path
+reopened the browser on a margin change as well, at once; a work that followed
+another already took this fallback. A margin change that keeps the document is
+still open.
