@@ -73,6 +73,8 @@ class PublicBrowser {
   std::optional<std::chrono::steady_clock::time_point> resize_started_at_;
   double mouse_x_=0,mouse_y_=0;
   int writer_ = -1, reader_ = -1;
+  // Last colour sent as the page default; empty until the page attaches.
+  std::string page_background_;
   std::string buffer_, session_, profile_, main_frame_, main_document_request_, navigation_url_, document_url_, navigation_error_;
   bool initial_response_seen_ = false, decoration_ = false;
   bool routed_document_ = false, blocked_init_script_ = false, missing_init_binding_ = false;
@@ -123,6 +125,7 @@ class PublicBrowser {
   bool cache_reading_ = false;
   uint64_t cache_hits_ = 0, cache_misses_ = 0, unsupported_worker_targets_ = 0;
   std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
+  void apply_page_background();
   void send(const std::string&, Json = Json::object(), const std::string& session = "",
             std::function<void(const Json&)> reply = {});
   bool continue_mixed_request(const std::string& session, const std::string& request);
