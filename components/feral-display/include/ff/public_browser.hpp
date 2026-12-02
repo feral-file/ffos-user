@@ -19,7 +19,7 @@ class PublicBrowser {
   PublicBrowser(Playback&, Presentation&, Occurrence, const std::string& launcher,
                 const std::string& profile, const std::string& bundle_root,
                 const std::string& resources, bool decoration = false, bool debugger = false,
-                const std::string& cache_mode = "", bool render_ahead = false, bool allow_direct = true, Json streams = Json::object(),
+                const std::string& cache_mode = "", bool render_ahead = false, Json streams = Json::object(),
                 std::shared_ptr<const CaptureSnapshot> capture = {});
   ~PublicBrowser();
   void poll();
@@ -27,7 +27,8 @@ class PublicBrowser {
   void update();
   void did_present();
   bool has_ready_frame() const;
-  bool direct() const { return feedback_fd_>=0; }
+  // Readable when the browser has committed to the private compositor.
+  int wake_fd() const { return server_ ? ff_browser_server_fd(server_) : -1; }
   bool needs_live_restart() const {
     return restart_on_online_ && playback_.online() && cache_misses_ > 0;
   }
@@ -37,19 +38,15 @@ class PublicBrowser {
   bool hint_stale() const {
     return hint_stale_;
   }
-  struct PointerSample { int x, y; bool clicked; };
-  std::optional<PointerSample> physical_pointer;
   std::string resolved_native_mime, resolved_model_mime;
   std::shared_ptr<const CaptureSnapshot> capture() const { return capture_; }
   std::string cache_mode() const { return offline_ ? "isolated" : mixed_cache_ ? "mixed" : ""; }
-  bool needs_compositor() const {
-    if(!direct() && resize_started_at_ && !has_ready_frame() && playback_.overlay().is_null() &&
-       !playback_.service_failure() && !playback_.thermal_hold() &&
-       std::chrono::steady_clock::now()-*resize_started_at_>std::chrono::seconds(2))
-      return true;
-    return direct() && (failed_ || !playback_.overlay().is_null() || playback_.service_failure() ||
-           playback_.thermal_hold() || occurrence_.display!=initial_display_ ||
-           (!has_ready_frame() && loaded_ && std::chrono::steady_clock::now()-loaded_at_>std::chrono::seconds(3)));
+  // A resize whose reflow never reached composition (see update()). The host
+  // rebuilds the client, which starts at the requested dimensions.
+  bool resize_stalled() const {
+    return resize_started_at_ && !has_ready_frame() && playback_.overlay().is_null() &&
+           !playback_.service_failure() && !playback_.thermal_hold() &&
+           std::chrono::steady_clock::now()-*resize_started_at_>std::chrono::seconds(2);
   }
   bool failed() const { return failed_; }
   FramePair frames;
@@ -63,15 +60,10 @@ class PublicBrowser {
   ff_browser_server* server_ = nullptr;
   ff_browser_view* view_ = nullptr;
   pid_t pid_ = -1;
-  int feedback_fd_=-1, admission_fd_=-1;
-  bool window_admitted_=false;
-  uint64_t direct_frames_=0, last_presentation_ns_=0, navigation_load_ns_=0;
-  Json initial_display_;
   Json streams_;
   std::shared_ptr<const CaptureSnapshot> capture_;
   std::chrono::steady_clock::time_point loaded_at_;
   std::optional<std::chrono::steady_clock::time_point> resize_started_at_;
-  double mouse_x_=0,mouse_y_=0;
   int writer_ = -1, reader_ = -1;
   // Last colour sent as the page default; empty until the page attaches.
   std::string page_background_;
@@ -131,7 +123,7 @@ class PublicBrowser {
   bool continue_mixed_request(const std::string& session, const std::string& request);
   void continue_live(const std::string& request, const std::string& session, const Json& network);
   void message(const Json&);
-  void fail(const std::string&, bool retry_composited = true);
+  void fail(const std::string&);
 };
 void reap_public_browsers();
 }  // namespace ff

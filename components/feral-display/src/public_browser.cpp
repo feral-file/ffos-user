@@ -8,13 +8,11 @@
 #include <linux/input-event-codes.h>
 #include <spawn.h>
 #include <sys/wait.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <csignal>
 #include <ctime>
-#include <cstring>
 #include <strings.h>
 #include <filesystem>
 #include <fstream>
@@ -52,7 +50,7 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
                              const std::string& launcher, const std::string& profile,
                              const std::string& bundle_root, const std::string& resources,
                              bool decoration, bool debugger, const std::string& cache_mode,
-                             bool render_ahead, bool allow_direct, Json streams, std::shared_ptr<const CaptureSnapshot> capture)
+                             bool render_ahead, Json streams, std::shared_ptr<const CaptureSnapshot> capture)
     : id(o.id),
       max_submissions_(render_ahead ? 2 : 1),
       playback_(p),
@@ -62,7 +60,6 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
       offline_(!p.online() || cache_mode == "isolated" ||
                virtual_cache_source(occurrence_.item.at("source"))),
       bundle_root_(bundle_root) {
-  initial_display_=occurrence_.display;
   resources_ = resources;
   mixed_cache_ = cache_mode == "mixed";
   capture_replay_ = cache_mode == "isolated";
@@ -119,27 +116,12 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
     }
     bundle_prefix_ = "https://ff-player.internal/" + uuid() + "/";
     auto bounds = presentation_.bounds(occurrence_.display);
-    // Setup decoration and inset artwork need host composition. Fullscreen
-    // CEF forwards its Wayland buffers straight to Cage through the relay.
-    bool cage=allow_direct && !decoration_ && !debugger && !bundled_ &&
-              playback_.overlay().is_null() && !playback_.service_failure() &&
-              (!playback_.visible() || playback_.state()["settings"].value("transitionMs",0.0)==0) &&
-              bounds.width==presentation_.width() && bounds.height==presentation_.height();
-    int feedback_child=-1, admission_child=-1;
-    if(cage){
-      int pair[2];
-      require(socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0,pair)==0,"browser_spawn","Cannot create Cage feedback socket");
-      feedback_fd_=high_fd(pair[0]);feedback_child=high_fd(pair[1]);
-      require(socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0,pair)==0,"browser_spawn","Cannot create window admission socket");
-      admission_fd_=high_fd(pair[0]);admission_child=high_fd(pair[1]);
-    }else{
     server_ = ff_browser_server_create();
     require(server_, "browser_compositor", "Cannot initialize private Wayland compositor");
     require(ff_browser_server_listen(server_, (profile_ + "/wayland").c_str()) == 0,
             "browser_compositor", "Cannot bind private Wayland socket");
     view_ = ff_browser_view_create(server_, bounds.width, bounds.height, nullptr);
     require(view_, "browser_compositor", "Cannot initialize artwork view");
-    }
     int incoming[2], outgoing[2];
     require(pipe2(incoming, O_CLOEXEC | O_NONBLOCK) == 0, "browser_spawn",
             "Cannot create engine command pipe");
@@ -156,10 +138,6 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
     posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_adddup2(&actions, child_read, 3);
     posix_spawn_file_actions_adddup2(&actions, child_write, 4);
-    if(cage){
-      posix_spawn_file_actions_adddup2(&actions,feedback_child,5);
-      posix_spawn_file_actions_adddup2(&actions,admission_child,6);
-    }
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
     posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
@@ -170,7 +148,7 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
     auto cache_days = std::to_string(permissions.at("cache").at("maxAgeDays").get<int>());
     char* args[] = {const_cast<char*>(launcher.c_str()), const_cast<char*>("--launch-browser"), const_cast<char*>(profile_.c_str()),
                     const_cast<char*>(offline_ ? "offline" : "online"),
-                    const_cast<char*>(debugger ? "debug" : "normal"), const_cast<char*>(cage?"cage":"nested"),
+                    const_cast<char*>(debugger ? "debug" : "normal"),
                     const_cast<char*>(permissions.at("localNetwork") == true ? "lan" : "public"),
                     const_cast<char*>(permissions.at("autoplay") == true ? "auto" : "gesture"),
                     cache_key.data(), cache_bytes.data(), cache_days.data(), const_cast<char*>((capture_ ? capture_->root : bundle_root_).c_str()),
@@ -178,8 +156,6 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
     int rc = posix_spawn(&pid_, launcher.c_str(), &actions, &attr, args, environ);
     posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
-    if(feedback_child>=0)close(feedback_child);
-    if(admission_child>=0)close(admission_child);
     close(child_read);
     close(child_write);
     require(rc == 0, "browser_spawn", "Cannot launch public Chromium: " + std::to_string(rc));
@@ -203,8 +179,6 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
       kill(-pid_, SIGKILL);
       retiring.push_back({pid_, profile_});
     }
-    if (admission_fd_>=0) close(admission_fd_);
-  if (feedback_fd_>=0) close(feedback_fd_);
     if (writer_ >= 0) close(writer_);
     if (reader_ >= 0) close(reader_);
     if (server_) ff_browser_server_destroy(server_);
@@ -218,9 +192,7 @@ PublicBrowser::~PublicBrowser() {
     kill(-pid_, SIGKILL);
     retiring.push_back({pid_, profile_});
   }
-  if (admission_fd_>=0) close(admission_fd_);
-  if (feedback_fd_>=0) close(feedback_fd_);
-    if (writer_ >= 0) close(writer_);
+  if (writer_ >= 0) close(writer_);
   if (reader_ >= 0) close(reader_);
   presentation_.destroy(frames.capture);
   presentation_.destroy(frames.shown);
@@ -246,11 +218,10 @@ void PublicBrowser::send(const std::string& method, Json params, const std::stri
   replies_.emplace(sequence_,
                    Reply{method, session, reply ? std::move(reply) : [](const Json&) {}});
 }
-void PublicBrowser::fail(const std::string& error, bool retry_composited) {
+void PublicBrowser::fail(const std::string& error) {
   if (failed_) return;
   failed_ = true;
-  const bool retry_selected=retry_composited && direct() && playback_.desired() && playback_.desired()->id==id;
-  if (!decoration_ && !retry_selected) playback_.failed(id, error);
+  if (!decoration_) playback_.failed(id, error);
   if (pid_ > 0) kill(-pid_, SIGKILL);
 }
 void PublicBrowser::check_sketch_startup() {
@@ -525,13 +496,12 @@ void PublicBrowser::message(const Json& m) {
              if (result.value("result", Json::object()).value("value", false) ||
                  (result.contains("exceptionDetails") && blocked_init_script_ && missing_init_binding_))
                fail(blocked_init_script_ ? "Artwork bootstrap blocked by gateway Content-Security-Policy"
-                                         : "Artwork edition bootstrap did not initialize", false);
+                                         : "Artwork edition bootstrap did not initialize");
            });
     }
     loaded_at_=std::chrono::steady_clock::now();
-    navigation_load_ns_=static_cast<uint64_t>(p.value("timestamp",0.)*1e9);
-    load_frame_ = direct()?direct_frames_:frames.count;
-    if(view_)ff_browser_view_redraw(view_);
+    load_frame_ = frames.count;
+    ff_browser_view_redraw(view_);
     if (!decoration_) playback_.committed(id);
     if (!bundled_) {
       check_sketch_startup_ = true;
@@ -571,8 +541,8 @@ bool PublicBrowser::bundled_request(const Json& p, const std::string& session) {
     auto event = path.substr(7);
     if (event == "ready") {
       loaded_ = true;
-      load_frame_ = direct()?direct_frames_:frames.count;
-      if(view_)ff_browser_view_redraw(view_);
+      load_frame_ = frames.count;
+      ff_browser_view_redraw(view_);
       if (!decoration_) playback_.committed(id);
     } else if (event.starts_with("configured/")) {
       auto revision = std::to_string(occurrence_.display_revision);
@@ -715,32 +685,13 @@ void PublicBrowser::poll() {
              reply.session);
       }
     }
-    if(direct()){
-      if(!failed_ && loaded_ && !checking_bootstrap_ && !window_admitted_ && playback_.desired() && playback_.desired()->id==id &&
-         playback_.overlay().is_null() && !playback_.service_failure() && !playback_.thermal_hold()){
-        const char show=1;
-        window_admitted_=::send(admission_fd_,&show,1,MSG_DONTWAIT|MSG_NOSIGNAL)==1;
-      }
-      int32_t packet[3]{};
-      for(int i=0;i<256;++i){
-        auto bytes=recv(feedback_fd_,packet,sizeof(packet),MSG_DONTWAIT|MSG_TRUNC);
-        if(bytes<=0)break;
-        if(bytes==sizeof(uint64_t)){
-          uint64_t timestamp;std::memcpy(&timestamp,packet,sizeof(timestamp));
-          last_presentation_ns_=std::max(last_presentation_ns_,timestamp);
-          ++direct_frames_;
-        }else if(bytes==sizeof(packet)){
-          physical_pointer=PointerSample{packet[1],packet[2],packet[0]!=0 || (physical_pointer && physical_pointer->clicked)};
-        }
-      }
-    }
     playback_.media_status(
         id, {{"backend", "cef-views"},
              {"browserPid", pid_},
              {"documentUrl", document_url_},
              {"inlineScriptBlocked", blocked_init_script_}, {"startupReferenceError", missing_init_binding_},
              {"nestedCompositorGpuPasses", compositor_gpu_passes_},
-             {"exportedFrames", frames.count},{"presentedFrames",direct_frames_},{"presentationPath",direct()?"cage":"composited"},
+             {"exportedFrames", frames.count},
              {"offline", offline_},
              {"cacheHits", cache_hits_},
              {"cacheMisses", cache_misses_},
@@ -748,7 +699,6 @@ void PublicBrowser::poll() {
              {"unsupportedWorkerTargets", unsupported_worker_targets_}});
     require(navigation_error_.empty() || !resolved_native_mime.empty() || !resolved_model_mime.empty(), "browser_navigation",
             navigation_error_);
-    if(!direct()){
     while (!submissions_.empty()) {
       const auto& frame = submissions_.front();
       const auto sample = presentation_.outcome(frame.host_serial);
@@ -815,7 +765,6 @@ void PublicBrowser::poll() {
         if (!loaded_ || frames.count <= load_frame_ || !frames.capture.display_revision) ff_browser_view_presented(view_);
       }
     }
-    }
     int status;
     auto exit = waitpid(pid_, &status, WNOHANG);
     if (exit == pid_) {
@@ -832,7 +781,6 @@ void PublicBrowser::poll() {
 }
 bool PublicBrowser::has_ready_frame() const {
   if (checking_bootstrap_) return false;
-  if(direct())return !failed_ && resolved_native_mime.empty() && resolved_model_mime.empty() && loaded_ && navigation_load_ns_ && last_presentation_ns_>=navigation_load_ns_;
   return !failed_ && resolved_native_mime.empty() && resolved_model_mime.empty() && loaded_ && frames.count > load_frame_ &&
          frames.latest().display_revision == occurrence_.display_revision;
 }
@@ -872,49 +820,27 @@ void PublicBrowser::update() {
   // when the setting changed; restart the occurrence to do the same.
   if (hinted_fill_ && *hinted_fill_ != (occurrence_.display.value("scaling", "fit") == "fill")) hint_stale_ = true;
   auto b = presentation_.bounds(occurrence_.display);
-  if(view_){
-    // Some CEF Views builds retain the old fullscreen buffer indefinitely.
-    // If no reflow reaches composition, reopen at the requested dimensions.
-    // A fresh worker begins with those dimensions and does not arm this timer.
-    if(b.width!=old_bounds.width || b.height!=old_bounds.height)
-      resize_started_at_=std::chrono::steady_clock::now();
-    const auto& composed=playback_.composition();
-    if(resize_started_at_ && composed.is_object() && composed.value("occurrence","")==id &&
-       composed.value("displayRevision",uint64_t(0))==occurrence_.display_revision)
-      resize_started_at_.reset();
-    ff_browser_view_resize(view_, b.width, b.height);
-    if(previous_revision!=occurrence_.display_revision &&
-       b.width==old_bounds.width && b.height==old_bounds.height)ff_browser_view_redraw(view_);
-  }
+  // Some CEF Views builds retain the old fullscreen buffer indefinitely.
+  // If no reflow reaches composition, reopen at the requested dimensions.
+  // A fresh worker begins with those dimensions and does not arm this timer.
+  if(b.width!=old_bounds.width || b.height!=old_bounds.height)
+    resize_started_at_=std::chrono::steady_clock::now();
+  const auto& composed=playback_.composition();
+  if(resize_started_at_ && composed.is_object() && composed.value("occurrence","")==id &&
+     composed.value("displayRevision",uint64_t(0))==occurrence_.display_revision)
+    resize_started_at_.reset();
+  ff_browser_view_resize(view_, b.width, b.height);
+  if(previous_revision!=occurrence_.display_revision &&
+     b.width==old_bounds.width && b.height==old_bounds.height)ff_browser_view_redraw(view_);
 }
 void PublicBrowser::input(const Json& p) {
   if (failed_) return;
   auto kind = p.value("kind", "");
-  if(direct()){
-    if(session_.empty())return;
-    if(kind=="move" || kind=="button" || kind=="wheel"){
-      mouse_x_=p.value("x",mouse_x_);mouse_y_=p.value("y",mouse_y_);
-      const unsigned held=p.value("buttons",0u);
-      const unsigned buttons=(held&1u)|((held&2u)<<1)|((held&4u)>>1);
-      const unsigned modifiers=(p.value("alt",false)?1:0)|(p.value("control",false)?2:0)|
-                               (p.value("meta",false)?4:0)|(p.value("shift",false)?8:0);
-      Json event={{"x",mouse_x_},{"y",mouse_y_},{"buttons",buttons},{"modifiers",modifiers}};
-      if(kind=="move")event["type"]="mouseMoved";
-      if(kind=="wheel"){event["type"]="mouseWheel";event["deltaX"]=-p.value("dx",0.);event["deltaY"]=-p.value("dy",0.);}
-      if(kind=="button"){
-        event["type"]=p.value("down",false)?"mousePressed":"mouseReleased";
-        auto b=p.value("button",1);event["button"]=b==1?"left":b==2?"middle":"right";
-        event["clickCount"]=p.value("clicks",1);
-      }
-      send("Input.dispatchMouseEvent",event,session_);return;
-    }
-    if(kind=="blur")return;
-  }
   if (kind == "blur") {
     ff_browser_view_blur(view_);
     return;
   }
-  if(view_)ff_browser_view_modifiers(view_, p.value("shift", false), p.value("control", false),
+  ff_browser_view_modifiers(view_, p.value("shift", false), p.value("control", false),
                             p.value("alt", false), p.value("meta", false));
   if (kind == "move" || kind == "button")
     ff_browser_view_pointer(view_, p.value("x", 0), p.value("y", 0));
@@ -932,10 +858,10 @@ void PublicBrowser::input(const Json& p) {
   else if (kind == "key" && !session_.empty()) {
     // Wayland key presses synthesize printable text. The player protocol keeps
     // raw physical keys separate, matching the phone's raw+text sequence.
-    if(view_)ff_browser_view_focus(view_);
+    ff_browser_view_focus(view_);
     send("Input.dispatchKeyEvent", browser_key(p), session_);
   } else if (kind == "text" && !session_.empty()) {
-    if(view_)ff_browser_view_focus(view_);
+    ff_browser_view_focus(view_);
     auto text = p.at("text").get<std::string>();
     if (text == "\n" || text == "\r")
       send("Input.dispatchKeyEvent",

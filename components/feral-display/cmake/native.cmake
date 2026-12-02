@@ -21,7 +21,7 @@ target_link_libraries(ff_cache_client PUBLIC ff_core PkgConfig::GLIB)
 add_executable(bundle-reader-tests tests/bundle_reader_test.cpp)
 target_link_libraries(bundle-reader-tests PRIVATE ff_cache_client)
 add_test(NAME bundle-reader COMMAND bundle-reader-tests)
-pkg_check_modules(NATIVE REQUIRED IMPORTED_TARGET sdl2 egl glesv2 libdrm pangocairo pangoft2 fontconfig libqrencode wayland-client wayland-egl)
+pkg_check_modules(NATIVE REQUIRED IMPORTED_TARGET sdl2 egl glesv2 libdrm pangocairo pangoft2 fontconfig libqrencode wayland-client)
 add_library(ff_artwork_cache src/artwork_cache.cpp)
 target_link_libraries(ff_artwork_cache PUBLIC ff_core PkgConfig::CURL PkgConfig::NATIVE)
 pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv>=2.6.0)
@@ -61,12 +61,7 @@ add_custom_command(OUTPUT presentation-time-client-protocol.h presentation-time-
   COMMAND ${WAYLAND_SCANNER} client-header ${PRESENTATION_XML} presentation-time-client-protocol.h
   COMMAND ${WAYLAND_SCANNER} private-code ${PRESENTATION_XML} presentation-time-protocol.c
   DEPENDS ${PRESENTATION_XML} VERBATIM)
-set(XDG_SHELL_XML "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml")
-add_custom_command(OUTPUT xdg-shell-client-protocol.h xdg-shell-protocol.c
-  COMMAND ${WAYLAND_SCANNER} client-header ${XDG_SHELL_XML} xdg-shell-client-protocol.h
-  COMMAND ${WAYLAND_SCANNER} private-code ${XDG_SHELL_XML} xdg-shell-protocol.c
-  DEPENDS ${XDG_SHELL_XML} VERBATIM)
-add_library(ff_presentation_feedback STATIC xdg-shell-client-protocol.h xdg-shell-protocol.c src/cage_overlay.cpp presentation-time-protocol.c src/presentation_feedback.cpp)
+add_library(ff_presentation_feedback STATIC presentation-time-protocol.c src/presentation_feedback.cpp)
 target_include_directories(ff_presentation_feedback PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(ff_presentation_feedback PRIVATE ff_core PkgConfig::NATIVE)
 target_link_libraries(ff_decode PRIVATE ff_presentation_feedback)

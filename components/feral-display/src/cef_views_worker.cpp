@@ -11,9 +11,6 @@
 #include "include/views/cef_fill_layout.h"
 #include "include/views/cef_window_delegate.h"
 #include <csignal>
-#include <fcntl.h>
-#include <sys/socket.h>
-#include <unistd.h>
 #include <filesystem>
 #include <iostream>
 #include <sys/stat.h>
@@ -46,7 +43,7 @@ class WindowDelegate final : public CefWindowDelegate {
   void OnWindowCreated(CefRefPtr<CefWindow> window) override{
     window->SetToFillLayout();window->AddChildView(view_);window->SetTitle("Feral File artwork");
     window->SetFullscreen(true);
-    if(!CefCommandLine::GetGlobalCommandLine()->HasSwitch("ff-direct-cage"))window->Show();
+    window->Show();
   }
   void OnWindowDestroyed(CefRefPtr<CefWindow>) override{view_=nullptr;}
   bool CanClose(CefRefPtr<CefWindow>) override{
@@ -61,22 +58,13 @@ class WindowDelegate final : public CefWindowDelegate {
 };
 class ShutdownTask final : public CefTask {
  public:
-  ShutdownTask(CefRefPtr<CefWindow> window,bool pending):window_(window),pending_(pending){}
+  explicit ShutdownTask(CefRefPtr<CefWindow> window):window_(window){}
   void Execute() override{
     if(stopping){window_->Close();window_=nullptr;return;}
-    if(pending_){
-      char show=0;
-      if(recv(6,&show,1,MSG_DONTWAIT)==1 && show==1){
-        window_->Show();
-        pending_=false;
-        close(6);
-      }
-    }
     CefPostDelayedTask(TID_UI,this,50);
   }
  private:
   CefRefPtr<CefWindow> window_;
-  bool pending_;
   IMPLEMENT_REFCOUNTING(ShutdownTask);
 };
 class App final : public CefApp,public CefBrowserProcessHandler {
@@ -104,7 +92,7 @@ class App final : public CefApp,public CefBrowserProcessHandler {
       initial_url,settings,nullptr,
       CefRequestContext::GetGlobalContext(),new BrowserDelegate);
     auto window=CefWindow::CreateTopLevelWindow(new WindowDelegate(view));
-    CefPostDelayedTask(TID_UI,new ShutdownTask(window,CefCommandLine::GetGlobalCommandLine()->HasSwitch("ff-direct-cage")),50);
+    CefPostDelayedTask(TID_UI,new ShutdownTask(window),50);
   }
  private: IMPLEMENT_REFCOUNTING(App);
 };
@@ -113,7 +101,6 @@ extern "C" NO_STACK_PROTECTOR int ff_browser(int argc,char** argv){
   umask(0077);CefMainArgs args(argc,argv);CefRefPtr<App> app=new App;
   int child=CefExecuteProcess(args,app,nullptr);if(child>=0)return child;
   auto command=CefCommandLine::CreateCommandLine();command->InitFromArgv(argc,argv);
-  if(command->HasSwitch("ff-direct-cage"))fcntl(6,F_SETFD,FD_CLOEXEC);
   auto profile=command->GetSwitchValue("user-data-dir").ToString();
 #ifdef FF_VIEWS_BENCHMARK
   if(profile.empty())profile=command->GetSwitchValue("probe-profile").ToString();

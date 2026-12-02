@@ -11,9 +11,9 @@ SQLite state, labels, device panels, cursor routing and worker recovery.
 | SVG, website and software artwork | CEF Views, original document URL |
 | glTF and GLB | CEF Views with the bundled model-viewer |
 
-Eligible fullscreen workers submit buffers to Cage. The host composites media
-during transitions and when native device UI requires it. Browser handoffs that
-need native composition keep the same composited document after the fade. The
+An eligible fullscreen libmpv worker submits its buffers to Cage. The host
+composites media during transitions and when native device UI requires it, and
+always composites browser works. The
 public Chromium build remains available for same-device comparisons.
 
 GitHub Actions builds the FF1 CEF archive with `tools/build-ff1.sh`.
@@ -123,8 +123,8 @@ recheck it on engine/driver updates. WebGPU qualification remains per artwork.
 ## FF1 runtime ownership and upgrade checks
 
 The host, native media worker and CEF worker build from this component. The
-host owns the control socket, layout, tombstone, QR and pointer. The Cage
-overlay is a host-owned Wayland surface. The compositor applies the physical
+host owns the control socket, layout, tombstone, QR and pointer, and draws
+them over the artwork in its own surface. The compositor applies the physical
 output transform once for every surface. Image EXIF and media orientation
 metadata still apply within each artwork.
 
@@ -134,8 +134,7 @@ the CEF sandbox helper and the hard-linked engine files. The separate
 Chromium comparison workflow produces `ff-player-chromium-linux-x86_64`.
 
 CEF has its own FF1 archive digest. FFmpeg and mpv source digests live in
-`dependencies.json`. The Cage relay builds from a verified wl-proxy revision
-and its Cargo.lock. The installed `ffos-worker-packages.lock` records the device
+`dependencies.json`. The installed `ffos-worker-packages.lock` records the device
 packages independently. Before qualifying a device image, run this from
 the installed `/usr/share/feral-display` directory:
 

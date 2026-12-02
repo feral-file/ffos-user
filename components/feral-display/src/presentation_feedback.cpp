@@ -129,6 +129,7 @@ void PresentationFeedback::poll() {
   auto& self=*impl_;
   if (self.display && self.queue) wl_display_dispatch_queue_pending(self.display,self.queue);
 }
+int PresentationFeedback::fd() const { return impl_->display ? wl_display_get_fd(impl_->display) : -1; }
 PresentedFrame PresentationFeedback::outcome(uint64_t serial) const {
   const auto& item = impl_->outcomes[serial % impl_->outcomes.size()];
   return item.serial == serial ? item : PresentedFrame{};

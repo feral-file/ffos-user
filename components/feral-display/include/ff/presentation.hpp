@@ -5,7 +5,6 @@
 #include "ff/display.hpp"
 #include "ff/surface.hpp"
 #include "ff/frame_clock.hpp"
-#include "ff/cage_overlay.hpp"
 #include "ff/presentation_feedback.hpp"
 #include <SDL.h>
 #include <GLES3/gl3.h>
@@ -31,7 +30,6 @@ struct ArtworkBlend {
   float opacity = 1;
 };
 struct FrameSubmission {
-  bool overlay;
   const Surface* artwork;
 };
 class Presentation {
@@ -47,7 +45,7 @@ class Presentation {
   void destroy(Surface& surface);
   std::optional<FrameSubmission> draw(const Surface* artwork, const Occurrence* occurrence, const Playback& playback,
             const Surface* backdrop = nullptr, float backdrop_opacity = 0,
-            const ArtworkBlend& blend = {}, bool external = false);
+            const ArtworkBlend& blend = {});
   void submit(const FrameSubmission& frame);
   bool events(const std::function<void(const Json&)>& input);
   Bounds bounds(const Json& display) const;
@@ -66,9 +64,9 @@ class Presentation {
   uint64_t frame_serial() const { return frame_serial_; }
   PresentedFrame outcome(uint64_t serial) const { return feedback_->outcome(serial); }
   PresentedFrame latest_presented() const { return feedback_->latest(); }
+  int wake_fd() const { return feedback_->fd(); }
  private:
   std::unique_ptr<PresentationFeedback> feedback_;
-  std::unique_ptr<CageOverlay> browser_overlay_;
   uint64_t frame_serial_ = 0;
   SDL_Window* window_ = nullptr;
   SDL_GLContext context_ = nullptr;
