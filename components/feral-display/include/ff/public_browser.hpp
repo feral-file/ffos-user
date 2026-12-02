@@ -65,6 +65,7 @@ class PublicBrowser {
   std::shared_ptr<const CaptureSnapshot> capture_;
   std::chrono::steady_clock::time_point loaded_at_;
   std::optional<std::chrono::steady_clock::time_point> resize_started_at_;
+  std::optional<std::chrono::steady_clock::time_point> bench_defer;int bench_mode=0;
   int writer_ = -1, reader_ = -1;
   // Last colour sent as the page default; empty until the page attaches.
   std::string page_background_;

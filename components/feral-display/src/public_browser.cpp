@@ -724,7 +724,9 @@ void PublicBrowser::poll() {
     const bool writable = presentation_.import_read_complete(frames.capture);
     if (!frames.pending && writable && frames.capture.producer_buffer)
       presentation_.destroy(frames.capture);
-    if (writable && source_released && submissions_.size() < max_submissions_ &&
+    const bool bench_hold=bench_defer && bench_mode==3 &&
+        std::chrono::steady_clock::now()-*bench_defer<std::chrono::milliseconds(300);
+    if (!bench_hold && writable && source_released && submissions_.size() < max_submissions_ &&
         (!frames.pending || !loaded_ || frames.count <= load_frame_ ||
          frames.capture.display_revision != occurrence_.display_revision)) {
       ff_browser_frame frame{};
@@ -829,7 +831,22 @@ void PublicBrowser::update() {
   if(resize_started_at_ && composed.is_object() && composed.value("occurrence","")==id &&
      composed.value("displayRevision",uint64_t(0))==occurrence_.display_revision)
     resize_started_at_.reset();
-  ff_browser_view_resize(view_, b.width, b.height);
+  // BENCH ONLY: quiesce the page before the resize reaches the browser.
+  {
+    using clock=std::chrono::steady_clock;
+    const int mode=::access("/tmp/ff-bench-freeze",F_OK)==0?1:::access("/tmp/ff-bench-scriptoff",F_OK)==0?2:::access("/tmp/ff-bench-hold",F_OK)==0?3:0;
+    if(mode && (b.width!=old_bounds.width || b.height!=old_bounds.height) && !session_.empty() && !bench_defer){
+      bench_defer=clock::now();bench_mode=mode;
+      if(mode==1)send("Page.setWebLifecycleState",{{"state","frozen"}},session_);
+      if(mode==2)send("Emulation.setScriptExecutionDisabled",{{"value",true}},session_);
+    }
+    if(!bench_defer || clock::now()-*bench_defer>std::chrono::milliseconds(300))ff_browser_view_resize(view_, b.width, b.height);
+    if(bench_defer && clock::now()-*bench_defer>std::chrono::milliseconds(1500)){
+      if(bench_mode==1)send("Page.setWebLifecycleState",{{"state","active"}},session_);
+      if(bench_mode==2)send("Emulation.setScriptExecutionDisabled",{{"value",false}},session_);
+      bench_defer.reset();
+    }
+  }
   // BENCH ONLY
   if((b.width!=old_bounds.width || b.height!=old_bounds.height) && !session_.empty()){
     if(::access("/tmp/ff-bench-cdp",F_OK)==0)
