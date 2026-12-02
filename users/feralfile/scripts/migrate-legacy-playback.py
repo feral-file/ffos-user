@@ -38,9 +38,11 @@ PAGE = b"""<!doctype html><script>
   })));
   const data = Object.fromEntries(keys.map((k, i) => [k, JSON.parse(values[i])]));
   if (data.dp1_scheduled_tasks) {
+    // A bad record is dropped, never fatal: failing here returns the updater
+    // to the old root, and every nightly OTA would fail on the same record.
     const atMs = Date.parse(data.dp1_scheduled_tasks.scheduleTime);
-    if (!Number.isFinite(atMs)) throw Error("Invalid scheduled time");
-    data.dp1_scheduled_tasks.atMs = atMs;
+    if (Number.isFinite(atMs)) data.dp1_scheduled_tasks.atMs = atMs;
+    else data.dp1_scheduled_tasks = null;
   }
   await fetch("/export", {method: "POST", body: JSON.stringify(data)});
 })().catch(() => fetch("/error", {method: "POST"}));
