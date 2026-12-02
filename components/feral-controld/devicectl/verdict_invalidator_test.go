@@ -5,6 +5,7 @@ package devicectl
 // (feral-file/ffos-user#307).
 
 import (
+	"context"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -40,11 +41,11 @@ func TestSendDisplayDefaultPlaylist_InvalidatesVerdictBeforeSend(t *testing.T) {
 		Times(1)
 
 	pushed := 0
-	e := &executor{logger: zap.NewNop(), cdp: mockCDP}
+	e := &executor{logger: zap.NewNop(), cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP}}
 	e.setWithPlayerPush(func(fn func()) { pushed++; fn() })
 	SetVerdictInvalidator(e, active.ClearCurrent, zap.NewNop())
 
-	require.NoError(t, e.sendDisplayDefaultPlaylist())
+	require.NoError(t, e.sendDisplayDefaultPlaylist(context.Background()))
 
 	assert.Equal(t, 1, pushed, "the send runs inside the push section")
 	assert.False(t, attestedAtSend, "the stale verdict must be gone before the send")
