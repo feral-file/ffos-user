@@ -14,6 +14,7 @@
 #include "ff/media_client.hpp"
 #include "ff/profile_gc.hpp"
 #include "ff/public_browser.hpp"
+#include "ff/video_decode_fallback.hpp"
 #include "ff/renderer_path.hpp"
 #include "ff/server.hpp"
 namespace {
@@ -83,6 +84,8 @@ extern "C" int ff_host(int argc, char** argv) {
         false, options.contains("--diagnostic-presentation-timing"),
         (std::filesystem::path(resources).parent_path() / "fonts").string());
     std::map<std::string, std::unique_ptr<ff::PublicBrowser>> clients;
+    // Works that WebGL showed cannot read hardware-decoded video on this GPU.
+    ff::SoftwareVideoWorks software_video(state_path + "/software-video-decode.json");
     ff::ArtworkCache artwork_cache((root / "feral-display").string());
     protocol.set_cache_clear([&] { artwork_cache.clear(); });
     std::map<std::string, std::unique_ptr<ff::MediaClient>> media;
@@ -302,7 +305,8 @@ extern "C" int ff_host(int argc, char** argv) {
                     resources, false, options.contains("--diagnostic-engine-debugger"),
                     *cache_mode, options.contains("--diagnostic-browser-render-ahead"),
                     cache_mode->empty() ? ff::Json::object() : resolution.streams,
-                    cache_mode->empty() ? nullptr : resolution.capture));
+                    cache_mode->empty() ? nullptr : resolution.capture,
+                    software_video.contains(rendering.item.value("source", ""))));
           }
         } catch (const std::exception& e) {
           playback.failed(desired->id, e.what());
@@ -311,7 +315,13 @@ extern "C" int ff_host(int argc, char** argv) {
       for (auto& [id, client] : clients) client->poll();
       if (auto desired = playback.desired(); desired) {
         auto it = clients.find(desired->id);
-        if (it != clients.end() && (it->second->resize_stalled() || it->second->hint_stale())) {
+        if (it != clients.end() && it->second->needs_software_video()) {
+          // Remember the work before the rebuild so the same occurrence, and
+          // every later one after a reboot, launches with software decoding.
+          software_video.add(desired->item.value("source", ""));
+          playback.release_input();
+          clients.erase(it);
+        } else if (it != clients.end() && (it->second->resize_stalled() || it->second->hint_stale())) {
           playback.release_input();
           clients.erase(it);
         } else if (it != clients.end() && it->second->needs_live_restart())

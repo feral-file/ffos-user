@@ -73,7 +73,9 @@ int launch_sandbox(int argc, char** argv) {
     const std::string self = fs::canonical("/proc/self/exe");
     const fs::path root = fs::path(self).parent_path();
     bool browser = std::string_view(argv[1]) == "--launch-browser";
-    if ((browser && argc != 11) || (!browser && argc != 3)) return 2;
+    if ((browser && argc != 12) || (!browser && argc != 3)) return 2;
+    const std::string_view video = browser ? argv[11] : "";
+    if (browser && video != "hardware-video" && video != "software-video") return 2;
     bool online = browser ? std::string_view(argv[3]) == "online" : std::string_view(argv[2]) != "--offline";
     bool lan = browser ? std::string_view(argv[5]) == "lan" : std::string_view(argv[2]) == "--lan";
     Args args;
@@ -136,6 +138,9 @@ int launch_sandbox(int argc, char** argv) {
                      "--user-data-dir=/profile", "--remote-debugging-pipe",
                      // A work a few pixels larger than the screen must not grow scrollbars.
                      "--hide-scrollbars"});
+      // A work whose <video> frames WebGL could not read on this GPU decodes in
+      // software; every other work keeps VA-API (video_decode_fallback.hpp).
+      if (video == "software-video") child.push_back("--disable-accelerated-video-decode");
       if (std::string_view(argv[4]) == "debug") append(child, {"--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"});
       if (online) append(child, {"--proxy-server=http://127.0.0.1:17873", "--proxy-bypass-list=<-loopback>"});
       child.push_back(std::string_view(argv[6]) == "auto" ? "--autoplay-policy=no-user-gesture-required"

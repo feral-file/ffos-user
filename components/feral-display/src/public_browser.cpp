@@ -1,6 +1,7 @@
 #include "ff/public_browser.hpp"
 #include "ff/plain_text_layout.hpp"
 #include "ff/sketch_startup.hpp"
+#include "ff/video_decode_fallback.hpp"
 
 #include <fcntl.h>
 #include <glib.h>
@@ -50,7 +51,8 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
                              const std::string& launcher, const std::string& profile,
                              const std::string& bundle_root, const std::string& resources,
                              bool decoration, bool debugger, const std::string& cache_mode,
-                             bool render_ahead, Json streams, std::shared_ptr<const CaptureSnapshot> capture)
+                             bool render_ahead, Json streams, std::shared_ptr<const CaptureSnapshot> capture,
+                             bool software_video)
     : id(o.id),
       max_submissions_(render_ahead ? 2 : 1),
       playback_(p),
@@ -66,6 +68,7 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
   restart_on_online_ = !p.online() && cache_mode != "isolated" &&
                        !virtual_cache_source(occurrence_.item.at("source"));
   decoration_ = decoration;
+  software_video_ = software_video;
   navigation_url_ = occurrence_.item.at("source").get<std::string>();
   try {
     std::filesystem::create_directories(profile_);
@@ -152,6 +155,7 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
                     const_cast<char*>(permissions.at("localNetwork") == true ? "lan" : "public"),
                     const_cast<char*>(permissions.at("autoplay") == true ? "auto" : "gesture"),
                     cache_key.data(), cache_bytes.data(), cache_days.data(), const_cast<char*>((capture_ ? capture_->root : bundle_root_).c_str()),
+                    const_cast<char*>(software_video_ ? "software-video" : "hardware-video"),
                     nullptr};
     int rc = posix_spawn(&pid_, launcher.c_str(), &actions, &attr, args, environ);
     posix_spawnattr_destroy(&attr);
@@ -328,6 +332,8 @@ void PublicBrowser::message(const Json& m) {
       send("Page.addScriptToEvaluateOnNewDocument",
            {{"source", plain_text_layout}, {"worldName", "ff-plain-text-layout"}}, child);
       send("Network.enable", {}, child);
+      // GPU-side WebGL errors reach the host only as console entries.
+      if (!software_video_) send("Log.enable", {}, child);
       if (routed_document_) {
         send("Audits.enable", {}, child);
         send("Runtime.enable", {}, child);
@@ -371,6 +377,7 @@ void PublicBrowser::message(const Json& m) {
       }
       if (type == "iframe")
         enable_interception(child);
+      if (type == "iframe" && !software_video_) send("Log.enable", {}, child);
       if (type == "iframe")
         send("Target.setAutoAttach",
              {{"autoAttach", true}, {"waitForDebuggerOnStart", true}, {"flatten", true}}, child);
@@ -399,6 +406,12 @@ void PublicBrowser::message(const Json& m) {
           policy.value("violatedDirective", "").starts_with("script-src") &&
           policy.value("sourceCodeLocation", Json::object()).value("url", "") == navigation_url_)
         blocked_init_script_ = true;
+    }
+  } else if (method == "Log.entryAdded") {
+    if (!software_video_ && !software_video_needed_ && webgl_video_upload_failed(p.value("entry", Json::object()))) {
+      software_video_needed_ = true;
+      std::cerr << "browser: WebGL cannot read hardware-decoded video; restarting " << id
+                << " with software decoding\n";
     }
   } else if (method == "Page.frameNavigated" && session == session_) {
     const auto& frame = p.at("frame");
@@ -693,6 +706,7 @@ void PublicBrowser::poll() {
              {"nestedCompositorGpuPasses", compositor_gpu_passes_},
              {"exportedFrames", frames.count},
              {"offline", offline_},
+             {"videoDecode", software_video_ ? "software" : "hardware"},
              {"cacheHits", cache_hits_},
              {"cacheMisses", cache_misses_},
              {"captureCoverageComplete", cache_coverage_ && unsupported_worker_targets_ == 0},
