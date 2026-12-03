@@ -29,8 +29,10 @@ type PlaylistSummary struct {
 	// ItemIdsDigest identifies the same works in the same order, ignoring a
 	// source that changed under a stable id; see ItemIdsDigest.
 	ItemIdsDigest string `json:"itemIdsDigest"`
-	// HealthRevision changes whenever any item's media health changes, so a
-	// controller knows to re-read the pages it is showing. Compare it for
+	// HealthRevision changes whenever a page of getPlaylistItems would read
+	// differently: any item's media health, or any member of any item (a
+	// title refreshed under the same id and source included). A controller
+	// re-reads the pages it is showing when it changes. Compare it for
 	// equality only: it is held in memory and restarts with the daemon (a
 	// controller sees the new run as a new `ep` on its sealed notifications).
 	HealthRevision uint64 `json:"healthRevision"`
@@ -153,26 +155,30 @@ func SummaryForm(ps *PlayerStatus) *PlayerStatus {
 // either differs from the last round's. checkStatus and getPlaylistItems read
 // it and never bump it, so the value a page carries is the one the pushes
 // carry: a controller re-reads its pages when the pushed value changes.
+//
+// "The list" is every member of every item, not the two identity digests: a
+// playlist refresh can change a title or an artist under the same ids and
+// sources, which changes what getPlaylistItems returns and neither digest.
+// In the summary form nothing else in the body would change then, so without
+// this the controller would not even receive a push.
 type healthRevision struct {
 	mu   sync.Mutex
 	rev  uint64
 	last [sha256.Size]byte
 }
 
-// observe records one round's list digest and health and returns the
-// current revision.
-func (r *healthRevision) observe(itemsDigest string, health []mediahealth.ItemHealth) uint64 {
-	encoded, err := json.Marshal(health)
-	if err != nil {
-		// ItemHealth is plain data; an encoding failure cannot happen. If it
-		// did, bumping is the safe answer: a spurious re-read costs a page,
-		// a missed one shows a stale label.
-		encoded = nil
-	}
+// observe records one round's list and health and returns the current
+// revision.
+func (r *healthRevision) observe(items []dp1playlist.PlaylistItem, health []mediahealth.ItemHealth) uint64 {
 	h := sha256.New()
-	_, _ = io.WriteString(h, itemsDigest)
+	// Both are plain data; an encoding failure cannot happen. If it did,
+	// bumping is the safe answer: a spurious re-read costs a page, a missed
+	// one shows a stale row.
+	err := json.NewEncoder(h).Encode(items)
 	_, _ = h.Write([]byte{0})
-	_, _ = h.Write(encoded)
+	if healthErr := json.NewEncoder(h).Encode(health); healthErr != nil {
+		err = healthErr
+	}
 	var key [sha256.Size]byte
 	copy(key[:], h.Sum(nil))
 

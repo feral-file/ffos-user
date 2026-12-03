@@ -1291,8 +1291,10 @@ unless `control.features` lists `"player_status_summary"` (§11).
   fetch pages.
 - Vectors for both:
   `components/feral-controld/status/testdata/items-digest-vectors.json`.
-- `healthRevision` changes whenever any item's media health (or the list)
-  changes, so a controller knows to re-read the pages it shows. Compare it
+- `healthRevision` changes whenever a page of `getPlaylistItems` would read
+  differently: any item's media health, or any member of any item (a title
+  or artist refreshed under the same id and source changes it and neither
+  digest). A controller re-reads the pages it shows when it changes. Compare it
   for equality only: it is held in memory and restarts with the daemon (a
   new `ep`).
 

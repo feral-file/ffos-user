@@ -152,13 +152,18 @@ func TestHealthRevision(t *testing.T) {
 	ok := []mediahealth.ItemHealth{{State: mediahealth.StateOK}}
 	broken := []mediahealth.ItemHealth{{State: mediahealth.StateBroken}}
 
-	first := r.observe("d1", ok)
+	list := []dp1playlist.PlaylistItem{{ID: "a", Source: "https://o/a"}, {ID: "b", Source: "https://o/b", Title: "old"}}
+	retitled := []dp1playlist.PlaylistItem{list[0], {ID: "b", Source: "https://o/b", Title: "new"}}
+	require.Equal(t, ItemsDigest(list), ItemsDigest(retitled), "the case the identity digests cannot see")
+
+	first := r.observe(list, ok)
 	assert.Equal(t, uint64(1), first, "the first observation starts the count")
-	assert.Equal(t, first, r.observe("d1", ok), "an unchanged round keeps it")
-	assert.Equal(t, first+1, r.observe("d1", broken), "a health change raises it")
-	assert.Equal(t, first+2, r.observe("d2", broken), "a list change raises it")
-	assert.Equal(t, first+3, r.observe("d2", nil), "losing the health raises it")
-	assert.Equal(t, first+3, r.current())
+	assert.Equal(t, first, r.observe(list, ok), "an unchanged round keeps it")
+	assert.Equal(t, first+1, r.observe(list, broken), "a health change raises it")
+	assert.Equal(t, first+2, r.observe(retitled, broken), "a title changed under the same id and source raises it")
+	assert.Equal(t, first+3, r.observe(retitled[:1], broken), "a list change raises it")
+	assert.Equal(t, first+4, r.observe(retitled[:1], nil), "losing the health raises it")
+	assert.Equal(t, first+4, r.current())
 
 	assert.Equal(t, uint64(0), HealthRevision(nil), "a Poller other than the concrete one answers 0")
 }
@@ -206,6 +211,35 @@ func TestPollPlayerStatus_CarriesSummary(t *testing.T) {
 	assert.Empty(t, message.CurrentItem.Source)
 	require.NotNil(t, message.CurrentItemHealth)
 	assert.Equal(t, mediahealth.StateBroken, message.CurrentItemHealth.State)
+}
+
+// A refresh that changes only a title of an item that is not the current one
+// leaves both digests and the summary's other members as they were. The
+// revision is then the only thing that tells a summary-form controller its
+// pages are out of date (PR #530 review, F2).
+func TestPollPlayerStatus_RetitledItemAdvancesRevision(t *testing.T) {
+	round := func(title string) map[string]any {
+		return map[string]any{"message": map[string]any{
+			"ok": true, "castCommand": "displayPlaylist", "index": 0,
+			"items": []any{
+				map[string]any{"id": "a", "source": "https://o/a"},
+				map[string]any{"id": "b", "source": "https://o/b", "title": title},
+			},
+		}}
+	}
+	p, ws := summaryPoller(round("old"))
+	summary := func() PlaylistSummary {
+		p.pollPlayerStatus(context.Background())
+		return *ws.lastPayload.(map[string]any)["message"].(*PlayerStatus).PlaylistSummary
+	}
+
+	before := summary()
+	p.player.(*fakePlayer).reply = round("new")
+	after := summary()
+
+	assert.Equal(t, before.ItemsDigest, after.ItemsDigest)
+	assert.Equal(t, before.ItemIdsDigest, after.ItemIdsDigest)
+	assert.Equal(t, before.HealthRevision+1, after.HealthRevision)
 }
 
 // The poller always publishes the full form, however large: the "cannot fit"
