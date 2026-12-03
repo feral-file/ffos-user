@@ -1,6 +1,7 @@
 #include "ff/presentation.hpp"
 #include "ff/overlay.hpp"
 #include "ff/artwork_fade.hpp"
+#include "ff/pointer_ease.hpp"
 #include <EGL/eglext.h>
 #include <GLES2/gl2ext.h>
 #include <drm_fourcc.h>
@@ -55,7 +56,6 @@ Presentation::Presentation(bool diagnostic_cpu, bool timing_samples, const std::
   std::cerr << "presentation driver=" << SDL_GetCurrentVideoDriver() << " renderer=" << glGetString(GL_RENDERER) << " size=" << width_ << 'x' << height_ << '\n';
 }
 Presentation::~Presentation() {
-  browser_overlay_.reset();
   feedback_.reset();
   activate();
   glDeleteTextures(1, &ui_);
@@ -224,8 +224,11 @@ static void upload_raster(GLuint& texture, const UIRaster& raster) {
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 }
-void Presentation::pointer(double x, double y, bool button_down) {
+void Presentation::pointer(double x, double y, bool button_down, bool ease) {
   pointer_position(x, y);
+  // Only batched phone motion is eased. A physical pointer reports faster
+  // than the display refreshes; easing it would only leave it behind the hand.
+  if (!ease) { pointer_drawn_x_ = x; pointer_drawn_y_ = y; }
   pointer_active_ = SDL_GetTicks64();
   // A phone can send down and up within a single display refresh.
   if (button_down) pointer_press_until_ = pointer_active_ + 200;
@@ -239,8 +242,8 @@ void Presentation::draw_pointer(bool pressed) {
     pointer_size_ = size;
     pointer_hotspot_ = pointer.hotspot;
   }
-  quad(pointer_texture_, {static_cast<int>(pointer_x_) - pointer_hotspot_,
-                          static_cast<int>(pointer_y_) - pointer_hotspot_, size, size});
+  quad(pointer_texture_, {static_cast<int>(pointer_drawn_x_) - pointer_hotspot_,
+                          static_cast<int>(pointer_drawn_y_) - pointer_hotspot_, size, size});
 }
 void Presentation::draw_loading(uint64_t ticks) {
   if(ui_key_!="loading")upload_ui(render_loading_label(),"loading");
@@ -248,7 +251,7 @@ void Presentation::draw_loading(uint64_t ticks) {
   glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
   quad(ui_,{x,y,ui_width_,ui_height_});
   // Shipping loader has two identical bars moving consecutively over 3s.
-  const double t=((ticks-loading_started_-2000)%3000)/3000.;
+  const double t=((ticks-loading_started_-loading_cover_delay_ms)%3000)/3000.;
   const double phase=t<.66?t/.66:(t-.66)/.34;
   const int left=int(ui_width_*(-.6+1.6*artwork_ease(phase)));
   const int start=std::max(0,left),end=std::min(ui_width_,left+int(.6*ui_width_));
@@ -292,6 +295,7 @@ bool Presentation::can_present_direct(const Occurrence& occurrence,const Playbac
   auto rect=bounds(occurrence.display);
   if(rect.width!=width_ || rect.height!=height_ ||
      display_color(occurrence.display.value("background","#000000"))!="#000000")return false;
+  if(stage_ease_.unsettled(occurrence.id,rect,0))return false;
   auto now=SDL_GetTicks64();
   if(pointer_active_ && now-pointer_active_<5000)return false;
   if(playback.display_rejected() || !playback.presentation_failure().is_null() ||
@@ -304,10 +308,19 @@ bool Presentation::can_present_direct(const Occurrence& occurrence,const Playbac
 }
 std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const Occurrence* occurrence,
                         const Playback& playback, const Surface* backdrop,
-                        float backdrop_opacity, const ArtworkBlend& blend,bool external) {
+                        float backdrop_opacity, const ArtworkBlend& blend) {
   const auto now = std::chrono::steady_clock::now();
   const auto ticks = SDL_GetTicks64();
   const bool pointer_visible = pointer_active_ && ticks-pointer_active_<5000;
+  // A pointer that was hidden appears where the input is; it does not fly in
+  // from where it was last drawn.
+  if (!pointer_visible || !pointer_drawn_at_) { pointer_drawn_x_ = pointer_x_; pointer_drawn_y_ = pointer_y_; }
+  else {
+    const double elapsed = static_cast<double>(ticks - pointer_drawn_at_);
+    pointer_drawn_x_ = pointer_ease(pointer_drawn_x_, pointer_x_, elapsed, pointer_ease_time_ms);
+    pointer_drawn_y_ = pointer_ease(pointer_drawn_y_, pointer_y_, elapsed, pointer_ease_time_ms);
+  }
+  pointer_drawn_at_ = pointer_visible ? ticks : 0;
   const auto mode = playback.state()["settings"].value("tombstone","timed");
   drawing_occurrence_=occurrence ? occurrence->id : "";
   const auto& selected=playback.desired();
@@ -326,9 +339,9 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
     }
     card_clock_.select(identity,ticks);
   }
-  const bool work_ready=selected && occurrence && occurrence->id==selected->id && (artwork || external) && blend.opacity>0;
+  const bool work_ready=selected && occurrence && occurrence->id==selected->id && artwork && blend.opacity>0;
   const auto& card_work=card_clock_.artwork(ticks,selected,playback.visible());
-  const bool show_notice=!artwork && !external && !playback.runtime_notice().is_null();
+  const bool show_notice=!artwork && !playback.runtime_notice().is_null();
   auto schedule=playback.state().value("scheduleOutcome",Json(nullptr));
   auto update=playback.state().value("updateOutcome",Json(nullptr));
   bool overlay_panel=(schedule.is_object() && schedule.value("outcome","")=="failed") ||
@@ -338,67 +351,73 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
                      !playback.presentation_failure().is_null() || !playback.storage_error().empty() ||
                      show_notice;
   const bool can_show=mode!="off" && !overlay_panel && !playback.display_rejected() && !playback.state()["sleeping"].get<bool>();
-  card_visible_=card_clock_.visible(ticks,card_work && has_tombstone(*card_work),work_ready,can_show);
-  if(external && blend.opacity==1 && !pointer_visible && !card_visible_ && !overlay_panel && !playback.display_rejected()){
-    browser_overlay_.reset();draw_key_.reset();return std::nullopt;
-  }
-  if(!external && browser_overlay_){browser_overlay_.reset();draw_key_.reset();}
-  const bool loading=!external && !artwork && playback.desired() && !overlay_panel && !playback.display_rejected() &&
-                     playback.state()["sleeping"]==false;
+  const bool card_covering=card_clock_.visible(ticks,card_work && has_tombstone(*card_work),work_ready,can_show);
+  // The card eases in and out. It owns the screen until its fade-out ends,
+  // by which time its work may have changed or gone (card_work can be null).
+  const float card_opacity=card_clock_.opacity(ticks);
+  card_visible_=card_covering || card_opacity>0;
+  // The cover also goes over the outgoing work while
+  // the selected work has no frame to present. Failure cards, setup and
+  // pairing panels, the rejection notice and sleep all take precedence.
+  const bool loading=playback.desired() && !overlay_panel && !playback.display_rejected() &&
+                     playback.state()["sleeping"]==false &&
+                     (!artwork ||
+                      (!work_ready && (awaiting_frame(*playback.desired()) ||
+                                       // Once up, the cover stays until this work is drawn, not
+                                       // merely until its first frame exists: the frames between
+                                       // would show the previous work again.
+                                       (loading_cover_ && loading_occurrence_==playback.desired()->id))));
   if(!loading)loading_occurrence_.clear();
   else if(loading_occurrence_!=playback.desired()->id){
     loading_occurrence_=playback.desired()->id;
     loading_started_=ticks;
   }
-  const bool show_loading=loading && ticks-loading_started_>=2000;
-  const int label_phase=show_loading?1+int((ticks-loading_started_-2000)%3000/16):0;
+  const bool show_loading=loading && ticks-loading_started_>=loading_cover_delay_ms;
+  loading_cover_=show_loading && !card_visible_;
+  const auto* stage = blend.stage ? blend.stage : (occurrence ? &occurrence->display : nullptr);
+  auto background=display_color(stage?stage->value("background","#000000"):"#000000");
+  unsigned rgb=0;
+  if(background.size()==7&&background[0]=='#'&&background.find_first_not_of("0123456789abcdefABCDEF",1)==std::string::npos)
+    rgb=std::stoul(background.substr(1),nullptr,16);
+  const auto eased=stage_ease_.step(stage&&occurrence?occurrence->id:"",width_,height_,
+                                    stage?bounds(*stage):Bounds{0,0,width_,height_},rgb,ticks);
+  const int label_phase=show_loading?1+int((ticks-loading_started_-loading_cover_delay_ms)%3000/16):0;
   const bool pointer_pressed = pointer_visible && ticks < pointer_press_until_;
   const DrawKey key{playback.revision(), artwork?artwork->texture:0, artwork?artwork->frames:0,
-    occurrence?occurrence->id:"", width_,height_,pointer_visible,card_visible_?card_work->id:"",pointer_pressed,
-    pointer_visible?pointer_x_:0,pointer_visible?pointer_y_:0,label_phase,backdrop?backdrop->texture:0,backdrop?backdrop->frames:0,backdrop_opacity,
-    blend.outgoing?blend.outgoing->texture:0,blend.outgoing?blend.outgoing->frames:0,blend.outgoing_opacity,blend.opacity};
+    occurrence?occurrence->id:"", width_,height_,pointer_visible,card_covering?card_work->id:"",pointer_pressed,
+    pointer_visible?pointer_drawn_x_:0,pointer_visible?pointer_drawn_y_:0,label_phase,backdrop?backdrop->texture:0,backdrop?backdrop->frames:0,backdrop_opacity,
+    blend.outgoing?blend.outgoing->texture:0,blend.outgoing?blend.outgoing->frames:0,blend.outgoing_opacity,blend.opacity,card_opacity,eased.phase};
   // Resubmitting an unchanged texture still consumes GPU/compositor work and
   // can block the next capture. UI revisions, geometry, pointer motion/expiry
   // and timed label expiry all independently invalidate composition.
   if (draw_key_ == key || !draw_clock_.due(now)) return std::nullopt;
   draw_key_ = key;
   activate();
-  if(external){
-    if(!browser_overlay_)browser_overlay_=std::make_unique<CageOverlay>(window_,width_,height_);
-    browser_overlay_->begin(overlay_panel);
-  }
-  const auto* stage = blend.stage ? blend.stage : (occurrence ? &occurrence->display : nullptr);
-  auto background=display_color(stage?stage->value("background","#000000"):"#000000");
-  unsigned rgb=0;
-  if(background.size()==7&&background[0]=='#'&&background.find_first_not_of("0123456789abcdefABCDEF",1)==std::string::npos)
-    rgb=std::stoul(background.substr(1),nullptr,16);
-  glBindFramebuffer(GL_FRAMEBUFFER,0);glViewport(0,0,width_,height_);glClearColor(((rgb>>16)&255)/255.f,((rgb>>8)&255)/255.f,(rgb&255)/255.f,1);glClear(GL_COLOR_BUFFER_BIT);
-  if(external){
-    // Cover the live outgoing Cage surface with the stage colour. At the
-    // midpoint the nested incoming worker can take over against the same matte.
-    const float cover=1.f-blend.opacity;
-    glClearColor(((rgb>>16)&255)/255.f*cover,((rgb>>8)&255)/255.f*cover,(rgb&255)/255.f*cover,cover);
-    glClear(GL_COLOR_BUFFER_BIT);
-  }
+  glBindFramebuffer(GL_FRAMEBUFFER,0);glViewport(0,0,width_,height_);glClearColor(eased.red,eased.green,eased.blue,1);glClear(GL_COLOR_BUFFER_BIT);
   // Device setup can explicitly own the screen while playback sleeps. In its
   // absence sleep is black, including recent cursor and retained error UI.
   if(playback.state()["sleeping"]==true&&playback.overlay().is_null()){
     glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
-    return FrameSubmission{false, nullptr};
+    return FrameSubmission{nullptr};
   }
   glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
   if (stage && blend.outgoing && blend.outgoing->texture && blend.outgoing_opacity > 0)
-    artwork_quad(*blend.outgoing, bounds(*stage), blend.outgoing_opacity);
+    artwork_quad(*blend.outgoing, eased.bounds, blend.outgoing_opacity);
   if (stage && artwork && artwork->texture && blend.opacity > 0)
-    artwork_quad(*artwork, bounds(*stage), blend.opacity);
+    artwork_quad(*artwork, eased.bounds, blend.opacity);
   if(backdrop&&backdrop->texture&&backdrop_opacity>0)artwork_quad(*backdrop,{0,0,width_,height_},backdrop_opacity);
   auto overlay = playback.overlay();
   if (!overlay.is_null()) {
-    auto key="panel:"+overlay.dump()+std::to_string(width_)+":"+std::to_string(height_);
-    if(key!=ui_key_)upload_ui(render_panel(overlay,width_,height_),key);
-    quad(ui_,{0,0,width_,height_});
+    // A narration-only setup state has no panel: paint nothing, dimmer included.
+    if (!ff::overlay_panel(overlay).empty()) {
+      auto key="panel:"+overlay.dump()+std::to_string(width_)+":"+std::to_string(height_);
+      if(key!=ui_key_)upload_ui(render_panel(overlay,width_,height_),key);
+      quad(ui_,{0,0,width_,height_});
+    }
   } else if (playback.thermal_hold()) ui("Cooling down\nPlayback will resume when the device cools.","",true);
   else if(playback.service_failure()) ui("Service failed\nReconnecting device controls.","",true);
+  else if (playback.offline_playback_degraded())
+    ui("No internet connection\nSome artwork may be unavailable.", "", !artwork);
   else if (playback.display_rejected()) ui("Artwork could not be displayed\nThe requested artwork source could not be reached.","",false);
   else if (playback.desired() && playback.desired()->stage == "failed") ui("Artwork could not be displayed\n"+playback.desired()->error,"",true);
   else if (playback.desired() && playback.desired()->stage != "presented" && !playback.recovery_error().empty())
@@ -413,16 +432,18 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
   else if (show_loading && !card_visible_) draw_loading(ticks);
   else if(show_notice) ui("Offline artwork is incomplete\n"+playback.runtime_notice().value("message","Unavailable live dependencies"),"",!artwork);
   else if (card_visible_) {
-    auto key="card:"+card_work->id+card_work->item.dump()+card_work->playlist_title+std::to_string(width_)+":"+std::to_string(height_);
-    if(key!=ui_key_)upload_ui(render_title_card(*card_work,width_,height_),key);
-    quad(ui_,{0,0,width_,height_});
+    if (card_covering) {
+      auto key="card:"+card_work->id+card_work->item.dump()+card_work->playlist_title+std::to_string(width_)+":"+std::to_string(height_);
+      if(key!=ui_key_)upload_ui(render_title_card(*card_work,width_,height_),key);
+    }
+    // Fading out, the card keeps the raster it last showed.
+    if (ui_key_.starts_with("card:")) quad(ui_,{0,0,width_,height_},card_opacity);
   }
   if (pointer_visible && overlay.is_null() && !card_visible_) draw_pointer(pointer_pressed);
-  return FrameSubmission{external, blend.opacity > 0 ? artwork : nullptr};
+  return FrameSubmission{blend.opacity > 0 ? artwork : nullptr};
 }
 void Presentation::submit(const FrameSubmission& frame) {
-  if (frame.overlay) browser_overlay_->submit();
-  else swap(frame.artwork);
+  swap(frame.artwork);
 }
 bool Presentation::events(const std::function<void(const Json&)>& input) {
   activate();
@@ -440,7 +461,10 @@ bool Presentation::events(const std::function<void(const Json&)>& input) {
       draw_key_.reset();
     if(event.type==SDL_WINDOWEVENT && event.window.event==SDL_WINDOWEVENT_SIZE_CHANGED)SDL_GL_GetDrawableSize(window_,&width_,&height_);
     if(event.type==SDL_WINDOWEVENT && event.window.event==SDL_WINDOWEVENT_FOCUS_LOST)input({{"kind","releaseAll"}});
-    if(event.type==SDL_MOUSEMOTION){
+    // Pointer focus coming back to the host (a direct worker's surface
+    // unmapping) arrives as motion with no movement. Taking it for a move
+    // would show the cursor and hold direct output for 5 s on every switch.
+    if(event.type==SDL_MOUSEMOTION && (event.motion.xrel || event.motion.yrel)){
       int logical_width=1,logical_height=1;SDL_GetWindowSize(window_,&logical_width,&logical_height);
       input({{"kind","move"},{"x",double(event.motion.x)*width_/std::max(1,logical_width)},{"y",double(event.motion.y)*height_/std::max(1,logical_height)}});
     }

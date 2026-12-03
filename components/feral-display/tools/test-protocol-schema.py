@@ -93,7 +93,24 @@ with tempfile.TemporaryDirectory(prefix='ff-schema-') as directory:
             event = receive(connection)
             validator.validate(event)
             assert event['previous'] == initial['cursor'] and event['snapshot']['settings']['muted']
-            print(f'Schema validated {len(calls)+3} real C++ exchanges and a subscription event')
+            # Negotiated version 2: snapshots name their playlists, and
+            # playlist.get returns the document a reference names.
+            with socket.socket(socket.AF_UNIX) as second:
+                second.settimeout(5); second.connect(path)
+                offer = {'v': 1, 'id': 'hello2', 'method': 'hello', 'params': {'client': 'schema-test-v2', 'versions': [2, 1]}}
+                validator.validate(offer)
+                state = exchange(second, offer)
+                check(state, 'hello')
+                assert state['version'] == 2 and 'playlist' not in state['snapshot']
+                # call() sends on `connection` and fences on `generation`.
+                connection, generation = second, state['snapshot']['generation']
+                call('playback.replace', {'playlist': playlist}, 'receipt')
+                named = call('state.get', {}, 'snapshot')
+                assert 'playlist' not in named and named['playlistRef']['itemCount'] == 1
+                document = call('playlist.get', {'digest': named['playlistRef']['digest']}, 'playlistDocument')
+                assert document['playlist']['title'] == playlist['title']
+                call('state.subscribe', {}, 'subscription')
+            print(f'Schema validated {len(calls)+8} real C++ exchanges and a subscription event')
     finally:
         process.terminate()
         try: process.wait(timeout=5)

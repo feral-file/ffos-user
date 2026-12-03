@@ -26,11 +26,38 @@ import (
 type defaultPlaylistSnapshot struct {
 	playercontrol.Player
 	playlist string
-	err      error
+	// ref, when set, is what a version 2 player sends instead of the document.
+	ref *playerlink.PlaylistRef
+	err error
 }
 
 func (s defaultPlaylistSnapshot) Snapshot(context.Context) (playerlink.Snapshot, error) {
+	if s.ref != nil {
+		return playerlink.Snapshot{PlaylistRef: s.ref}, s.err
+	}
 	return playerlink.Snapshot{Playlist: json.RawMessage(s.playlist)}, s.err
+}
+
+// A version 2 player sends a reference and no document: the count is read
+// from the reference, with no fetch (feral-file/feral-file#3597).
+func TestConditionalDefaultReadsTheReferenceCount(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+		route bool
+	}{
+		{"playlist already installed", 3, false},
+		{"empty playlist", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := &defaultRoute{}
+			player := &playercontrol.Native{Player: defaultPlaylistSnapshot{ref: &playerlink.PlaylistRef{Digest: "d", ItemCount: tc.count}}}
+			wireNativeDefault(player, route, builtInDefault)
+			_, err := player.Default(context.Background(), true)
+			require.NoError(t, err)
+			require.Equal(t, tc.route, len(route.commands) == 1)
+		})
+	}
 }
 
 type defaultRoute struct{ commands []commands.Command }

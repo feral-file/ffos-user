@@ -2,6 +2,7 @@ package commandrouter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -18,6 +19,9 @@ import (
 // command instead of applying it to a work the controller did not observe.
 type NativeControlPlayer interface {
 	Snapshot(context.Context) (playerlink.Snapshot, error)
+	// SnapshotWithPlaylists also fills the playlist documents (player
+	// protocol version 2 sends references). Only checkStatus needs them.
+	SnapshotWithPlaylists(context.Context) (playerlink.Snapshot, error)
 	Call(context.Context, string, any, any, *playerlink.Preconditions) error
 }
 
@@ -29,7 +33,7 @@ func SetNativeControls(h Handler, player NativeControlPlayer) {
 
 func nativeControl(command commands.Type) bool {
 	switch command {
-	case "checkStatus", commands.CMD_REFRESH_ARTWORK, "moveToArtwork", "setShuffle", "setLoop", "updateArtFraming", "updateDisplaySettings", "updateDefaultDuration":
+	case "checkStatus", commands.CMD_REFRESH_ARTWORK, commands.CMD_CLEAR_DISPLAY_CACHE, "moveToArtwork", "setShuffle", "setLoop", "updateArtFraming", "updateDisplaySettings", "updateDefaultDuration":
 		return true
 	}
 	return false
@@ -48,6 +52,8 @@ func nativeControlOperation(command commands.Command, state playerlink.Snapshot)
 	method := ""
 	var keys []string
 	switch command.Type {
+	case commands.CMD_CLEAR_DISPLAY_CACHE:
+		method = "artworkCache.clear"
 	case commands.CMD_REFRESH_ARTWORK:
 		method = "playback.refresh"
 		if state.Selected == nil {
@@ -57,6 +63,14 @@ func nativeControlOperation(command commands.Command, state playerlink.Snapshot)
 		keys = []string{"index"}
 		method = "playback.select"
 		params["index"] = args["index"]
+		// Controllers count in the play order status reports, and step past
+		// either end of the list. The host selects by document index.
+		if index, ok := wholeNumber(args["index"]); ok {
+			count := state.CurrentItemCount()
+			if order := state.PlayOrder(count); order != nil {
+				params["index"] = order[((index%count)+count)%count]
+			}
+		}
 	case "setShuffle":
 		keys = []string{"enabled"}
 		method = "playback.mode"
@@ -131,7 +145,11 @@ func (h *handler) processNativeControl(ctx context.Context, command commands.Com
 	if h.nativeControls == nil {
 		return controlFailure("unavailable", "Native player control is unavailable")
 	}
-	state, err := h.nativeControls.Snapshot(ctx)
+	read := h.nativeControls.Snapshot
+	if command.Type == "checkStatus" {
+		read = h.nativeControls.SnapshotWithPlaylists
+	}
+	state, err := read(ctx)
 	if err != nil {
 		h.logger.Warn("Native control snapshot failed", zap.Error(err))
 		return controlFailure("unavailable", "Native player state is unavailable; no command was sent")
@@ -141,7 +159,7 @@ func (h *handler) processNativeControl(ctx context.Context, command commands.Com
 		return controlFailure("invalid_response", "Native player state is invalid; no command was sent")
 	}
 	if command.Type == "checkStatus" {
-		return h.nativeStatusReply(state)
+		return h.nativeStatusReply(ctx, state)
 	}
 	method, params, err := nativeControlOperation(command, state)
 	if err != nil {
@@ -152,7 +170,11 @@ func (h *handler) processNativeControl(ctx context.Context, command commands.Com
 		return controlFailure("invalid_params", err.Error())
 	}
 	var receipt playerlink.Receipt
-	err = h.nativeControls.Call(ctx, method, params, &receipt, state.Preconditions())
+	expected := state.Preconditions()
+	if command.Type == commands.CMD_CLEAR_DISPLAY_CACHE {
+		expected.RequiredCapability = "artworkCache.clear.v1"
+	}
+	err = h.nativeControls.Call(ctx, method, params, &receipt, expected)
 	if err != nil {
 		var remote *playerlink.RemoteError
 		if errors.As(err, &remote) {
@@ -163,7 +185,7 @@ func (h *handler) processNativeControl(ctx context.Context, command commands.Com
 		h.logger.Warn("Native control outcome unknown", zap.Error(err))
 		return controlFailure("outcome_unknown", "Native command result is unknown; reconcile status before retrying")
 	}
-	if receipt.Outcome != "accepted" && receipt.Outcome != "applied" {
+	if receipt.Outcome != "applied" && (receipt.Outcome != "accepted" || command.Type == commands.CMD_CLEAR_DISPLAY_CACHE) {
 		return controlFailure("outcome_unknown", "Native command returned an invalid receipt; reconcile status before retrying")
 	}
 	reply := map[string]any{"ok": true, "outcome": receipt.Outcome, "runtime": map[string]any{"instance": state.Instance, "generation": receipt.Generation, "revision": receipt.Revision, "occurrence": receipt.Occurrence}}
@@ -174,4 +196,23 @@ func (h *handler) processNativeControl(ctx context.Context, command commands.Com
 		h.statusPoller.ForceRefresh()
 	}
 	return map[string]any{"message": reply}, nil
+}
+
+// wholeNumber reads a JSON number that carries an integer value.
+func wholeNumber(value any) (int, bool) {
+	switch number := value.(type) {
+	case int:
+		return number, true
+	case int64:
+		return int(number), true
+	case float64:
+		if number == float64(int(number)) {
+			return int(number), true
+		}
+	case json.Number:
+		if whole, err := number.Int64(); err == nil {
+			return int(whole), true
+		}
+	}
+	return 0, false
 }

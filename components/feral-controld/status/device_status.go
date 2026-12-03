@@ -186,6 +186,33 @@ type DeviceStatusResponse struct {
 	// §11), from SetControlStatusSource; omitted while control.enabled is
 	// false. Typed any so this package does not depend on package control.
 	Control any `json:"control,omitempty"`
+	// LANHost is the device's LAN IPv4 literal, the same value as the claim
+	// QR's host field (docs/ff1-control-v1.md §11): the source address of the
+	// default route, and only when it is private or link-local. Omitted when
+	// unknown. A paired phone remembers it to reach the hub when mDNS is
+	// blocked, and trusts it only after a sealed reply from that address
+	// verifies under the device's pinned key (feral-file#3597 part D); this
+	// field is a hint, never proof. Plaintext readers of device status
+	// already see MAC addresses and the SSID, so it adds little exposure.
+	// Being part of the status, a change of address reaches a phone with the
+	// next push through the poller's change hash.
+	LANHost string `json:"lanHost,omitempty"`
+}
+
+// lanHostSource supplies DeviceStatusResponse.LANHost
+// (controlgate.DefaultRouteIPv4 in production). A package-level seam for the
+// same reason as controlStatusSource, and so this package does not import
+// the control gate.
+var lanHostSource atomic.Pointer[func() string]
+
+// SetLANHostSource wires the LAN host source. Call before the poller starts;
+// nil clears it, and the field is then omitted.
+func SetLANHostSource(fn func() string) {
+	if fn == nil {
+		lanHostSource.Store(nil)
+		return
+	}
+	lanHostSource.Store(&fn)
 }
 
 // controlStatusSource supplies DeviceStatusResponse.Control. A package-level
@@ -210,6 +237,9 @@ func (d deviceStatus) GetStatus(ctx context.Context) (*DeviceStatusResponse, err
 	response := &DeviceStatusResponse{Contract: DeviceStatusContract}
 	if fn := controlStatusSource.Load(); fn != nil {
 		response.Control = (*fn)()
+	}
+	if fn := lanHostSource.Load(); fn != nil {
+		response.LANHost = (*fn)()
 	}
 
 	// Use errgroup for parallel execution

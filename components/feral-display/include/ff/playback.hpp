@@ -27,6 +27,11 @@ struct Occurrence {
   Json adjustment = Json::object();
   uint64_t display_revision = 1;
   bool autoplay_hold = false;
+  // Identity of `playlist` for reference-form snapshots: the SHA-256 of its
+  // compact JSON and that JSON's length. Set wherever `playlist` is assigned,
+  // so a snapshot never has to hash or serialize the document.
+  std::string playlist_digest = "";
+  size_t playlist_bytes = 0;
 };
 
 // Called only on the host event loop. The renderer consumes desired() and
@@ -37,8 +42,14 @@ class Playback {
   Json command(std::string_view method, const Json& params);
   void import_legacy(const Json& records);
   void system_boot(const std::string& id);
-  Json snapshot() const;
+  // With `references`, each playlist document is replaced by a reference
+  // (digest, id, item count, byte length); see protocol/README.md, version 2.
+  Json snapshot(bool references = false) const;
+  // The held document a reference-form snapshot named by `digest`, or null.
+  Json playlist_for(const std::string& digest) const;
   void tick(int64_t monotonic_ms, int64_t wall_time_ms);
+  // Bytes arrived for a work that has no frame yet; extends its load deadline.
+  void progress(const std::string& occurrence);
   void committed(const std::string& occurrence);
   void frame_ready(const std::string& occurrence);
   void presented(const std::string& occurrence);
@@ -59,9 +70,14 @@ class Playback {
   const std::string& instance() const { return instance_; }
   bool online() const { return online_; }
   bool connectivity_known() const { return connectivity_known_; }
+  bool offline_playback_degraded() const;
   bool thermal_hold() const { return thermal_hold_; }
   bool service_failure() const { return service_failure_; }
   Json overlay() const;
+  // Whether the bundled setup artwork may fill an otherwise empty screen. It
+  // follows the stored setup request, not overlay(): narration that paints no
+  // panel still keeps the artwork on a unit with nothing saved to play.
+  bool setup_active() const;
   const Json& composition() const { return composition_; }
   bool composition_pending() const {
     return presented_ && !composition_.is_null() &&
@@ -95,9 +111,17 @@ class Playback {
   std::optional<Occurrence> selected_, presented_;
   Json overlay_ = nullptr;
   bool online_ = false, connectivity_known_ = false;
+  // Set while online is only assumed because controld never reported.
+  bool connectivity_assumed_ = false;
+  int64_t started_at_ = 0;
   bool thermal_hold_ = false, service_failure_ = false;
   bool eos_pending_ = false;
-  int64_t now_ = 0, selected_at_ = 0, presented_at_ = 0, pause_at_ = 0;
+  int64_t now_ = 0, selected_at_ = 0, progress_at_ = 0, presented_at_ = 0, pause_at_ = 0;
+  // Start of the current slot when it differs from the renderer's own start:
+  // a slot already shown keeps its pacing while connectivity replaces the
+  // renderer, and a slot repeated on the same renderer restarts its pacing.
+  // presented_at_ still tracks the actual renderer.
+  std::optional<int64_t> offline_slot_started_at_;
   bool clock_started_ = false;
   int64_t rejection_until_ = 0;
   uint64_t rejection_generation_ = 0;
@@ -123,12 +147,20 @@ class Playback {
   unsigned recovery_attempt_ = 0;
   int64_t recovery_at_ = 0;
   std::string recovery_error_, recovery_occurrence_;
+  // Digests of the documents inside state_, kept in step with it by persist()
+  // (the only place state_ changes after construction). Empty when the slot
+  // holds no document.
+  struct DocumentIdentity { std::string digest; size_t bytes = 0; };
+  DocumentIdentity playlist_identity_, plan_identity_, schedule_identity_;
+  void index_documents(const Json& next, const Json* previous);
   int prepare_replace(Json& next,const Json& params);
   void clear_recovery();
   void persist(Json next);
   void select(bool recovering = false, bool skipping_failure = false);
+  bool showing(int index) const;
+  bool adopt_presented();
   bool waiting_for_refresh_activation() const;
-  void advance(bool skipping_failure = false);
+  void advance(bool skipping_failure = false, bool source_ended = false);
   void execute_schedule(int64_t wall_time_ms);
   void replace(Json& next, const Json& params);
   bool held_slot_blocked(const Json& playlist, int index, const Json& state) const;

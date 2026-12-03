@@ -270,6 +270,7 @@ const (
 	CMD_CLEAR_PLAYLIST_ITEM_CACHE Type = "clearPlaylistItemCache"
 	CMD_CLEAR_PLAYLIST_CACHE      Type = "clearPlaylistCache"
 	CMD_GET_OFFLINE_CACHE_STATUS  Type = "getOfflineCacheStatus"
+	CMD_CLEAR_DISPLAY_CACHE       Type = "clearDisplayCache"
 	CMD_GET_CONTENT_POLICY        Type = "getContentPolicy"
 	CMD_SET_CONTENT_POLICY        Type = "setContentPolicy"
 
@@ -288,6 +289,14 @@ const (
 	// (mediahealth.HintPusher). Internal: a controller must never install a
 	// skip map, so the router refuses it like resolveRecentlyPlayed.
 	CMD_SET_MEDIA_HEALTH Type = "setMediaHealth"
+
+	// Player status without the full item list (feral-file/feral-file#3597
+	// step 2): controld-owned, never forwarded to the player.
+	// setStatusForm is a sealed controller's per-connection opt-in to the
+	// summary form of player_status and checkStatus; getPlaylistItems pages
+	// the list the summary form leaves out.
+	CMD_SET_STATUS_FORM    Type = "setStatusForm"
+	CMD_GET_PLAYLIST_ITEMS Type = "getPlaylistItems"
 )
 
 func (c Type) DeviceCtlCommand() bool {

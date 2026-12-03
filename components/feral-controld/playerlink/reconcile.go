@@ -19,6 +19,7 @@ type Reconciler struct {
 	steps      []func(context.Context)
 	generation atomic.Uint64
 	hook       func()
+	presented  func()
 }
 
 func (r *Reconciler) RegisterReconciler(_ string, fn func(context.Context)) {
@@ -26,6 +27,17 @@ func (r *Reconciler) RegisterReconciler(_ string, fn func(context.Context)) {
 }
 func (r *Reconciler) Generation() uint64          { return r.generation.Load() }
 func (r *Reconciler) SetGenerationHook(fn func()) { r.hook = fn }
+
+// SetPresentedHook registers fn to run when the work on screen changes within
+// one host instance. It is observe-only (status publishing), deliberately not a
+// reconcile step: steps restore device intent and must stay instance-scoped.
+// Set it before Run; fn runs on the Run goroutine and must not block.
+//
+// Why it exists: status reports the presented work, and the reply to Next
+// arrives before the host has presented the new one. Without this signal a
+// controller keeps showing the outgoing work until the next status tick.
+// A new instance does not fire it; the reconcile steps already cover that.
+func (r *Reconciler) SetPresentedHook(fn func()) { r.presented = fn }
 
 func (r *Reconciler) Run(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
@@ -61,13 +73,24 @@ func (r *Reconciler) Run(ctx context.Context) {
 			}
 		}
 	}()
-	instance := ""
+	instance, presented := "", ""
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case d := <-updates:
-			if d.Snapshot.Validate() != nil || d.Snapshot.Instance == instance {
+			if d.Snapshot.Validate() != nil {
+				continue
+			}
+			was := presented
+			presented = ""
+			if d.Snapshot.Presented != nil {
+				presented = d.Snapshot.Presented.ID
+			}
+			if d.Snapshot.Instance == instance {
+				if presented != was && r.presented != nil {
+					r.presented()
+				}
 				continue
 			}
 			instance = d.Snapshot.Instance

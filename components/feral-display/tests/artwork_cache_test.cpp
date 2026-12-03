@@ -1,4 +1,5 @@
 #include "ff/artwork_cache.hpp"
+#include "ff/cache_path.hpp"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -146,6 +147,39 @@ int main(int argc, char** argv) {
     cache.maintain({{"maxAgeDays", 29}, {"maxBytes", 1024}});
     wait_for([&] { return !fs::exists(root / "media" / key); });
     check(!fs::exists(root / "media/.partial"), "abandoned partial");
+    const auto web = "http://fixture.test/browser";
+    auto old_browser = root / ff::cache_entry(ff::ArtworkCache::browser_key(web, false));
+    fs::create_directory(old_browser);
+    std::ofstream(old_browser / "page") << "active page";
+    int browser = open(old_browser.c_str(), O_RDONLY | O_DIRECTORY);
+    check(browser >= 0 && !flock(browser, LOCK_EX), "old browser lease");
+    fs::create_directory(home / ".cache/offline-artworks");
+    std::ofstream(home / ".cache/offline-artworks/kept") << "saved work";
+    auto old_media = play("valid-again");
+    cache.clear();
+    auto new_browser = root / ff::cache_entry(ff::ArtworkCache::browser_key(web, false));
+    check(new_browser != old_browser && !fs::exists(new_browser), "new browser misses the old cache");
+    auto new_media = ff::ArtworkCache::media_request("http://fixture.test/valid-again", "test", false);
+    check(new_media && new_media->key != old_media && ff::ArtworkCache::open_media(new_media->key, 30) < 0,
+          "new media misses the old cache");
+    wait_for([&] { return !fs::exists(root / "media" / old_media); });
+    check(fs::exists(old_browser / "page"), "clear preserves the leased browser directory");
+    check(fs::exists(home / ".cache/offline-artworks/kept"), "clear preserves kept artwork");
+    close(browser);
+    cache.maintain({{"maxAgeDays", 28}, {"maxBytes", 1024}});
+    wait_for([&] { return !fs::exists(old_browser); });
+    auto epoch_media = play("next-epoch");
+    auto epoch_file = root / ff::cache_entry(epoch_media).parent_path() / "media" /
+                      ff::cache_entry(epoch_media).filename();
+    check(fs::exists(epoch_file), "new cache supports warm media");
+    cache.clear();
+    wait_for([&] { return !fs::exists(epoch_file); });
+    std::ofstream(root / "current") << "damaged marker";
+    check(ff::ArtworkCache::browser_key(web, false).empty(), "damaged marker disables browser cache");
+    check(!ff::ArtworkCache::media_request("http://fixture.test/valid-again", "test", false),
+          "damaged marker disables media cache");
+    cache.clear();
+    check(!ff::ArtworkCache::browser_key(web, false).empty(), "clear repairs marker");
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     result = 1;

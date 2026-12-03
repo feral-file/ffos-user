@@ -143,9 +143,10 @@ func TestCPPHostRestart(t *testing.T) {
 	stop()
 	launchCPPHost(t, directory)
 	// The first read may discover the closed stream. Reconcile with a fresh read.
-	after, err := client.Snapshot(ctx)
+	// The playlist content is checked, so read with documents filled in.
+	after, err := client.SnapshotWithPlaylists(ctx)
 	if err != nil {
-		after, err = client.Snapshot(ctx)
+		after, err = client.SnapshotWithPlaylists(ctx)
 	}
 	if err != nil || after.Instance == before.Instance || !bytes.Contains(after.Playlist, []byte("https://example.org/restart")) {
 		t.Fatalf("restart lost the playlist or session: %v, %+v", err, after)
@@ -337,7 +338,7 @@ func TestWatchRejectsInconsistentHostState(t *testing.T) {
 		event   *notification
 		want    string
 	}{
-		{"version mismatch", Hello{Version: 2}, good, 4, nil, "negotiation mismatch"},
+		{"version mismatch", Hello{Version: 3}, good, 4, nil, "negotiation mismatch"},
 		{"initial identity", Hello{Version: 1, Instance: "host", Snapshot: good}, Snapshot{}, 4, nil, "invalid host identity"},
 		{"subscribe cursor", Hello{Version: 1, Instance: "host", Snapshot: good}, good, 3, nil, "initial cursor mismatch"},
 		{"repeated event", Hello{Version: 1, Instance: "host", Snapshot: good}, good, 4, &notification{Version: 1, Event: "state", Previous: 4, Cursor: 4, Snapshot: good}, "event identity/cursor mismatch"},
@@ -377,7 +378,7 @@ func TestWatchRejectsInconsistentHostState(t *testing.T) {
 			deliveries := 0
 			err = client.Watch(t.Context(), func(d SnapshotDelivery) { deliveries++; require.True(t, d.Initial) })
 			require.ErrorContains(t, err, tc.want)
-			if tc.hello.Version == Version && tc.initial.Validate() == nil && tc.initial.Revision == tc.cursor {
+			if negotiable(tc.hello.Version) && tc.initial.Validate() == nil && tc.initial.Revision == tc.cursor {
 				require.Equal(t, 1, deliveries)
 			} else {
 				require.Zero(t, deliveries)
@@ -432,7 +433,7 @@ func TestCommandClientRejectsInvalidHostReplies(t *testing.T) {
 		reply  any
 		want   string
 	}{
-		{"wrong handshake version", Hello{Version: 2}, "state.get", nil, nil, nil, "inconsistent negotiation"},
+		{"wrong handshake version", Hello{Version: 3, Instance: "host", Snapshot: Snapshot{Instance: "host", Generation: 3}}, "state.get", nil, nil, nil, "inconsistent negotiation"},
 		{"capsule unavailable", good, "playback.replace", nil, &Preconditions{RequiredCapability: "offlineCapsule.v1"}, nil, "unsupported"},
 		{"setup overlay unavailable", good, "overlay.set", map[string]any{"owner": "setup"}, nil, nil, "unsupported"},
 		{"host switched", good, "state.get", nil, nil, map[string]any{"instance": "other"}, "identity changed"},

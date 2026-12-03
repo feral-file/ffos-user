@@ -42,7 +42,6 @@ PROBES = {
         "destroy": "ff::Presentation::destroy(",
         "draw": "ff::Presentation::draw(",
         "swap": "ff::Presentation::swap(",
-        "overlay_init": "ff::CageOverlay::CageOverlay(",
     },
     Path("/usr/lib/libGLESv2.so.2"): {"finish": "glFinish"},
     Path("/usr/lib/libSDL2-2.0.so.0"): {"sdl_swap": "SDL_GL_SwapWindow"},
@@ -230,7 +229,7 @@ def main():
                      presented=(presented.get("item") or {}).get("title"), stage=selected.get("stage"),
                      occurrence=selected.get("id"), error=selected.get("error"), renderer=state.get("renderer"),
                      path=media.get("presentationPath"), browser_pid=media.get("browserPid"),
-                     exported=media.get("exportedFrames"), direct_frames=media.get("presentedFrames"),
+                     exported=media.get("exportedFrames"),
                      media_occurrence=media.get("occurrence"), media_at_ms=media.get("sampledAtMs"),
                      instance=state.get("instance"))
                 if scoped and item.get("id") in (ARRELS, GAZERS) and trace.pid is None:

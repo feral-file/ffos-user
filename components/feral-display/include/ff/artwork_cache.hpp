@@ -17,7 +17,8 @@ struct ArtworkRoute {
 };
 ArtworkRoute artwork_route(const Json& sources, const Json& item, const std::string& url, bool browser = false);
 
-std::string gateway_document_url(const std::string& source, const std::string& routed);
+std::string gateway_document_url(const std::string& source);
+std::string display_mode_url(const std::string& url, bool fill);
 
 class ArtworkCache {
  public:
@@ -30,6 +31,7 @@ class ArtworkCache {
   ArtworkCache(const ArtworkCache&) = delete;
   ArtworkCache& operator=(const ArtworkCache&) = delete;
   void maintain(const Json& policy);
+  void clear();
   void warm(const std::string& owner, const Media& media);
   void stop_warming();
   void retire(const std::string& owner);

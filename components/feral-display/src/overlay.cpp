@@ -83,45 +83,27 @@ OverlayPanel overlay_panel(const Json& p) {
   } else if (state == "softap_qr") {
     const auto ssid = f.value("ssid", ""), password = f.value("password", "");
     const auto url = trim(f.value("portal_url", ""));
-    if (f.value("client_attached", false) && http_url(url)) {
-      lines = {{title, "Finish setup on your phone"}};
-      panel.qr = url;
-      panel.after_qr = {{compact, "Nothing opened? Scan the code, or mobile data/VPN off → " + bold(url) +
-          "\nWi-Fi " + bold(ssid) + (password.empty() ? "" : " · Password " + bold(password)) + " · Keep connected"}};
-    } else {
-      lines = {{title, "Scan the QR code, then follow your phone's prompt to connect"}};
-      if (!reason.empty()) lines.push_back({compact, reason});
-      panel.qr = "WIFI:T:" + std::string(password.empty() ? "nopass" : "WPA") + ";S:" + wifi_escape(ssid) + ";";
-      if (!password.empty()) panel.qr += "P:" + wifi_escape(password) + ";";
-      panel.qr += ";";
-      panel.after_qr = {{compact, "After you join, wait about 10 seconds: if this code changes, scan it again"
-          "\nNothing opened? Wi-Fi Settings → " + bold(ssid) + "\n" +
-          (password.empty() ? "" : "Password " + bold(password) + " · ") + "Keep connected" +
-          (url.empty() ? "" : "\nStill stuck? Mobile data/VPN off → " + bold(url))}};
-    }
+    // One join panel, as on the 3.1.0 player: a phone attaching to the
+    // hotspot (`client_attached`) does not change it. The fallback lines
+    // already carry a phone that got no prompt to the setup page.
+    lines = {{title, "Scan the QR code, then follow your phone's prompt to connect"}};
+    if (!reason.empty()) lines.push_back({compact, reason});
+    panel.qr = "WIFI:T:" + std::string(password.empty() ? "nopass" : "WPA") + ";S:" + wifi_escape(ssid) + ";";
+    if (!password.empty()) panel.qr += "P:" + wifi_escape(password) + ";";
+    panel.qr += ";";
+    panel.after_qr = {{compact, "Nothing opened? Wi-Fi Settings → " + bold(ssid) + "\n" +
+        (password.empty() ? "" : "Password " + bold(password) + " · ") + "Keep connected" +
+        (url.empty() ? "" : "\nStill stuck? Mobile data/VPN off → " + bold(url))}};
   } else if (state == "claim_qr") {
-    const auto name = trim(f.value("device_name", ""));
+    // The code is the only way to set up the first owner, from any network:
+    // this panel must not ask the phone to join the device's Wi-Fi.
     panel.qr = f.value("url", "");
     lines = {{title, "Pair with the Feral File app"},
-             {subtitle, "Connect your phone to the same Wi-Fi as this Art Computer."},
-             {step, "Then open the app and look for " + (name.empty() ? "this Art Computer" : bold(name)) +
-                    (panel.qr.empty() ? "." : ", or scan this code.")}};
+             {step, "Scan this code with your phone's camera or the Feral File app."}};
     if (!panel.qr.empty())
       panel.after_qr = {{note, "Keep this code private: it can be used to pair with this Art Computer."}};
-  } else if (state == "scanning") {
-    lines = {{title, "Looking for Wi-Fi networks"}, {subtitle, "The setup screen will appear in a moment."}};
   } else if (state == "joining") {
     lines = {{title, "Connecting to Wi-Fi"}};
-  } else if (state == "finalizing") {
-    lines = {{title, "Wi-Fi connected"}, {subtitle, "Getting your Art Computer ready. This can take a minute."}};
-  } else if (state == "connecting") {
-    lines = {{title, "Connecting to the network"}};
-    if (!reason.empty()) lines.push_back({subtitle, reason});
-  } else if (state == "join_failed") {
-    lines = {{title, "Couldn't connect to Wi-Fi"}, {subtitle, reason.empty() ? "Please try again." : reason}};
-  } else if (state == "setup_error") {
-    lines = {{title, "Setup needs attention"},
-             {subtitle, reason.empty() ? "The Art Computer ran into a problem with setup mode. It will keep trying automatically." : reason}};
   } else if (state == "updating" || state == "factory_reset") {
     lines = {{title, state == "updating" ? "Updating software" : "Resetting to factory settings"}};
     if (state == "updating" && f.contains("progress")) {
@@ -130,6 +112,10 @@ OverlayPanel overlay_panel(const Json& p) {
     }
     lines.push_back({subtitle, "Don't unplug it."});
   }
+  // scanning, connecting, finalizing, join_failed and setup_error are
+  // narration only and paint nothing, as on the 3.1.0 player: a screen stays
+  // only when the person has to do something or has to not do something
+  // (feral-file#3635). They are still admitted so controld can send them.
   return panel;
 }
 }

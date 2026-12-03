@@ -5,6 +5,7 @@ How the Art Computer names a work (feral-file#3615; settled by Sean and Casey on
 ## When it shows
 
 - A title card covers the screen in full black for 10 seconds when a playlist starts and again every hour, over whatever work is on. One work may run all day, so the card does not wait for a change of work.
+- The card fades in over the first 900 ms of that time and fades out over 900 ms after it, on the CSS `ease` curve, as on ff-player 3.1.0. A card that is covered or switched off mid-fade leaves from the opacity it had.
 - The first card of a playlist stays until the work behind it is on screen, for at most 15 more seconds. An hourly card names the work that is on screen, not one still loading.
 - Changing work or sending the same playlist again keeps the hourly clock.
 - The owner's label setting governs: with the label Off, no title card shows.
@@ -27,4 +28,4 @@ Sean and Casey’s selected title-card design uses the authored playlist note as
 
 A work's year is not a DP-1 field. A title shows a year only when the title carries it.
 
-Code: `render_title_card` and `TitleCardClock` in `src/device_ui.cpp`; checks in `tests/device_ui_test.cpp`.
+Code: `render_title_card` and `TitleCardClock` in `src/device_ui.cpp`, `title_card_opacity` in `include/ff/device_ui.hpp`; checks in `tests/device_ui_test.cpp` and `tests/overlay_test.cpp`.

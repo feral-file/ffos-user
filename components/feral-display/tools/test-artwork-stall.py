@@ -3,8 +3,8 @@
 
   python3 tools/test-artwork-stall.py /usr/lib/feral-display/feral-display --display wayland-test
 
-Uses a private host, socket, state and inline artwork. Run once per presentation
-path. Requires pidfds and visibility of the test host's own sandbox descendants.
+Uses a private host, socket, state and inline artwork. Requires pidfds and
+visibility of the test host's own sandbox descendants.
 """
 import argparse
 import base64
@@ -102,7 +102,7 @@ def resume_and_close(fd):
         os.close(fd)
 
 
-def check(host, endpoint, direct):
+def check(host, endpoint):
     deadline = time.monotonic() + 90
     last_error = None
     while True:
@@ -119,22 +119,20 @@ def check(host, endpoint, direct):
     call(endpoint, "connectivity.set", {"online": False})
     items = []
     for name, color in [("stalls", "blue"), ("successor", "green")]:
-        # A direct -> composited fallback retains the occurrence ID and can
-        # export about:blank frames. Identify a load from this document in the
-        # new browser before suspending it.
+        # A browser exports about:blank frames before its document loads.
+        # Identify a load from this document before suspending it.
         html = (f"<body style='background:{color}'>{name}</body>"
                 "<script>onload=()=>requestAnimationFrame(()=>history.replaceState(null,'','#ready'))</script>").encode()
         items.append({"id": name, "title": name, "duration": 0,
                       "source": "data:text/html;base64," + base64.b64encode(html).decode(),
-                      "display": {"margin": 0 if direct else 32}})
+                      "display": {"margin": 32}})
     receipt = call(endpoint, "playback.replace", {"playlist": {"items": items}})
     paused_workers = set()
     nested_attempts = {}
-    direct_occurrences = set()
     failures = set()
     waiting = None
-    # Allow direct -> composited fallback and a five-second health cycle on
-    # each of four bounded attempts. Every probe has its own three-second SLA.
+    # Allow a five-second health cycle on each of four bounded attempts. Every
+    # probe has its own three-second SLA.
     deadline = time.monotonic() + 180
     with ExitStack() as stopped:
         while time.monotonic() < deadline:
@@ -149,37 +147,30 @@ def check(host, endpoint, direct):
             if recovery["failedOccurrence"] and "layout health probe" in recovery["lastError"]:
                 failures.add(recovery["failedOccurrence"])
             if waiting is not None:
-                occurrence, previous_pid, path, since = waiting
+                occurrence, previous_pid, since = waiting
                 # Worst case: one cadence before enqueue, one reply deadline,
                 # then the one-second media sample and socket/scheduling jitter.
                 if time.monotonic() - since > 15:
-                    raise AssertionError(f"{path} did not recover within 15s of pausing {previous_pid}")
-                if (selected.get("id") != occurrence or occurrence in failures or
-                        (path == "cage" and media.get("presentationPath") == "composited"
-                         and media.get("browserPid") != previous_pid)):
+                    raise AssertionError(f"No recovery within 15s of pausing {previous_pid}")
+                if selected.get("id") != occurrence or occurrence in failures:
                     waiting = None
             if visible.get("item", {}).get("id") == "successor":
                 # The final failure can advance the index before the next
                 # socket poll. The first three errors survive into each retry.
                 if (set(nested_attempts.values()) != {0, 1, 2, 3} or len(nested_attempts) != 4
-                        or any(k not in failures for k, v in nested_attempts.items() if v < 3)
-                        or (direct and receipt["occurrence"] not in direct_occurrences)
-                        or (not direct and direct_occurrences)):
-                    raise AssertionError(f"Unexpected recovery: {failures}, {nested_attempts}, {direct_occurrences}")
+                        or any(k not in failures for k, v in nested_attempts.items() if v < 3)):
+                    raise AssertionError(f"Unexpected recovery: {failures}, {nested_attempts}")
                 return
             pid = media.get("browserPid")
             if (selected.get("id") and selected["id"] == visible.get("id")
                     and selected["item"].get("id") == "stalls" and pid and pid not in paused_workers
                     and media.get("occurrence") == selected["id"]
                     and media.get("documentUrl") == selected["item"]["source"] + "#ready"
-                    and (media.get("presentedFrames") or media.get("exportedFrames"))):
+                    and media.get("exportedFrames")):
                 paused_workers.add(pid)
                 pause_renderers(host.pid, pid, stopped)
-                waiting = (selected["id"], pid, media["presentationPath"], time.monotonic())
-                if media["presentationPath"] == "cage":
-                    direct_occurrences.add(selected["id"])
-                else:
-                    nested_attempts[selected["id"]] = recovery["attempt"]
+                waiting = (selected["id"], pid, time.monotonic())
+                nested_attempts[selected["id"]] = recovery["attempt"]
             time.sleep(.1)
     raise AssertionError(f"No successor after layout failures {failures}, attempts {nested_attempts}")
 
@@ -188,7 +179,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--display", required=True, help="disposable Cage display")
-    parser.add_argument("--path", choices=("composited", "cage"), default="composited")
     args = parser.parse_args()
     with TemporaryDirectory(prefix="ff-stall-") as tmp:
         root = Path(tmp)
@@ -198,8 +188,8 @@ def main():
         host = subprocess.Popen([args.binary.resolve(), f"--state-dir={root / 'state'}",
                                  f"--socket={endpoint}"], env=env)
         try:
-            check(host, endpoint, args.path == "cage")
-            print(f"{args.path}: timely host health replies through repeated artwork stalls and skip")
+            check(host, endpoint)
+            print("timely host health replies through repeated artwork stalls and skip")
         finally:
             host.terminate()
             try:

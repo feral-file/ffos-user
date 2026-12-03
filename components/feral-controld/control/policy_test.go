@@ -79,6 +79,16 @@ func TestPolicy(t *testing.T) {
 	}
 }
 
+func TestClearDisplayCacheRejectsPlaintextOnEveryRoute(t *testing.T) {
+	for _, state := range []State{StateLegacy, StateEnrolled, StateLocked} {
+		for _, route := range []Route{RouteLAN, RouteRelayer, RouteRelayV2} {
+			if got := Policy(state, true, route, "clearDisplayCache", nil); got.Allow {
+				t.Errorf("plaintext clearDisplayCache allowed in %v on %v", state, route)
+			}
+		}
+	}
+}
+
 // §7.2 v2 column: one plaintext request is admitted on relay v2, by exact
 // shape and only while the device has no owner.
 func TestPolicyRelayV2ShowCode(t *testing.T) {
@@ -158,6 +168,15 @@ func TestIsPlayCastShape(t *testing.T) {
 		`{"intent":{"action":"now_display"},"dp1_call":null}`:             false,
 		`{"intent":{"action":"now_display"},"dp1_call":{},"dp1_call":{}}`: false,
 		`{"intent":{"action":"now_display"}}`:                             false,
+		// The compressed form (feral-file#3597): exactly dp1_call_gz, a
+		// non-empty string, in place of dp1_call.
+		`{"intent":{"action":"now_display"},"dp1_call_gz":"H4sI"}`:               true,
+		`{"intent":{"action":"now_display"},"dp1_call_gz":""}`:                   false,
+		`{"intent":{"action":"now_display"},"dp1_call_gz":{}}`:                   false,
+		`{"intent":{"action":"now_display"},"dp1_call_gz":null}`:                 false,
+		`{"intent":{"action":"now_display"},"dp1_call_gz":"H4sI","x":1}`:         false,
+		`{"intent":{"action":"now_display"},"dp1_call_gz":"H4sI","dp1_call":{}}`: false,
+		`{"intent":{"action":"queue"},"dp1_call_gz":"H4sI"}`:                     false,
 	} {
 		if got := isPlayCastShape(json.RawMessage(raw)); got != want {
 			t.Errorf("isPlayCastShape(%s) = %v", raw, got)

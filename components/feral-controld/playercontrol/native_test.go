@@ -18,15 +18,16 @@ type fakePlayer struct {
 	fence  *playerlink.Preconditions
 	err    error
 	calls  int
-	// Selected playback intent reported by Snapshot.
-	playlist json.RawMessage
-	waiting  *playerlink.WaitingSource
-	schedule json.RawMessage
+	// Selected playlist reported by Snapshot, in either protocol form.
+	playlist    json.RawMessage
+	playlistRef *playerlink.PlaylistRef
+	waiting     *playerlink.WaitingSource
+	schedule    json.RawMessage
 }
 
 func (f *fakePlayer) Snapshot(context.Context) (playerlink.Snapshot, error) {
 	return playerlink.Snapshot{Instance: "new-runtime", Generation: 7, Revision: 9, Host: "responsive",
-		Playlist: f.playlist, WaitingSource: f.waiting, Schedule: f.schedule}, nil
+		Playlist: f.playlist, PlaylistRef: f.playlistRef, WaitingSource: f.waiting, Schedule: f.schedule}, nil
 }
 func (f *fakePlayer) Call(_ context.Context, method string, params, result any, fence *playerlink.Preconditions) error {
 	f.calls++
@@ -70,6 +71,40 @@ func TestRefreshKeepsPreResolutionFenceAndNeverRetries(t *testing.T) {
 	body, _ = json.Marshal(reply)
 	require.Contains(t, string(body), "outcome_unknown")
 	require.Equal(t, 2, f.calls)
+}
+
+// A phone reads a display reply's error key: absent means "FF1 couldn't
+// display this playlist", "contentBlocked" names the policy, and any other
+// text means "Couldn't reach FF1, try again". Only the host's verdict on the
+// document may take the first two shapes.
+func TestDisplayReplyShapeTellsRefusalFromTransportFailure(t *testing.T) {
+	sleep := commands.Command{Type: commands.CMD_SET_SLEEP_MODE, Arguments: map[string]any{"sleepMode": true}}
+	for _, tc := range []struct {
+		name    string
+		command commands.Command
+		err     error
+		want    map[string]any
+	}{
+		{"host rejects the document", cast(), &playerlink.RemoteError{Code: "playlist_invalid", Message: "Artwork item exceeds 64 KiB"},
+			map[string]any{"ok": false, "code": "playlist_invalid"}},
+		{"policy excludes every work", cast(), &playerlink.RemoteError{Code: "content_blocked", Message: "No item is allowed by the content policy; current playback retained"},
+			map[string]any{"ok": false, "code": "content_blocked", "error": "contentBlocked"}},
+		{"stale fence stays retryable", cast(), &playerlink.RemoteError{Code: "stale_generation", Message: "new cast"},
+			map[string]any{"ok": false, "code": "stale_generation", "error": "new cast"}},
+		{"host unavailable stays retryable", cast(), &playerlink.RemoteError{Code: "unavailable", Message: "Renderer is restarting"},
+			map[string]any{"ok": false, "code": "unavailable", "error": "Renderer is restarting"}},
+		{"transport failure stays retryable", cast(), errors.New("transport lost"),
+			map[string]any{"ok": false, "code": "outcome_unknown", "error": "Native command result is unknown; reconcile status before retrying"}},
+		{"other commands keep the host's explanation", sleep, &playerlink.RemoteError{Code: "playlist_invalid", Message: "not a display request"},
+			map[string]any{"ok": false, "code": "playlist_invalid", "error": "not a display request"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := &Native{Player: &fakePlayer{err: tc.err}}
+			reply, err := n.Send(t.Context(), tc.command)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, reply.(map[string]any)["message"])
+		})
+	}
 }
 func TestDisplayAtCompilesWithoutFilteringAndBootIsAtomic(t *testing.T) {
 	c := cast()
@@ -260,7 +295,8 @@ func TestConditionalFallbackRefusedOverSelectedPlaylist(t *testing.T) {
 		sent   bool
 	}{
 		{"no playlist", &fakePlayer{}, true},
-		{"selected playlist", &fakePlayer{playlist: json.RawMessage(`{"items":[{"source":"https://example.org/cast"}]}`)}, false},
+		{"version 1 document", &fakePlayer{playlist: json.RawMessage(`{"items":[{"source":"https://example.org/cast"}]}`)}, false},
+		{"version 2 reference", &fakePlayer{playlistRef: &playerlink.PlaylistRef{ItemCount: 1}}, false},
 		{"timed cast awaiting activation", &fakePlayer{waiting: &playerlink.WaitingSource{PlaylistURL: "https://example.org/later"}}, false},
 		{"pending scheduled cast", &fakePlayer{schedule: json.RawMessage(`{"atMs":4102444800000}`)}, false},
 		{"no pending schedule", &fakePlayer{schedule: json.RawMessage(`null`)}, true},
@@ -282,7 +318,7 @@ func TestConditionalFallbackRefusedOverSelectedPlaylist(t *testing.T) {
 		})
 	}
 	// An unconditional cast still replaces a selected playlist.
-	f := &fakePlayer{playlist: json.RawMessage(`{"items":[{"source":"https://example.org/cast"}]}`)}
+	f := &fakePlayer{playlistRef: &playerlink.PlaylistRef{ItemCount: 1}}
 	_, err := (&Native{Player: f}).Send(context.Background(), cast())
 	require.NoError(t, err)
 	require.Equal(t, 1, f.calls)

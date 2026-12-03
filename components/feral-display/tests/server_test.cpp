@@ -9,6 +9,9 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <functional>
+#include <thread>
+#include <vector>
 
 namespace {
 void check(bool value,const char* message){if(!value)throw std::runtime_error(message);}
@@ -26,6 +29,24 @@ ff::Json receive_result(int fd) {
   std::string body(size, '\0');
   check(recv(fd, body.data(), size, MSG_WAITALL) == static_cast<ssize_t>(size), "reply body during swap");
   return ff::parse(body).at("result");
+}
+
+// Reads `count` reply frames, calling `pass` between non-blocking reads so
+// the server keeps running in this thread. Gives up after 5,000 passes.
+std::vector<ff::Json> read_frames(int fd, size_t count, const std::function<void()>& pass) {
+  std::vector<ff::Json> frames; std::string data; char chunk[65536];
+  for (int tries = 0; frames.size() < count && tries < 5000; ++tries) {
+    pass();
+    for (;;) { auto n = recv(fd, chunk, sizeof chunk, MSG_DONTWAIT); if (n <= 0) break; data.append(chunk, static_cast<size_t>(n)); }
+    while (data.size() >= 4) {
+      const size_t size = (static_cast<unsigned char>(data[0]) << 24) | (static_cast<unsigned char>(data[1]) << 16) |
+                          (static_cast<unsigned char>(data[2]) << 8) | static_cast<unsigned char>(data[3]);
+      if (data.size() < size + 4) break;
+      frames.push_back(ff::parse(std::string_view(data).substr(4, size))); data.erase(0, size + 4);
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+  return frames;
 }
 
 void send_request(int fd, const ff::Json& request) {
@@ -167,6 +188,70 @@ int main(int argc,char** argv){
     int large=connect_to(path);server.poll();const char oversized[]={0x7f,0,0,0};
     check(send(large,oversized,sizeof oversized,0)==4,"oversized header send");server.poll();
     check(recv(large,buffer,sizeof buffer,MSG_DONTWAIT)==0,"oversized header closes before allocation");close(large);
+    {
+      // A frame already in the socket is read in one pass, not 16 KiB per
+      // pass (feral-file#3597 step 3: intake was about 1 MB/s on a 60 Hz loop).
+      // The request is refused after a full parse, so nothing changes.
+      int bulk=connect_to(path);server.poll();
+      int room=1<<20;setsockopt(bulk,SOL_SOCKET,SO_SNDBUF,&room,sizeof room);
+      ff::Json padded={{"v",1},{"id","bulk"},{"method","state.get"},{"params",ff::Json::object()},{"pad",std::string(96*1024,'x')}};
+      auto wire=ff::frame(padded);
+      check(send(bulk,wire.data(),wire.size(),MSG_DONTWAIT)==static_cast<ssize_t>(wire.size()),"bulk frame fits the socket buffer");
+      server.poll();
+      check(recv(bulk,buffer,sizeof buffer,MSG_DONTWAIT)>4,"a buffered 96 KiB frame is read and answered in one pass");
+      close(bulk);server.poll();
+    }
+    {
+      // Requests followed at once by the peer's shutdown still run and are
+      // answered: draining reads them and the shutdown in one pass. Twelve,
+      // so some are left past the eight handled per pass.
+      int closing=connect_to(path);server.poll();
+      // Each is refused before negotiation with a small reply, so all eight
+      // replies of a pass leave in that pass and only the pending requests
+      // keep the connection open.
+      auto small=ff::frame({{"v",1},{"id","s"},{"method","state.get"},{"params",ff::Json::object()},{"deadlineMs",ff::wall_ms()+5000}});
+      std::string burst;for(int i=0;i<12;++i)burst+=small;
+      check(send(closing,burst.data(),burst.size(),0)==static_cast<ssize_t>(burst.size()),"send before shutdown");
+      check(shutdown(closing,SHUT_WR)==0,"half-close");
+      server.poll();
+      auto reply=read_frames(closing,12,[&]{server.poll();});
+      check(reply.size()==12,"every request sent before shutdown is answered, past the per-pass limit");
+      server.poll();check(recv(closing,buffer,sizeof buffer,MSG_DONTWAIT)==0,"the host closes after answering");
+      close(closing);
+    }
+    {
+      // Back-pressure, not disconnect: while a frame waits for the frame
+      // phase, the peer keeps sending past one maximum frame. The host stops
+      // reading at a full input buffer, and every request is answered once
+      // the frame loop resumes.
+      int flood=connect_to(path);server.poll();
+      constexpr int count=80;
+      std::thread writer([&]{
+        auto held=ff::frame({{"v",1},{"id","held"},{"method","media.seek"},{"params",ff::Json::object()}});
+        if(send(flood,held.data(),held.size(),0)!=static_cast<ssize_t>(held.size()))std::cerr<<"flood: short send of held frame\n";
+        auto filler=ff::frame({{"v",1},{"id","f"},{"method","state.get"},{"params",ff::Json::object()},{"pad",std::string(64*1024,'x')}});
+        for(int i=0;i<count;++i)if(send(flood,filler.data(),filler.size(),0)!=static_cast<ssize_t>(filler.size()))std::cerr<<"flood: short send "<<i<<"\n";
+      });
+      for(int pass=0;pass<200;++pass){server.poll(ff::Server::Phase::swap);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+      check(recv(flood,buffer,1,MSG_DONTWAIT|MSG_PEEK)<0&&errno==EAGAIN,"a peer past one frame of input is held, not closed");
+      auto replies=read_frames(flood,count+1,[&]{server.poll();});
+      writer.join();
+      check(replies.size()==count+1,"every pipelined request is answered after back-pressure");
+      close(flood);server.poll();
+    }
+    {
+      // A reply larger than the socket buffer is written across passes and
+      // arrives whole (the write loop's partial sends and EAGAIN).
+      ff::Json items=ff::Json::array();
+      for(int i=0;i<900;++i)items.push_back({{"id","w"+std::to_string(i)},{"source","https://example.org/"+std::string(900,'w')+std::to_string(i)}});
+      playback.command("playback.replace",{{"playlist",{{"items",items}}}});
+      int large_reply=connect_to(path);server.poll();
+      auto hi=ff::frame({{"v",1},{"id","h"},{"method","hello"},{"params",{{"client","write-test"},{"versions",{1}}}}});
+      check(send(large_reply,hi.data(),hi.size(),0)==static_cast<ssize_t>(hi.size()),"send hello for a large reply");
+      auto replies=read_frames(large_reply,1,[&]{server.poll();});
+      check(replies.size()==1&&replies[0]["result"]["snapshot"]["playlist"]["items"].size()==900,"a large reply arrives whole");
+      close(large_reply);server.poll();
+    }
     check_slow_swap(server,playback,path);
     std::filesystem::remove_all(directory);std::cout<<"socket framing, deadlines and slow presentation checks passed\n";
   }catch(const std::exception& error){std::filesystem::remove_all(directory);std::cerr<<error.what()<<'\n';return 1;}

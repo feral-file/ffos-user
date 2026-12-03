@@ -83,6 +83,20 @@ int main(){
                               {"castInfo",{{"playlist",playlist()},{"index",1}}}});
       check(bad_boot.desired() && bad_boot.desired()->index==1 && bad_boot.state()["boot"].is_null(),
             "An invalid boot playlist is dropped and the saved cast still imports");
+      // A saved setting the native validators reject must not fail the hop
+      // either, and it must not take the valid settings down with it.
+      const auto settings_db=(directory/"migrate-invalid-settings.sqlite").string();
+      ff::Store settings_store(settings_db); ff::Playback bad_settings(settings_store);
+      bad_settings.import_legacy({{"contentPolicy",nullptr},{"boot_playlist",nullptr},
+                                  {"castInfo",{{"playlist",playlist()},{"index",1}}},
+                                  {"displaySettings",{{"scaling","fitToScreen"},{"framing","fill"},{"tombstone",nullptr}}},
+                                  {"defaultItemDuration",-5}});
+      const auto& kept=bad_settings.state()["settings"];
+      check(kept["framing"]=="fill","A valid setting imports next to rejected ones");
+      const auto defaults=ff::initial_state()["settings"];
+      check(kept["scaling"]==defaults["scaling"] && kept["tombstone"]==defaults["tombstone"] &&
+            kept["durationSeconds"]==defaults["durationSeconds"],"Rejected settings keep their native defaults");
+      check(bad_settings.desired() && bad_settings.desired()->index==1,"Rejected settings do not stop the cast import");
     }
     {
       ff::Store store(path);ff::Playback p(store);p.tick(1000,1000);
@@ -140,7 +154,8 @@ int main(){
       p.command("policy.set",permissive);
       p.command("playback.replace",{{"playlist",playlist("mature")},{"context","curated"}});
       id=p.desired()->id;p.committed(id);p.presented(id);
-      p.command("playback.replace",{{"playlist",playlist()},{"context","personal"}});
+      auto personal=playlist();personal["items"][0]["id"]="personal-work";
+      p.command("playback.replace",{{"playlist",personal},{"context","personal"}});
       check(p.visible()->id==id,"Test requires outgoing curated frame during incoming personal load");
       auto incoming=p.desired()->id;p.command("policy.set",restrictive);
       check(!p.visible()&&p.desired()->id==incoming,"Policy must retire blocked outgoing frame using its own context");
@@ -212,8 +227,7 @@ int main(){
       ff::Store store(path + ff::uuid()); ff::Playback p(store);
       p.tick(1, 1000);
       auto source = playlist();
-      source["items"][0]["display"] = {{"autoplay",autoplay}};
-      source["items"][1]["display"] = {{"autoplay",!autoplay}};
+      p.command("artworkPermissions.set", {{"autoplay",autoplay}});
       p.command("playback.replace", {{"playlist",source}});
       const auto visible = p.desired()->id; p.committed(visible); p.presented(visible);
       if (resumed) p.command("playback.pause", {{"paused",false}});

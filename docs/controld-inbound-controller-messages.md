@@ -413,6 +413,15 @@ the capability signal: a controller offers renaming when the key exists and
 withholds the affordance when it does not. An empty value means "unnamed, show
 the serial", never "this frame cannot be renamed".
 
+`lanHost` (feral-file/feral-file#3597) is the device's LAN IPv4 literal: the
+source address of its default route, present only when that is a private or
+link-local address — the same value as the claim QR's host field. It rides
+both this reply and the pushed `device_status`, so a changed address reaches
+a phone within one status poll. A controller may remember it to reach the hub
+when mDNS is blocked, but it is a hint, never identity: a controller marks the
+address usable only after a sealed reply from it verifies under the device's
+pinned key, and probes it only from a matching private subnet.
+
 `contract` is always `"2"` on this firmware (equal to the hub's
 `/api/v2/status` contract — one firmware gate, two transports): it lets the
 app identify a v2 frame over the relayer when mDNS is unavailable. Its
@@ -827,10 +836,27 @@ displayed and re-syncs replay scope to that, since the kiosk never
 actually switched away from it. This revert is itself best-effort and
 does not change the error/response shape below in any way.
 
+**Compressed inline document (`dp1_call_gz`, feral-file/feral-file#3597).**
+A sealed (`ff1Envelope`) request may carry `dp1_call_gz` — standard base64 of
+the gzip of the exact document JSON — in place of `dp1_call`, on firmware
+whose status `control.features` (or, for a display grant, `getDeviceStatus`
+`features`) lists `dp1_call_gz`. controld inflates it once, right after the
+tier check and before any reader (`commandrouter/inline_gz.go`), into the
+same `dp1_call` the caller could have sent: the schema gate, the signature
+verdict and the arguments forwarded to the player are identical, and the
+player never sees `dp1_call_gz`. The inflated document is capped at
+2,359,296 bytes (`dp1.MaxInflatedInlineBytes`). Wire rules and the sender's
+downgrade are in [`ff1-control-v1.md`](ff1-control-v1.md) §10. The same
+applies to `downloadPlaylist` and `downloadPlaylistItem`.
+
 Current error cases:
 
-- Missing both `playlistUrl` and `dp1_call`: command failure with
-  `unknown payload type`.
+- Missing both `playlistUrl` and `dp1_call` (and no `dp1_call_gz`): command
+  failure with `unknown payload type`.
+- `dp1_call_gz` refused: on a plaintext request, together with `dp1_call`,
+  or not a string that inflates (within the cap) to a JSON object. Command
+  failure naming `invalid dp1_call_gz`; on `downloadPlaylist` /
+  `downloadPlaylistItem` an `invalid_request` body instead.
 - `playlistUrl` is not a non-empty string.
 - DP1 URL fetch or processing fails, and no cached fallback exists for
   that URL (never downloaded, offline caching disabled, or since
@@ -931,6 +957,16 @@ Current error cases:
   error.
 
 Current relayer error response: none standardized; command failure is logged.
+
+### clearDisplayCache
+
+Send a signed `ff1Envelope` as an enrolled Owner with command
+`clearDisplayCache` and an empty request object. An applied response contains
+`message.ok: true` and `message.outcome: "applied"`.
+
+The display uses a fresh HTTP and media cache for subsequent artwork loads.
+An already-running renderer can keep data it has loaded. The display reclaims
+retired data after renderers release it. Saved offline artwork stays available.
 
 ### sendKeyboardEvent
 
@@ -3652,6 +3688,77 @@ refresh is left unprojected, rather than reclassified as `curated`. Guessing
 player reads it only beside `refresh:true`, so the daemon sends the two together
 on every retirement, including ones whose `intent.action` is `now_display`.
 Controllers do not send it.
+
+## Player Status Form Inbound Messages
+
+feral-file/feral-file#3597 step 2: a controller may receive a small player
+status (a playlist reference and the current item) and read the item list in
+pages. The wire contract, including the members every `player_status` body
+and `checkStatus` reply now carries (`playlistSummary`, `currentItem`,
+`currentItemHealth`), the `itemsDigest` definition and the "cannot fit" rule,
+is `docs/ff1-control-v1.md` §9.1. Both commands are controld-owned (never
+forwarded to the player), controller tier, and advertised by
+`"player_status_summary"` in `control.features`. Implementation:
+`commandrouter/statusform.go`, `statusform/`, and the sealing paths in
+`controlgate`.
+
+Their refusals follow the step 2 design rather than the object-shaped error
+recommended below: `{"ok": false, "error": "<code>", …}` with a string code,
+the shape ff-app implements against.
+
+### setStatusForm
+
+Purpose: opt this controller in (or out) of the summary form of its sealed
+`player_status` copies and its `checkStatus` replies.
+
+Request: exactly `{"playerStatus": "summary" | "full"}`, in a sealed request.
+
+```json
+{ "ok": true, "playerStatus": "summary", "ttlSeconds": 3600 }
+```
+
+The opt-in is held in memory for the sending `ctl` only, lapses after
+`ttlSeconds` unless renewed and on a daemon restart, and `"full"` cancels it.
+It changes nothing for other controllers or for plaintext copies.
+
+Error cases: `invalid_request`, `sealed_request_required` (plaintext has no
+controller to apply it to), `unavailable` (control protocol off). Each also
+carries a human-readable `message`.
+
+### getPlaylistItems
+
+Purpose: read the list the summary form leaves out, one page at a time,
+for the list identified by `itemsDigest`.
+
+Request: `{"itemsDigest": "<43 chars>", "offset"?: int ≥ 0, "limit"?: int,
+"form"?: "items" | "ids"}`. `limit` is 1–100 for `items` (the default form)
+and 1–5000 for `ids`, defaulting to the maximum. Anything else is
+`invalid_request`: the argument space stays bounded because the storm gate
+dedupes this query tier command on type + arguments.
+
+```json
+{ "ok": true, "itemsDigest": "…", "itemIdsDigest": "…", "itemCount": 1728,
+  "offset": 0, "items": [ … ], "mediaHealth": [ … ], "healthRevision": 17 }
+```
+
+`items` entries have `source` blanked, like `player_status`; a page holds at
+most 256 KiB of items but always at least one, so continue from
+`offset + items.length`. An `offset` past the end returns an empty page
+with `offset` clamped to `itemCount`. `mediaHealth` is index-aligned with
+`items` and is omitted when the device has no verdicts (and on an empty
+page). `form: "ids"` returns `"ids"` instead (`null` for an item without an
+id) and no health.
+
+Neither command is served while a factory reset is staged (unlike
+`getMediaHealth`): the screen then shows the reset narration, not a
+playlist.
+
+A digest that is not the current list's is
+`{"ok": false, "error": "stale_playlist", "itemsDigest": "<current>", "itemIdsDigest": "<current>", "itemCount": n}`
+(`null`, `null` and `0` when nothing is playing): start again from the new
+`itemsDigest`. An unchanged `itemIdsDigest` means the same works in the same
+order with rotated sources, so rows already shown stay valid while they are
+re-read (spec §9.1).
 
 ## Response Shape Recommendation for New Inbound Commands
 

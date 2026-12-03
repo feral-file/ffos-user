@@ -17,6 +17,7 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/control"
 	"github.com/feral-file/ffos-user/components/feral-controld/relayer"
+	"github.com/feral-file/ffos-user/components/feral-controld/statusform"
 )
 
 // v2 binding limits (§9).
@@ -36,7 +37,11 @@ const (
 // v2Peer is the routing handle of one relay source (relayer.Peer).
 type v2Peer interface {
 	Live() bool
+	// Send carries notifications; SendReply carries the answer to the peer's
+	// request and goes ahead of notifications queued for it
+	// (relayer.Peer.SendReply).
 	Send(context.Context, []byte) error
+	SendReply(context.Context, []byte) error
 }
 
 // v2Binding is one peer→ctl binding and the queue that feeds it.
@@ -71,6 +76,12 @@ type RelayV2 struct {
 	// sent. It is separate from the status poller's per-channel hashes.
 	latest map[string]json.RawMessage
 
+	// forms is the player_status opt-in (SetStatusForms); summaries memoises
+	// the summary of the last body an opted-in controller was sent. Both are
+	// read under mu, in deliverLocked.
+	forms     *statusform.Registry
+	summaries summaryMemo
+
 	// showCode is the precheck of the one plaintext request the v2 policy
 	// admits (SetShowCodeHook). nil refuses it.
 	showCode ShowCodeHook
@@ -88,6 +99,11 @@ type ShowCodeHook func() (reply any, done func(), code string)
 // the policy cannot see whether the device is claimed, what is on screen, or
 // how many runs this boot has already spent.
 func (r *RelayV2) SetShowCodeHook(fn ShowCodeHook) { r.showCode = fn }
+
+// SetStatusForms wires the player_status opt-in (feral-file#3597 step 2):
+// an opted-in controller's sealed copies carry the summary form. Call before
+// serving; without it every controller gets the body as published.
+func (r *RelayV2) SetStatusForms(forms *statusform.Registry) { r.forms = forms }
 
 // NewRelayV2 installs the transport binding hook on a dedicated v2 gate.
 func NewRelayV2(gate *Gate) *RelayV2 {
@@ -280,7 +296,7 @@ func (r *RelayV2) Handle(ctx context.Context, payload relayer.Payload) error {
 	if err != nil {
 		return err
 	}
-	return peer.Send(ctx, body)
+	return peer.SendReply(ctx, body)
 }
 
 // plaintext answers a non-envelope v2 request. §7.2: all of them are refused
@@ -371,13 +387,26 @@ func (r *RelayV2) Publish(typ string, body json.RawMessage, snapshot bool) bool 
 	if len(body) == 0 {
 		body = json.RawMessage("null")
 	}
+	// The summary projection parses a body of up to several MiB; do it before
+	// taking mu, which every v2 send and binding waits on. r.forms is set
+	// before serving and has its own lock.
+	var summary json.RawMessage
+	if needsSummary(r.forms, typ, body) {
+		summary = summaryFor(body)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if summary != nil {
+		r.summaries.set(body, summary)
+	}
 	if snapshot {
-		if prev, ok := r.latest[typ]; ok && bytes.Equal(prev, body) {
+		prev, seen := r.latest[typ]
+		// Kept as the newest body either way, so a later binding's snapshot
+		// carries current values even when this one is not sent.
+		r.latest[typ] = append(json.RawMessage(nil), body...)
+		if seen && sameSnapshot(typ, prev, body) {
 			return false
 		}
-		r.latest[typ] = append(json.RawMessage(nil), body...)
 	}
 	return r.notifyLocked(typ, body, "", snapshot, ownerOnly) > 0
 }
@@ -422,7 +451,7 @@ func (r *RelayV2) deliverLocked(ctl, typ string, body any, bs []*v2Binding, owne
 	if ownerOnly {
 		seal = r.gate.auth.SealOwner
 	}
-	sealed, err := seal(ctl, typ, body)
+	sealed, err := seal(ctl, typ, r.summaries.bodyFor(r.forms, ctl, typ, body))
 	if err == nil {
 		var wire []byte
 		if wire, err = sealed.Wire(); err == nil {
@@ -452,4 +481,56 @@ func (r *RelayV2) Disconnected(peer relayer.Peer) {
 	if b := r.bindings[peer]; b != nil {
 		r.dropLocked(b)
 	}
+}
+
+// playerStatusType is the player status notification type
+// (relayer.NOTIFICATION_TYPE_PLAYER_STATUS), the one snapshot type whose
+// change view differs from its bytes.
+const playerStatusType = string(relayer.NOTIFICATION_TYPE_PLAYER_STATUS)
+
+// sameSnapshot reports whether body need not be sent after prev. Bytes equal
+// is always the same; for a player status, a difference only in
+// runtime.media is too.
+//
+// LOCKSTEP: status.hashView leaves out the same member from the poller's
+// send-on-change hash; see its comment for why (feral-file#3597 part E).
+// The poller's hash does not cover v2 on its own: while only relay v2 is up,
+// SealingRelayer.Send reports ErrNotConnected for the legacy leg, the poller
+// never records its relayer hash, and every poll reaches Publish. This
+// comparison is then the only thing between a media-only change and a push.
+func sameSnapshot(typ string, prev, body json.RawMessage) bool {
+	if bytes.Equal(prev, body) {
+		return true
+	}
+	if typ != playerStatusType {
+		return false
+	}
+	a, okA := playerStatusChangeView(prev)
+	b, okB := playerStatusChangeView(body)
+	return okA && okB && bytes.Equal(a, b)
+}
+
+// playerStatusChangeView is body with runtime.media removed, re-encoded so
+// two views compare by bytes. Only the comparison uses it; the body sent is
+// never this. ok is false for a body that is not an object, which then
+// compares by its bytes alone.
+func playerStatusChangeView(body json.RawMessage) ([]byte, bool) {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil || top == nil {
+		return nil, false
+	}
+	if rawRuntime, ok := top["runtime"]; ok {
+		var runtime map[string]json.RawMessage
+		if json.Unmarshal(rawRuntime, &runtime) == nil && runtime != nil {
+			delete(runtime, "media")
+			encoded, err := json.Marshal(runtime)
+			if err != nil {
+				return nil, false
+			}
+			top["runtime"] = encoded
+		}
+	}
+	// encoding/json writes map keys sorted, so equal members encode equally.
+	view, err := json.Marshal(top)
+	return view, err == nil
 }

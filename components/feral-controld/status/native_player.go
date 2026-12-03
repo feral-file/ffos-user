@@ -3,6 +3,8 @@ package status
 import (
 	"context"
 	"encoding/json"
+	"slices"
+	"sync"
 
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
 	"github.com/feral-file/ffos-user/components/feral-controld/playerlink"
@@ -14,11 +16,28 @@ type PlayerStatusSource interface {
 	FetchPlayerStatus(context.Context) (*PlayerStatus, error)
 }
 
+// NativeSnapshotSource supplies host state with its playlist documents filled
+// in, on either player protocol version (playerlink.Client).
 type NativeSnapshotSource interface {
-	Snapshot(context.Context) (playerlink.Snapshot, error)
+	SnapshotWithPlaylists(context.Context) (playerlink.Snapshot, error)
 }
 
-type NativePlayer struct{ Source NativeSnapshotSource }
+type NativePlayer struct {
+	Source NativeSnapshotSource
+
+	// decoded memoizes the last playlist document decoded for a status, by
+	// the digest the player named it with (protocol version 2,
+	// feral-file/feral-file#3597). A digest names exact bytes, so the entry
+	// is valid for as long as that digest is the one being reported.
+	//
+	// Why: this runs on every poll (5 s) and after every command, and
+	// decoding a 1 MiB document measured 67 ms and 20 MB of allocations per
+	// call. One entry is enough: a status is built from exactly one document,
+	// and it changes only when the cast does.
+	mu            sync.Mutex
+	decodedDigest string
+	decoded       *dp1.Playlist
+}
 
 // RuntimeStatus is additive to the established controller status contract.
 // It preserves admission/loading/failure information even while an outgoing
@@ -62,36 +81,84 @@ func occurrenceStatus(o *playerlink.Occurrence) *OccurrenceStatus {
 }
 
 func (p *NativePlayer) FetchPlayerStatus(ctx context.Context) (*PlayerStatus, error) {
-	s, err := p.Source.Snapshot(ctx)
+	s, err := p.Source.SnapshotWithPlaylists(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return NativePlayerStatus(s)
+	return nativePlayerStatus(s, p.decodePlaylist)
+}
+
+func decodePlaylist(document json.RawMessage) (*dp1.Playlist, error) {
+	playlist := &dp1.Playlist{}
+	if err := json.Unmarshal(document, playlist); err != nil {
+		return nil, err
+	}
+	return playlist, nil
+}
+
+// decodePlaylist returns the decoded document, from the memo when ref names
+// the document already decoded. Without a reference (a version 1 player) it
+// decodes every time, as before.
+//
+// Each caller gets its own Playlist value and its own Items slice, so one
+// that replaces, appends to, reorders or re-slices the items cannot change
+// what the next caller sees. What an item points to (display, provenance,
+// note, raw JSON members) is still shared with the memo: every consumer
+// today treats a status as read-only, and one that needs to edit an item in
+// place must copy that item first.
+func (p *NativePlayer) decodePlaylist(document json.RawMessage, ref *playerlink.PlaylistRef) (*dp1.Playlist, error) {
+	if ref == nil || ref.Digest == "" {
+		return decodePlaylist(document)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.decoded == nil || p.decodedDigest != ref.Digest {
+		playlist, err := decodePlaylist(document)
+		if err != nil {
+			return nil, err
+		}
+		p.decoded, p.decodedDigest = playlist, ref.Digest
+	}
+	shared := *p.decoded
+	shared.Items = slices.Clone(p.decoded.Items)
+	return &shared, nil
 }
 
 // NativePlayerStatus preserves existing numeric render codes, but code 2 now
 // requires a host-composed frame. It is not proof of artwork visual correctness.
 func NativePlayerStatus(s playerlink.Snapshot) (*PlayerStatus, error) {
+	return nativePlayerStatus(s, func(document json.RawMessage, _ *playerlink.PlaylistRef) (*dp1.Playlist, error) {
+		return decodePlaylist(document)
+	})
+}
+
+func nativePlayerStatus(s playerlink.Snapshot, decode func(json.RawMessage, *playerlink.PlaylistRef) (*dp1.Playlist, error)) (*PlayerStatus, error) {
 	if err := s.Validate(); err != nil {
 		return nil, err
 	}
 	loop := LoopMode(s.Loop)
-	paused := s.Paused || s.MediaPaused || s.Stopped || s.Sleeping
+	// isPaused means "asleep" on the controller contract, and nothing else: the
+	// web player set it only on its sleep screen, and a phone without a
+	// sleepMode field reads it as "Sleeping" and stops polling metrics. A
+	// stopped device or a video held before autoplay must not look asleep;
+	// those states are reported in runtime (stopped, media).
+	paused := s.Sleeping
 	out := &PlayerStatus{Ok: true, IsPaused: &paused, LoopMode: &loop, Shuffle: &s.Shuffle,
 		Runtime: &RuntimeStatus{PresentedOwnsCast: s.PresentedOwnsCast, Notice: s.Notice, Media: s.Media, Engine: s.Engine, Instance: s.Instance, Generation: s.Generation, Host: s.Host, Renderer: s.Renderer, Stopped: s.Stopped, Sleeping: s.Sleeping, Storage: s.Storage,
 			Selected: occurrenceStatus(s.Selected), Presented: occurrenceStatus(s.Presented), ScheduleOutcome: s.ScheduleOutcome, PendingUpdate: s.PendingUpdate, UpdateOutcome: s.UpdateOutcome, Recovery: s.Recovery, PresentationFailure: s.PresentationFailure},
 		DeviceSettings: &PlayerDeviceSettings{Framing: &s.Settings.Framing, Tombstone: &s.Settings.Tombstone, DefaultDuration: s.Settings.DurationSeconds}}
 	// Global intent remains readable when stopped/asleep, but it must not create
 	// a showing key or manufacture successful rendering after restart.
-	document, playlistURL, occurrence := s.Playlist, s.PlaylistURL, s.Selected
+	// reference follows document: it names the same playlist, for the decode memo.
+	document, reference, playlistURL, occurrence := s.Playlist, s.PlaylistRef, s.PlaylistURL, s.Selected
 	out.ContentContext = s.Context
 	if s.Selected == nil && s.Presented == nil && s.WaitingSource != nil {
-		document, playlistURL = s.WaitingSource.Playlist, s.WaitingSource.PlaylistURL
+		document, reference, playlistURL = s.WaitingSource.Playlist, s.WaitingSource.PlaylistRef, s.WaitingSource.PlaylistURL
 		out.ContentContext = s.WaitingSource.Context
 		out.Runtime.WaitingForSource = true
 	}
 	if s.Presented != nil {
-		document, playlistURL, occurrence = s.PresentedPlaylist, s.PresentedPlaylistURL, s.Presented
+		document, reference, playlistURL, occurrence = s.PresentedPlaylist, s.PresentedPlaylistRef, s.PresentedPlaylistURL, s.Presented
 		out.ContentContext = occurrence.Context
 		out.DeviceSettings.ShowingKey = &occurrence.ID
 		out.DeviceSettings.Margin = occurrence.Display.Margin
@@ -104,9 +171,10 @@ func NativePlayerStatus(s playerlink.Snapshot) (*PlayerStatus, error) {
 			out.DeviceSettings.Scaling = &s.Composition.Display.Scaling
 		}
 	}
+	var playPosition *int
 	if len(document) > 0 && string(document) != "null" {
-		out.Playlist = &dp1.Playlist{}
-		if err := json.Unmarshal(document, out.Playlist); err != nil {
+		playlist, err := decode(document, reference)
+		if err != nil {
 			// A schema mismatch must remain observable without turning a live
 			// host into an apparent socket outage. Do not expose a partial typed
 			// playlist that other consumers might mistake for valid source data.
@@ -115,8 +183,26 @@ func NativePlayerStatus(s playerlink.Snapshot) (*PlayerStatus, error) {
 			out.Runtime.MetadataError = "Native playlist metadata is incompatible with this controller"
 			out.Error = &out.Runtime.MetadataError
 		} else {
+			out.Playlist = playlist
 			out.Items = &out.Playlist.Items
 			out.Command = "displayPlaylist"
+			// `playlist` stays the document as admitted; `items` is what the
+			// wall plays, in play order, and is what `index` counts in. They
+			// differ only while shuffled (ff-player CanvasStatus). The order
+			// belongs to the current cast, so an outgoing work from an older
+			// cast keeps document order.
+			currentCast := occurrence == nil || s.Presented == nil || (s.PresentedOwnsCast != nil && *s.PresentedOwnsCast)
+			if order := s.PlayOrder(len(playlist.Items)); order != nil && currentCast {
+				played := slices.Clone(playlist.Items)
+				for position, index := range order {
+					played[position] = playlist.Items[index]
+					if occurrence != nil && occurrence.Index == index {
+						at := position
+						playPosition = &at
+					}
+				}
+				out.Items = &played
+			}
 		}
 	}
 	if playlistURL != "" {
@@ -124,6 +210,9 @@ func NativePlayerStatus(s playerlink.Snapshot) (*PlayerStatus, error) {
 	}
 	if occurrence != nil {
 		out.Index = &occurrence.Index
+		if playPosition != nil {
+			out.Index = playPosition
+		}
 		render := 1
 		switch occurrence.Stage {
 		case "presented":

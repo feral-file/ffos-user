@@ -25,6 +25,7 @@ import (
 	constants "github.com/feral-file/ffos-user/components/feral-controld/constant"
 	"github.com/feral-file/ffos-user/components/feral-controld/contentpolicy"
 	"github.com/feral-file/ffos-user/components/feral-controld/control"
+	"github.com/feral-file/ffos-user/components/feral-controld/controlgate"
 	"github.com/feral-file/ffos-user/components/feral-controld/dbus"
 	"github.com/feral-file/ffos-user/components/feral-controld/ddc"
 	"github.com/feral-file/ffos-user/components/feral-controld/devicectl"
@@ -979,6 +980,9 @@ func initializeApp(
 
 	// DeviceStatus
 	deviceStatus := status.NewDeviceStatus(json, os, exec, httpClient, io, nativePlayer)
+	// lanHost in device status: the same address the claim QR carries, so a
+	// paired phone can reach the hub without mDNS (feral-file#3597 part D).
+	status.SetLANHostSource(controlgate.DefaultRouteIPv4)
 
 	// DDC panel
 	ddcPanel := ddc.New(exec, clock, logger)
@@ -1404,6 +1408,15 @@ func initializeApp(
 			go mediaHealthPusher.Run(context)
 		}
 	}
+	// Player status without the full item list (feral-file#3597 step 2): the
+	// router's setStatusForm writes the registry the sealing wrappers read
+	// (controlWiring.forms; nil with the protocol off), and its checkStatus
+	// and getPlaylistItems label items with the same verdicts the poller uses.
+	var itemHealths commandrouter.ItemHealthSource
+	if mediaHealthSvc != nil {
+		itemHealths = mediaHealthSvc.ItemHealths
+	}
+	commandrouter.SetStatusForms(rawCmdHandler, controlWire.statusForms(), itemHealths)
 	if len(playbackObservers) > 0 {
 		status.SetPlaybackObserver(poller, func(st *status.PlayerStatus) {
 			for _, observe := range playbackObservers {
@@ -1674,6 +1687,11 @@ func initializeApp(
 		session.RegisterReconciler("media-health-cursor", mediaHealthCursorReconciler(mediaHealthSvc))
 	}
 	session.RegisterReconciler("status-force-refresh", statusForceRefreshReconciler(poller))
+	// Publish the new work as soon as the host presents it (after Next, a timed
+	// advance or a cast) instead of at the next 5 s tick. The poller dedupes by
+	// hash, so nothing extra is published; each item change does cost one full
+	// poll round (host read, device status, DDC where supported).
+	session.SetPresentedHook(poller.ForceRefresh)
 	session.RegisterReconciler("pairing", nativePairingReconciler(mintPairing))
 	// After the host has restored its own saved playback: an idle claimed
 	// FF1 shows the default playlist instead of a black screen.

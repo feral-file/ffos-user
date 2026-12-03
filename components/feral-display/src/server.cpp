@@ -1,4 +1,5 @@
 #include "ff/server.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -12,6 +13,11 @@
 
 namespace ff {
 namespace {
+// Bytes one connection may read, and separately write, in one pass of the
+// frame loop. A reading speed, not a size limit: a frame of any allowed size
+// arrives across as many passes as it needs. 4 MiB receives today's largest
+// frame in one pass and a 16 MiB one in about four.
+constexpr size_t io_budget = 4 * 1024 * 1024;
 void nonblocking(int fd) {
   require(fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) != -1 && fcntl(fd, F_SETFD, FD_CLOEXEC) != -1, "socket_error", "Cannot set socket flags");
 }
@@ -63,21 +69,47 @@ bool Server::service(Client& c, Phase phase) {
   if ((!c.protocol.negotiated && now-c.connected >= 5000) ||
       (!c.input.empty() && !c.waits_for_frame && now-c.reading >= 5000) ||
       (!c.output.empty() && now-c.writing >= 5000)) return false;
-  char buffer[16384];
-  auto n = recv(c.fd, buffer, sizeof buffer, 0);
-  if (n == 0) return false;
-  if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
-  if (n > 0) { if(c.input.empty())c.reading=now; c.input.append(buffer, static_cast<size_t>(n)); }
-  if (c.input.size() > max_frame + 4) return false;
+  // Read until the socket is drained, up to io_budget per pass. One 16 KiB
+  // recv per pass, as before, capped intake at about 1 MB/s on a 60 Hz loop,
+  // so the 5 s partial-frame deadline cut off any frame over about 4.4 MB
+  // (measured on an FF1, feral-file/feral-file#3597). The budget bounds the
+  // copying one pass can do; the per-pass message limit below bounds the work.
+  // Input is never buffered beyond one whole frame: a peer that sends faster
+  // than this loop handles messages waits in the kernel buffer (back-pressure)
+  // instead of being disconnected.
+  //
+  // End of input does not drop what was read before it: draining now reads a
+  // request and the peer's shutdown in the same pass, where one recv per pass
+  // used to see them in different passes. Requests already buffered still
+  // run, their replies are still written, and the connection closes once
+  // nothing is left to send.
+  char buffer[65536];
+  for (size_t taken = 0; !c.eof && taken < io_budget && c.input.size() < max_frame + 4;) {
+    const auto room = std::min({sizeof buffer, io_budget - taken, max_frame + 4 - c.input.size()});
+    auto n = recv(c.fd, buffer, room, 0);
+    if (n == 0) { c.eof = true; break; }
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+      return false;
+    }
+    if (c.input.empty()) c.reading = now;
+    c.input.append(buffer, static_cast<size_t>(n));
+    taken += static_cast<size_t>(n);
+  }
   // Limit work per loop to preserve frame/input responsiveness under a flood.
-  for (int handled = 0; handled < 8 && !c.waits_for_frame && c.input.size() >= 4; ++handled) {
+  // Handled frames are erased once after the loop: erasing each from the front
+  // of a buffer that can hold a whole maximum frame would move it up to eight
+  // times a pass.
+  size_t consumed = 0;
+  for (int handled = 0; handled < 8 && !c.waits_for_frame && c.input.size() - consumed >= 4; ++handled) {
     uint32_t length = 0;
-    for (int i = 0; i < 4; ++i) length = (length << 8) | static_cast<unsigned char>(c.input[i]);
+    for (int i = 0; i < 4; ++i) length = (length << 8) | static_cast<unsigned char>(c.input[consumed + i]);
     if (length == 0 || length > max_frame) return false;
-    if (c.input.size() < length + 4) break;
+    if (c.input.size() - consumed < length + 4) break;
     if(c.output.empty())c.writing=now;
     try {
-      auto request = parse(std::string_view(c.input).substr(4, length));
+      auto request = parse(std::string_view(c.input).substr(consumed + 4, length));
       const auto method = request.find("method");
       // These commands require renderer input or enforcement by the worker
       // lifecycle. Keep the complete frame in order on this connection; its
@@ -91,21 +123,47 @@ bool Server::service(Client& c, Phase phase) {
       c.output += frame(protocol_.receive(c.protocol, request));
     }
     catch (const Error& e) { c.output += frame({{"v", 1}, {"id", nullptr}, {"error", {{"code", e.code}, {"message", e.what()}}}}); }
-    c.input.erase(0, length + 4);
+    consumed += length + 4;
     c.reading=now;
     if (c.output.size() > 2 * max_frame) return false;
   }
-  if (c.output.empty()) if (auto event = protocol_.event(c.protocol)) {c.output = frame(*event);c.writing=now;}
-  if (!c.output.empty()) {
+  if (consumed > 0) c.input.erase(0, consumed);
+  // A peer that has ended its input gets its replies but no further events.
+  if (!c.eof && c.output.empty()) if (auto event = protocol_.event(c.protocol)) {c.output = frame(*event);c.writing=now;}
+  // Write until the socket buffer is full, up to io_budget per pass, for the
+  // same reason as reading: a single send per pass moves one kernel buffer
+  // (about 200 KiB) a frame, and a large playlist.get reply would otherwise
+  // run into the 5 s write deadline.
 #ifdef MSG_NOSIGNAL
-    constexpr int flags = MSG_NOSIGNAL;
+  constexpr int flags = MSG_NOSIGNAL;
 #else
-    constexpr int flags = 0;
+  constexpr int flags = 0;
 #endif
-    auto sent = send(c.fd, c.output.data() + c.sent, c.output.size() - c.sent, flags);
-    if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
-    if (sent > 0) c.sent += static_cast<size_t>(sent);
+  for (size_t given = 0; !c.output.empty() && given < io_budget;) {
+    const auto chunk = std::min(c.output.size() - c.sent, io_budget - given);
+    auto sent = send(c.fd, c.output.data() + c.sent, chunk, flags);
+    if (sent < 0) {
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+      return false;
+    }
+    if (sent == 0) break;
+    c.sent += static_cast<size_t>(sent);
+    given += static_cast<size_t>(sent);
     if (c.sent == c.output.size()) { c.output.clear(); c.sent = 0; }
+  }
+  // After end of input, close once every reply is out and no whole request is
+  // left: the per-pass limit can leave complete requests for the next pass,
+  // and a frame held for the frame phase still runs first. An incomplete
+  // frame can never complete.
+  if (c.eof && c.output.empty() && !c.waits_for_frame) {
+    bool complete = false;
+    if (c.input.size() >= 4) {
+      uint32_t length = 0;
+      for (int i = 0; i < 4; ++i) length = (length << 8) | static_cast<unsigned char>(c.input[i]);
+      complete = c.input.size() >= static_cast<size_t>(length) + 4;
+    }
+    if (!complete) return false;
   }
   return true;
 }
