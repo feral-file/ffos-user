@@ -2,7 +2,10 @@
 #include "ff/protocol.hpp"
 #include <chrono>
 #include <condition_variable>
+#include <deque>
+#include <future>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 namespace ff {
@@ -11,12 +14,17 @@ namespace ff {
 class Server {
  public:
   enum class Phase { frame, swap };
-  Server(const std::string& path, Protocol& protocol, std::function<int64_t()> clock = {});
+  // A frame of at least `admission_threshold` bytes is parsed, and its
+  // playlist validated, on a worker thread (Admission, protocol.hpp); smaller
+  // frames are handled inline, where that work is a few milliseconds.
+  static constexpr size_t default_admission_threshold = 256 * 1024;
+  Server(const std::string& path, Protocol& protocol, std::function<int64_t()> clock = {},
+         size_t admission_threshold = default_admission_threshold);
   ~Server();
   void poll(Phase phase = Phase::frame);
  private:
   struct Client {
-    int fd;
+    int fd = -1;
     Connection protocol;
     std::string input, output;
     size_t sent = 0;
@@ -24,6 +32,11 @@ class Server {
     bool waits_for_frame = false;
     // The peer ended its input; buffered requests still run (Server::service).
     bool eof = false;
+    // A large frame being prepared off the loop, then its result until it has
+    // run. Later frames of this connection wait behind it, so replies keep
+    // their order; other connections are served meanwhile.
+    std::future<Admission> admitting;
+    std::optional<Admission> pending;
   };
   int listener_ = -1, lock_ = -1;
   std::string path_;
@@ -31,6 +44,18 @@ class Server {
   std::function<int64_t()> clock_;
   std::vector<Client> clients_;
   bool service(Client& client, Phase phase);
+  // The admission worker. One thread: admissions are rare and CPU-bound, and
+  // at most one per live connection is queued. A connection dropped while its
+  // frame waits leaves that job to run and be discarded.
+  struct Job { std::string body; std::promise<Admission> done; };
+  const size_t admission_threshold_;
+  std::mutex admit_mutex_;
+  std::condition_variable admit_ready_;
+  std::deque<Job> admit_queue_;
+  bool admit_stopping_ = false;
+  std::thread admitter_;
+  std::future<Admission> submit(std::string body);
+  void admit_loop();
 };
 
 // The host normally owns both Playback and Server. While its graphics thread

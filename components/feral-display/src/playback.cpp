@@ -290,16 +290,30 @@ bool Playback::allowed(const Json& item, const Json& s) const {
 }
 void Playback::validate_playlist(const Json& playlist, bool restoring) const {
   require(playlist.is_object() && playlist.contains("items") && playlist["items"].is_array(), "playlist_invalid", "Playlist must contain items");
+  validate_playlist_document(playlist, restoring, playlist.dump().size());
+}
+void Playback::validate_cast(const Json& slot) const {
+  const auto held = documents_.of(slot);
+  if (!held) { validate_playlist(doc(slot)); return; }
+  if (held->validated || held->digest == admitted_valid_) return;
+  // Its text is already serialized: measure that, do not dump again.
+  validate_playlist_document(held->json, false, held->text.size());
+}
+void validate_playlist_document(const Json& playlist, bool restoring, size_t serialized_bytes) {
+  require(playlist.is_object() && playlist.contains("items") && playlist["items"].is_array(), "playlist_invalid", "Playlist must contain items");
   // These two caps are advertised to senders by feral-controld as constants
   // (control.CurrentLimits, feral-file#3597 step 3): change them together.
   require(playlist["items"].size() <= 4096, "playlist_invalid", "At most 4096 items are allowed");
   // Leave room for occurrence snapshots and durable history within 4 MiB.
-  require(playlist.dump().size()<=1024*1024,"playlist_invalid","Playlist exceeds 1 MiB");
+  require(serialized_bytes<=1024*1024,"playlist_invalid","Playlist exceeds 1 MiB");
+  // An item cannot be larger than the document that holds it, so a small
+  // document needs no per-item serialization.
+  const bool measure_items = serialized_bytes > 65536;
   for(auto key:{"id","title","curator","dpVersion","slug","created"})optional_text(playlist,key);
   if(playlist.contains("defaults"))validate_layer(playlist["defaults"], restoring);
   for (const auto& item : playlist["items"]) {
     require(item.is_object(), "playlist_invalid", "Every item must be an object");
-    require(item.dump().size()<=65536,"playlist_invalid","Artwork item exceeds 64 KiB");
+    require(!measure_items || item.dump().size()<=65536,"playlist_invalid","Artwork item exceeds 64 KiB");
     optional_text(item,"mimeType",256);
     for(auto key:{"id","title","slug","license","ref","refHash"})optional_text(item,key);
     if (item.contains("ffCapsuleId")) {
@@ -430,7 +444,7 @@ void Playback::replace(Json& next, const Json& p) {
   fields(p, {"playlist", "index", "context", "playlistUrl", "boot", "onlyIfNoPlaylist", "activationTimes"});
   for(auto key:{"boot","onlyIfNoPlaylist"})if(p.contains(key))boolean(p,key);
   require(p.contains("playlist"), "invalid_params", "Missing playlist");
-  validate_playlist(doc(p["playlist"]));
+  validate_cast(p["playlist"]);
   optional_text(p,"playlistUrl",16384);
   next["cohortPlan"] = nullptr;
   // One document, shared: a reference when the caller passed one, and
@@ -644,15 +658,16 @@ void Playback::system_boot(const std::string& id){
   if(action){++generation_;if(!same_hold)cast_id_=uuid();if(action==2)select();}
 }
 
-Json Playback::command(std::string_view method, const Json& p) {
+Json Playback::command(std::string_view method, const Json& p, bool admitted) {
   require(p.is_object(), "invalid_params", "params must be an object");
   // A reference names a document this runtime already holds. Only internal
-  // callers (a saved boot or schedule entry, through dispatch()) may pass one.
-  // To a caller it is what it always was: an object without items.
-  require(!p.contains("playlist") || !Documents::is_reference(p["playlist"]), "playlist_invalid", "Playlist must contain items");
+  // callers (a saved boot or schedule entry, through dispatch()) and the
+  // protocol layer after admit() may pass one. To any other caller it is what
+  // it always was: an object without items.
+  require(admitted || !p.contains("playlist") || !Documents::is_reference(p["playlist"]), "playlist_invalid", "Playlist must contain items");
   // Superseded documents go once the operation is over, whether it succeeded
   // or threw: a caller that asks for one afterwards must not be served it.
-  struct Sweep { Playback& self; ~Sweep() { self.sweep_documents(); } } sweep{*this};
+  struct Sweep { Playback& self; ~Sweep() { self.admitted_valid_.clear(); self.sweep_documents(); } } sweep{*this};
   return dispatch(method, p);
 }
 Json Playback::dispatch(std::string_view method, const Json& p) {
@@ -928,7 +943,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     auto key = method == "boot.set" ? "boot" : "schedule";
     if (p.value("clear", false)) next[key] = nullptr;
     else {
-      require(p.contains("playlist"), "invalid_params", "Missing playlist"); validate_playlist(doc(p["playlist"]));
+      require(p.contains("playlist"), "invalid_params", "Missing playlist"); validate_cast(p["playlist"]);
       require(p.value("context","curated")=="curated"||p.value("context","curated")=="personal","invalid_params","Invalid content context");
       if (method == "schedule.set") require(p.contains("atMs") && p["atMs"].is_number_integer() && p["atMs"].get<int64_t>() > 0, "invalid_params", "Invalid schedule timestamp");
       optional_text(p,"playlistUrl",16384);

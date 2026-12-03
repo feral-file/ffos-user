@@ -16,11 +16,39 @@ struct Connection {
   int version = 1;
   uint64_t last_event = 0;
 };
+// A request frame prepared off the host loop (feral-file/feral-file#3597,
+// step 3). Parsing a large frame and validating, serializing and hashing its
+// playlist took 0.7 s on an FF1 at 16 MiB, all of it on the loop that also
+// draws frames. admit_frame() does that work; the loop then only runs the
+// command, which names the playlist by reference.
+//
+// Every frame goes through admit_frame(), on the worker or inline, so a
+// request is the same request whatever its size: one fingerprint for its
+// receipt, one order of checks.
+struct Admission {
+  // The parsed request. A playlist that admit_frame() took out is replaced by
+  // its reference in params.
+  Json request;
+  // The document that reference names, or null. `validated` is set when it
+  // passed validation here. One that failed is still handed over, unmarked:
+  // the command then validates it itself and answers exactly as it always
+  // did, after its own checks of the other params.
+  DocumentPtr document;
+  // Set when the frame itself is not a request: the reply to send as is.
+  std::optional<Json> reply;
+};
+// Pure: reads only its argument. Safe on any thread. (It reads the C locale
+// through std::stod in display validation, like the rest of the host; nothing
+// in this process may call setlocale once threads run.)
+Admission admit_frame(std::string_view body);
+
 class Protocol {
  public:
   explicit Protocol(Playback& playback, bool artwork_permissions = true, bool offline_capsules = false)
       : playback_(playback), artwork_permissions_(artwork_permissions), offline_capsules_(offline_capsules) {}
-  Json receive(Connection& connection, const Json& request);
+  // `admission` is the frame's Admission when its request came from
+  // admit_frame(); its document is held before the command runs.
+  Json receive(Connection& connection, const Json& request, const Admission* admission = nullptr);
   void set_cache_clear(std::function<void()> clear) { clear_cache_ = std::move(clear); }
   std::optional<Json> event(Connection& connection);
   void disconnected(const Connection& connection);

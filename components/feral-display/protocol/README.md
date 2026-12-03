@@ -128,7 +128,12 @@ is full is not disconnected: the host stops reading, and the peer waits on its
 own socket until requests are handled (back-pressure). One pass of the loop
 reads, and separately writes, at most 4 MiB per client, until the socket would
 block. A loop handles at most eight requests per client before returning to
-presentation. A peer that shuts down its side after sending still has its
+presentation. A frame of 256 KiB or more is parsed, and the playlist of a
+`playback.replace`, `schedule.set` or `boot.set` validated, on a worker thread;
+the loop then runs the command. Later frames of that connection wait behind
+it, so replies keep their order, and other connections are served meanwhile.
+A request means the same at any size: the order of its checks, its error and
+its receipt do not depend on which side of that threshold its frame fell. A peer that shuts down its side after sending still has its
 buffered requests handled and their replies written before the host closes
 the connection. Handshake, incomplete
 frame and stalled output each have a five-second absolute monotonic deadline;

@@ -41,6 +41,16 @@ two thirds of it the save. The saved layout is unchanged (one row, documents
 inline), so a released player still reads it; a save splices in each document's
 text, serialized once when it was admitted.
 
+Admission no longer runs on the frame loop. A frame of 256 KiB or more goes to
+a worker thread (`admit_frame`, `include/ff/protocol.hpp`), which parses it
+and, for `playback.replace`, `schedule.set` and `boot.set`, validates,
+serializes and hashes the playlist. The loop then runs the command with a
+reference to that document. A smaller frame takes the same steps inline, so
+a request behaves the same at any size. Measured on a Mac with the caps lifted, the loop's
+share of a 16 MiB cast fell from 708 ms to 73 ms. `playback.update` carries
+items only, so its frame is parsed off the loop but its document is still
+built on it.
+
 An isolated core test submitted a 143,419-byte request with 4,097 items and
 received `At most 4096 items are allowed`. A separate 1,124,024-byte request with
 1,000 items received `Playlist exceeds 1 MiB`. Both were below the socket frame

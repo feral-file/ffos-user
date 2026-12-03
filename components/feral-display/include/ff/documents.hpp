@@ -18,10 +18,16 @@ struct Document {
   Json json;
   std::string text;
   std::string digest;
+  // Set once the document passed the live-cast validation (not the more
+  // lenient check of a restored state), before it is shared. Playback then
+  // does not validate it again: admission off the host loop validates there.
+  bool validated = false;
 };
 using DocumentPtr = std::shared_ptr<const Document>;
 
-// Serializes and hashes the document once.
+// Serializes and hashes the document once. build_document returns it still
+// writable, for a caller that validates before sharing it.
+std::shared_ptr<Document> build_document(Json json);
 DocumentPtr make_document(Json json);
 
 // The documents the playback state refers to, by digest.

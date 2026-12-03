@@ -38,7 +38,38 @@ std::string frame(const Json& value) {
   for (int i = 0; i < 4; ++i) output[i] = static_cast<char>(n >> ((3 - i) * 8));
   return output + body;
 }
-Json Protocol::receive(Connection& connection, const Json& r) {
+Admission admit_frame(std::string_view body) {
+  Admission admission;
+  try { admission.request = parse(body); }
+  catch (const Error& e) {
+    admission.reply = Json{{"v", 1}, {"id", nullptr}, {"error", {{"code", e.code}, {"message", e.what()}}}};
+    return admission;
+  }
+  auto& request = admission.request;
+  if (!request.is_object() || !request.contains("method") || !request["method"].is_string()) return admission;
+  const auto& method = request["method"].get_ref<const std::string&>();
+  // The methods whose params carry a whole playlist. playback.update carries
+  // items only; its document is built from the current one on the host loop.
+  if (method != "playback.replace" && method != "schedule.set" && method != "boot.set") return admission;
+  if (!request.contains("params") || !request["params"].is_object()) return admission;
+  auto& params = request["params"];
+  if (!params.contains("playlist") || !params["playlist"].is_object() || Documents::is_reference(params["playlist"])) return admission;
+  // boot.set and schedule.set ignore the playlist of a clear; leave it alone.
+  if (params.contains("clear") && params["clear"].is_boolean() && params["clear"].get<bool>()) return admission;
+  auto document = build_document(std::move(params["playlist"]));
+  params["playlist"] = {{"ref", document->digest}};
+  try {
+    validate_playlist_document(document->json, false, document->text.size());
+    document->validated = true;
+  } catch (const Error&) {
+  } catch (const Json::exception&) {
+    // Left unmarked either way: the command validates it again and reports
+    // the same failure, in its usual place among its other checks.
+  }
+  admission.document = std::move(document);
+  return admission;
+}
+Json Protocol::receive(Connection& connection, const Json& r, const Admission* admission) {
   Json id = nullptr;
   try {
     fields(r, {"v", "id", "method", "params", "instance", "generation", "ifRevision", "deadlineMs", "key"});
@@ -81,7 +112,10 @@ Json Protocol::receive(Connection& connection, const Json& r) {
         require(r.value("instance", "") == playback_.instance(), "stale_instance", "Runtime restarted; negotiate and reconcile before retrying");
         auto key = string_field(r, "key", 64);
         receipt_key = Json::array({connection.client,key}).dump();
-        fingerprint = request_fingerprint(r);
+        // An admitted request names its playlist by reference. Mark it, so a
+        // caller's frame that spells out the same reference is a different
+        // operation and cannot collect this request's receipt.
+        fingerprint = request_fingerprint(r) + (admission && admission->document ? ":document" : "");
         auto prior = receipts_.find(receipt_key);
         if (prior != receipts_.end()) {
           require(prior->second.fingerprint == fingerprint, "idempotency_conflict", "Key reused with a different operation");
@@ -114,7 +148,11 @@ Json Protocol::receive(Connection& connection, const Json& r) {
         result = {{"outcome", "applied"}, {"generation", playback_.generation()}, {"revision", playback_.revision()}};
       } else {
         if (method == "input.dispatch") require(input_connection_.empty() || input_connection_ == connection.token, "input_busy", "Another connection owns input");
-        result = playback_.command(method, p);
+        // An admitted request names its playlist by reference: hold the
+        // document before the command resolves it.
+        const bool admitted = admission && admission->document;
+        if (admitted) playback_.admit(admission->document);
+        result = playback_.command(method, p, admitted);
         if (method == "input.dispatch") input_connection_ = p.value("kind", "") == "releaseAll" ? "" : connection.token;
       }
       Json response = {{"v", 1}, {"id", id}, {"result", result}};

@@ -30,8 +30,8 @@ bool trusted(int fd) {
 #endif
 }
 }
-Server::Server(const std::string& path, Protocol& protocol, std::function<int64_t()> clock)
-    : path_(path), protocol_(protocol), clock_(std::move(clock)) {
+Server::Server(const std::string& path, Protocol& protocol, std::function<int64_t()> clock, size_t admission_threshold)
+    : path_(path), protocol_(protocol), clock_(std::move(clock)), admission_threshold_(admission_threshold) {
   if (!clock_) clock_ = [] { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
   sockaddr_un address {}; address.sun_family = AF_UNIX;
   require(path.size() < sizeof address.sun_path, "socket_error", "Socket path too long");
@@ -53,8 +53,44 @@ Server::Server(const std::string& path, Protocol& protocol, std::function<int64_
     require(bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof address) == 0, "socket_error", "Cannot bind socket");
     require(chmod(path.c_str(), 0600) == 0 && listen(listener_, 8) == 0, "socket_error", "Cannot listen on private socket");
   } catch (...) { if (listener_ >= 0) close(listener_); if (lock_ >= 0) close(lock_); throw; }
+  // Last: nothing above can throw once the thread exists.
+  admitter_ = std::thread([this] { admit_loop(); });
+}
+std::future<Admission> Server::submit(std::string body) {
+  Job job{std::move(body), {}};
+  auto result = job.done.get_future();
+  {
+    std::lock_guard lock(admit_mutex_);
+    admit_queue_.push_back(std::move(job));
+  }
+  admit_ready_.notify_one();
+  return result;
+}
+void Server::admit_loop() {
+  for (;;) {
+    std::unique_lock lock(admit_mutex_);
+    admit_ready_.wait(lock, [&] { return admit_stopping_ || !admit_queue_.empty(); });
+    if (admit_stopping_) return;
+    Job job = std::move(admit_queue_.front());
+    admit_queue_.pop_front();
+    lock.unlock();
+    // admit_frame() reports a bad frame or playlist in its result. Anything
+    // else must still resolve the promise: the host loop reads it with get().
+    try { job.done.set_value(admit_frame(job.body)); }
+    catch (const std::exception& e) {
+      Admission failed;
+      failed.reply = Json{{"v", 1}, {"id", nullptr}, {"error", {{"code", "internal_error"}, {"message", e.what()}}}};
+      job.done.set_value(std::move(failed));
+    }
+  }
 }
 Server::~Server() {
+  {
+    std::lock_guard lock(admit_mutex_);
+    admit_stopping_ = true;
+  }
+  admit_ready_.notify_one();
+  if (admitter_.joinable()) admitter_.join();
   for (const auto& client : clients_) close(client.fd);
   if (listener_ >= 0) { close(listener_); unlink(path_.c_str()); }
   if (lock_ >= 0) close(lock_);
@@ -67,7 +103,9 @@ bool Server::service(Client& c, Phase phase) {
   }
   // Absolute monotonic deadlines: dribbling bytes cannot retain a slot forever.
   if ((!c.protocol.negotiated && now-c.connected >= 5000) ||
-      (!c.input.empty() && !c.waits_for_frame && now-c.reading >= 5000) ||
+      // Not while a frame of this connection is being admitted: later bytes
+      // wait behind it by design, for as long as that bounded work takes.
+      (!c.input.empty() && !c.waits_for_frame && !c.admitting.valid() && !c.pending && now-c.reading >= 5000) ||
       (!c.output.empty() && now-c.writing >= 5000)) return false;
   // Read until the socket is drained, up to io_budget per pass. One 16 KiB
   // recv per pass, as before, capped intake at about 1 MB/s on a 60 Hz loop,
@@ -101,31 +139,60 @@ bool Server::service(Client& c, Phase phase) {
   // Handled frames are erased once after the loop: erasing each from the front
   // of a buffer that can hold a whole maximum frame would move it up to eight
   // times a pass.
+  // Runs one admitted request, or leaves it for the frame phase (false).
+  const auto execute = [&](const Admission& admission) {
+    const auto& request = admission.request;
+    const auto method = request.find("method");
+    // These commands require renderer input or enforcement by the worker
+    // lifecycle. The request stays pending, in order on this connection; its
+    // protocol deadline is still checked when the frame loop resumes.
+    if (phase == Phase::swap && method != request.end() &&
+        (*method == "artworkPermissions.set" || *method == "policy.set" || *method == "playback.update" ||
+         *method == "input.dispatch" || *method == "media.seek")) return false;
+    if (c.output.empty()) c.writing = now;
+    c.output += frame(protocol_.receive(c.protocol, request, &admission));
+    return true;
+  };
   size_t consumed = 0;
-  for (int handled = 0; handled < 8 && !c.waits_for_frame && c.input.size() - consumed >= 4; ++handled) {
+  // Limit work per loop to preserve frame/input responsiveness under a flood.
+  for (int handled = 0; handled < 8 && !c.waits_for_frame;) {
+    // A frame being admitted off the loop, then its result, comes before
+    // anything later in the input.
+    if (c.admitting.valid()) {
+      if (c.admitting.wait_for(std::chrono::seconds(0)) != std::future_status::ready) break;
+      c.pending = c.admitting.get();
+    }
+    if (c.pending) {
+      // frame() refuses a reply over the frame limit. That must reach the
+      // peer as an error, never leave poll(): the host treats an exception
+      // from here as fatal. The command may already have run by then.
+      try {
+        if (c.pending->reply) {
+          if (c.output.empty()) c.writing = now;
+          c.output += frame(*c.pending->reply);
+        } else if (!execute(*c.pending)) { c.waits_for_frame = true; break; }
+      } catch (const Error& e) {
+        if (c.output.empty()) c.writing = now;
+        c.output += frame({{"v", 1}, {"id", nullptr}, {"error", {{"code", e.code}, {"message", e.what()}}}});
+      }
+      c.pending.reset();
+      c.reading = now;
+      ++handled;
+      if (c.output.size() > 2 * max_frame) return false;
+      continue;
+    }
+    if (c.input.size() - consumed < 4) break;
     uint32_t length = 0;
     for (int i = 0; i < 4; ++i) length = (length << 8) | static_cast<unsigned char>(c.input[consumed + i]);
     if (length == 0 || length > max_frame) return false;
     if (c.input.size() - consumed < length + 4) break;
-    if(c.output.empty())c.writing=now;
-    try {
-      auto request = parse(std::string_view(c.input).substr(consumed + 4, length));
-      const auto method = request.find("method");
-      // These commands require renderer input or enforcement by the worker
-      // lifecycle. Keep the complete frame in order on this connection; its
-      // protocol deadline is still checked when the frame loop resumes.
-      if (phase == Phase::swap && method != request.end() &&
-          (*method == "artworkPermissions.set" || *method == "policy.set" || *method == "playback.update" ||
-           *method == "input.dispatch" || *method == "media.seek")) {
-        c.waits_for_frame = true;
-        break;
-      }
-      c.output += frame(protocol_.receive(c.protocol, request));
-    }
-    catch (const Error& e) { c.output += frame({{"v", 1}, {"id", nullptr}, {"error", {{"code", e.code}, {"message", e.what()}}}}); }
+    // Every frame is admitted the same way, so a request means the same
+    // whatever its size. A large one would hold the loop for tens to hundreds
+    // of milliseconds, so the worker takes a copy of its bytes; a small one
+    // is admitted here. Either way the next turn of this loop runs it.
+    if (length >= admission_threshold_) c.admitting = submit(c.input.substr(consumed + 4, length));
+    else c.pending = admit_frame(std::string_view(c.input).substr(consumed + 4, length));
     consumed += length + 4;
-    c.reading=now;
-    if (c.output.size() > 2 * max_frame) return false;
   }
   if (consumed > 0) c.input.erase(0, consumed);
   // A peer that has ended its input gets its replies but no further events.
@@ -156,7 +223,7 @@ bool Server::service(Client& c, Phase phase) {
   // left: the per-pass limit can leave complete requests for the next pass,
   // and a frame held for the frame phase still runs first. An incomplete
   // frame can never complete.
-  if (c.eof && c.output.empty() && !c.waits_for_frame) {
+  if (c.eof && c.output.empty() && !c.waits_for_frame && !c.admitting.valid() && !c.pending) {
     bool complete = false;
     if (c.input.size() >= 4) {
       uint32_t length = 0;
@@ -171,7 +238,13 @@ void Server::poll(Phase phase) {
   int fd = accept(listener_, nullptr, nullptr);
   if (fd >= 0) {
     if (clients_.size() >= 8 || !trusted(fd)) close(fd);
-    else { nonblocking(fd); clients_.push_back({fd, {}, {}, {}, 0, clock_(), 0, 0}); }
+    else {
+      nonblocking(fd);
+      Client client;
+      client.fd = fd;
+      client.connected = clock_();
+      clients_.push_back(std::move(client));
+    }
   }
   for (auto it = clients_.begin(); it != clients_.end();) {
     if (service(*it, phase)) ++it;

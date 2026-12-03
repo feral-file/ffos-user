@@ -36,12 +36,28 @@ struct Occurrence {
   }
 };
 
+// The checks a playlist must pass to be cast. Pure: it reads only its
+// arguments, so admission may run it off the host loop. `serialized_bytes` is
+// the length of the document's compact JSON, which the caller already has.
+void validate_playlist_document(const Json& playlist, bool restoring, size_t serialized_bytes);
+
 // Called only on the host event loop. The renderer consumes desired() and
 // returns occurrence-scoped observations; it never receives command authority.
 class Playback {
  public:
   explicit Playback(Store& store);
-  Json command(std::string_view method, const Json& params);
+  // With `admitted`, params may name a playlist by reference: the caller
+  // passed the document to admit() first. Only the protocol layer does, for a
+  // document it parsed and validated off the host loop.
+  Json command(std::string_view method, const Json& params, bool admitted = false);
+  // Holds a document for the command that follows and returns its reference.
+  // When admission validated it, that command does not validate it again,
+  // even if an older copy with the same bytes (restored from disk, so never
+  // validated for a live cast) is the one held.
+  Json admit(const DocumentPtr& document) {
+    admitted_valid_ = document->validated ? document->digest : std::string();
+    return documents_.intern(document);
+  }
   void import_legacy(const Json& records);
   void system_boot(const std::string& id);
   // With `references`, each playlist document is replaced by a reference
@@ -160,6 +176,8 @@ class Playback {
   // state_ and every `next` built from it hold references, so copying a state
   // copies no document.
   Documents documents_;
+  // Digest admit() vouched for; cleared when the command it preceded ends.
+  std::string admitted_valid_;
   const Json& doc(const Json& slot) const { return documents_.resolve(slot); }
   // Replaces each document a state holds inline with its reference.
   void intern_documents(Json& state);
@@ -188,6 +206,8 @@ class Playback {
   void refresh_display(Occurrence& occurrence);
   bool allowed(const Json& item, const Json& state) const;
   void validate_playlist(const Json& playlist, bool restoring = false) const;
+  // Validates the document a cast's slot names, unless admission already did.
+  void validate_cast(const Json& slot) const;
   void validate_state() const;
   double duration() const;
 };

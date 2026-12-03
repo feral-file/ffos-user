@@ -1,8 +1,10 @@
 #include "ff/server.hpp"
+#include "ff/sha256.hpp"
 #include <arpa/inet.h>
 #include <filesystem>
 #include <cstring>
 #include <iostream>
+#include <fcntl.h>
 #include <poll.h>
 #include <fstream>
 #include <sys/socket.h>
@@ -251,6 +253,141 @@ int main(int argc,char** argv){
       auto replies=read_frames(large_reply,1,[&]{server.poll();});
       check(replies.size()==1&&replies[0]["result"]["snapshot"]["playlist"]["items"].size()==900,"a large reply arrives whole");
       close(large_reply);server.poll();
+    }
+    {
+      // Admission off the host loop (feral-file#3597 step 3): a large frame is
+      // parsed, and its playlist validated, on a worker thread. A low
+      // threshold exercises that path with small documents.
+      ff::Store admit_store((directory/"admit.sqlite").string());ff::Playback admitted(admit_store);ff::Protocol admit_protocol(admitted);
+      const auto admit_path=(directory/"asock").string();
+      ff::Server admit_server(admit_path,admit_protocol,[&]{return now;},2048);
+      const auto pass=[&]{admit_server.poll();};
+      // A frame larger than the socket buffer only fits while the server
+      // reads, so the send is interleaved with server passes.
+      const auto send_polled=[&](int fd,const ff::Json& request){
+        // O_NONBLOCK, not MSG_DONTWAIT: macOS blocks a large send on a Unix
+        // socket despite the flag.
+        fcntl(fd,F_SETFL,fcntl(fd,F_GETFL)|O_NONBLOCK);
+        const auto wire=ff::frame(request);size_t sent=0;
+        for(int tries=0;sent<wire.size()&&tries<100000;++tries){
+          const auto n=send(fd,wire.data()+sent,wire.size()-sent,MSG_DONTWAIT);
+          if(n>0)sent+=static_cast<size_t>(n);else pass();
+        }
+        check(sent==wire.size(),"send a large request");
+      };
+      int peer=connect_to(admit_path);pass();
+      send_polled(peer,{{"v",1},{"id","h"},{"method","hello"},{"params",{{"client","admit-test"},{"versions",{2,1}}}}});
+      auto greeting=read_frames(peer,1,pass);check(greeting.size()==1,"hello before admission");
+      const auto instance=greeting[0]["result"]["instance"];
+      const auto large=[](const std::string& id,int count,const std::string& scheme="https://"){
+        ff::Json items=ff::Json::array();
+        for(int i=0;i<count;++i)items.push_back({{"id",id+std::to_string(i)},{"source",scheme+"example.org/"+std::string(200,'a')+std::to_string(i)}});
+        return ff::Json{{"id",id},{"items",items}};
+      };
+      const auto mutate=[&](const std::string& id,const char* method,ff::Json params,const std::string& key,uint64_t generation){
+        return ff::Json{{"v",1},{"id",id},{"method",method},{"params",std::move(params)},{"instance",instance},
+                        {"generation",generation},{"deadlineMs",ff::wall_ms()+20000},{"key",key}};
+      };
+      // A large cast, then a small read pipelined behind it: both answered,
+      // in order, and the read already sees the cast.
+      const auto first=large("first",40);
+      send_polled(peer,mutate("cast","playback.replace",{{"playlist",first}},"k1",admitted.generation()));
+      send_polled(peer,{{"v",1},{"id","read"},{"method","state.get"},{"params",ff::Json::object()},{"deadlineMs",ff::wall_ms()+20000}});
+      auto replies=read_frames(peer,2,pass);
+      check(replies.size()==2&&replies[0]["id"]=="cast"&&replies[0].contains("result")&&replies[1]["id"]=="read","an admitted cast and a later read are answered in order");
+      check(replies[1]["result"]["playlistRef"]["itemCount"]==40&&admitted.document(admitted.state()["playlist"])==first,"the admitted document is the one cast");
+      check(admitted.playlist_for(replies[1]["result"]["playlistRef"]["digest"].get<std::string>())->validated,"the admitted document was validated off the loop");
+      // The same request again (same key) returns the receipt and runs nothing.
+      const auto generation=admitted.generation();
+      auto retry=mutate("again","playback.replace",{{"playlist",first}},"k1",1);
+      send_polled(peer,retry);
+      replies=read_frames(peer,1,pass);
+      check(replies.size()==1&&replies[0]["id"]=="again"&&replies[0].contains("result")&&admitted.generation()==generation,"a retried large cast returns its receipt");
+      // A playlist the player refuses: the request's own id and code, and the
+      // current playlist stays.
+      send_polled(peer,mutate("bad","playback.replace",{{"playlist",large("bad",40,"gopher://")}},"k2",admitted.generation()));
+      replies=read_frames(peer,1,pass);
+      check(replies.size()==1&&replies[0]["id"]=="bad"&&replies[0]["error"]["code"]=="playlist_invalid"&&admitted.document(admitted.state()["playlist"])["id"]=="first","an invalid large playlist is refused with the request id");
+      // The checks receive() makes first still win over the playlist.
+      send_polled(peer,mutate("stale","playback.replace",{{"playlist",large("bad",40,"gopher://")}},"k3",admitted.generation()+7));
+      replies=read_frames(peer,1,pass);
+      check(replies.size()==1&&replies[0]["error"]["code"]=="stale_generation","a stale generation is reported before the playlist is judged");
+      // A large frame that is not JSON is answered, and the connection lives.
+      const std::string junk(4096,'x');const uint32_t size=htonl(static_cast<uint32_t>(junk.size()));
+      check(send(peer,&size,4,0)==4&&send(peer,junk.data(),junk.size(),0)==static_cast<ssize_t>(junk.size()),"send a large frame that is not JSON");
+      replies=read_frames(peer,1,pass);
+      check(replies.size()==1&&replies[0]["id"].is_null()&&replies[0]["error"]["code"]=="invalid_json","a large frame that is not JSON is refused");
+      // A boot playlist takes the same path.
+      send_polled(peer,mutate("boot","boot.set",{{"playlist",large("boot",40)}},"k4",admitted.generation()));
+      replies=read_frames(peer,1,pass);
+      check(replies.size()==1&&replies[0].contains("result")&&admitted.document(admitted.state()["boot"]["playlist"])["id"]=="boot","a large boot playlist is admitted");
+      // A large playback.update still waits for the frame phase.
+      ff::Json refreshed=large("first",41)["items"];
+      send_polled(peer,mutate("update","playback.update",{{"items",refreshed}},"k5",admitted.generation()));
+      for(int i=0;i<200;++i){admit_server.poll(ff::Server::Phase::swap);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+      check(recv(peer,buffer,1,MSG_DONTWAIT|MSG_PEEK)<0,"a large update admitted during a swap waits for the frame phase");
+      replies=read_frames(peer,1,pass);
+      check(replies.size()==1&&replies[0]["id"]=="update"&&replies[0].contains("result")&&admitted.document(admitted.state()["playlist"])["items"].size()==41,"the held update runs in the frame phase");
+      // One request is one request on either side of the threshold: a retry
+      // whose frame crosses it (a longer id) still gets its receipt.
+      const auto tiny=large("tiny",4);
+      auto small_first=mutate("s","playback.replace",{{"playlist",tiny}},"k7",admitted.generation());
+      check(ff::frame(small_first).size()<2048,"the first frame is under the threshold");
+      send_polled(peer,small_first);replies=read_frames(peer,1,pass);
+      check(replies.size()==1&&replies[0].contains("result"),"a small cast is applied");
+      const auto after_small=admitted.generation();
+      auto long_retry=small_first;long_retry["id"]=std::string(64,'r');long_retry["deadlineMs"]=ff::wall_ms()+20000;
+      // Padding that is not part of the request: JSON whitespace between members.
+      auto padded=long_retry.dump();padded.insert(1,std::string(4096,' '));
+      const uint32_t padded_size=htonl(static_cast<uint32_t>(padded.size()));
+      fcntl(peer,F_SETFL,fcntl(peer,F_GETFL)&~O_NONBLOCK);
+      std::thread padded_writer([&]{send(peer,&padded_size,4,0);send(peer,padded.data(),padded.size(),0);});
+      replies=read_frames(peer,1,pass);padded_writer.join();
+      check(replies.size()==1&&replies[0].contains("result")&&admitted.generation()==after_small,"a retry across the admission threshold returns the receipt");
+      // A frame that spells out the reference of an admitted request, under
+      // its key, is a different operation.
+      const auto held_digest=admitted.playlist_for(ff::sha256_hex(tiny.dump()))?ff::sha256_hex(tiny.dump()):std::string();
+      check(!held_digest.empty(),"the small cast's document is held");
+      send_polled(peer,mutate("forged","playback.replace",{{"playlist",{{"ref",held_digest}}}},"k7",admitted.generation()));
+      replies=read_frames(peer,1,pass);
+      check(replies.size()==1&&replies[0]["error"]["code"]=="idempotency_conflict","a spelled-out reference cannot collect an admitted request's receipt");
+      send_polled(peer,mutate("forged2","playback.replace",{{"playlist",{{"ref",held_digest}}}},"k8",admitted.generation()));
+      replies=read_frames(peer,1,pass);
+      check(replies.size()==1&&replies[0]["error"]["code"]=="playlist_invalid","a spelled-out reference is not a playlist");
+      // The command's own checks answer before the playlist's verdict, at any size.
+      auto unknown=mutate("unknown","playback.replace",{{"playlist",large("bad",40,"gopher://")},{"bogus",true}},"k9",admitted.generation());
+      send_polled(peer,unknown);replies=read_frames(peer,1,pass);
+      check(replies.size()==1&&replies[0]["error"]["code"]=="invalid_params","an unknown param is reported before an invalid large playlist");
+      // A clear ignores its playlist, valid or not, at any size.
+      send_polled(peer,mutate("clear","boot.set",{{"clear",true},{"playlist",large("bad",40,"gopher://")}},"k10",admitted.generation()));
+      replies=read_frames(peer,1,pass);
+      check(replies.size()==1&&replies[0].contains("result")&&admitted.state()["boot"].is_null(),"a clear with a large invalid playlist still clears");
+      // admit_frame() leaves alone what is not a playlist to take out.
+      {
+        const auto probe=[](ff::Json request){return ff::admit_frame(request.dump());};
+        check(!probe({{"method","playback.replace"},{"params",7}}).document,"non-object params are left to receive()");
+        check(!probe({{"method","playback.replace"},{"params",{{"playlist","text"}}}}).document,"a playlist that is not an object is left alone");
+        check(!probe({{"method","playback.replace"},{"params",{{"playlist",{{"ref","abc"}}}}}}).document,"a spelled-out reference is not admitted");
+        check(!probe({{"method","playback.update"},{"params",{{"items",ff::Json::array()}}}}).document,"playback.update carries no document");
+        const auto listing=[](ff::Json source){ff::Json item={{"source",std::move(source)}};return ff::Json{{"items",ff::Json::array({item})}};};
+        const auto wrong=probe({{"method","playback.replace"},{"params",{{"playlist",listing(7)}}}});
+        check(wrong.document&&!wrong.document->validated,"a wrongly typed playlist is handed over unvalidated");
+        const auto good=probe({{"method","playback.replace"},{"params",{{"playlist",listing("https://example.org/a")}}}});
+        check(good.document&&good.document->validated&&ff::Documents::is_reference(good.request["params"]["playlist"]),"a valid playlist is validated and replaced by its reference");
+        check(ff::admit_frame("not json").reply.has_value(),"a frame that is not JSON carries its reply");
+      }
+      // A peer that leaves while its cast is being admitted: the cast still
+      // runs, its reply is dropped, and the server serves on.
+      int leaver=connect_to(admit_path);pass();
+      send_polled(leaver,{{"v",1},{"id","h"},{"method","hello"},{"params",{{"client","leaver"},{"versions",{1}}}}});
+      check(read_frames(leaver,1,pass).size()==1,"the leaver negotiates");
+      send_polled(leaver,mutate("gone","playback.replace",{{"playlist",large("gone",40)}},"k6",admitted.generation()));
+      close(leaver);
+      for(int i=0;i<50;++i){pass();std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+      send_polled(peer,{{"v",1},{"id","alive"},{"method","state.get"},{"params",ff::Json::object()},{"deadlineMs",ff::wall_ms()+20000}});
+      replies=read_frames(peer,1,pass);
+      check(replies.size()==1&&replies[0]["id"]=="alive","the server serves on after a peer left mid-admission");
+      close(peer);pass();
     }
     check_slow_swap(server,playback,path);
     std::filesystem::remove_all(directory);std::cout<<"socket framing, deadlines and slow presentation checks passed\n";

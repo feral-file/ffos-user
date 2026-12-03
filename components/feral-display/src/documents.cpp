@@ -3,13 +3,14 @@
 #include <algorithm>
 
 namespace ff {
-DocumentPtr make_document(Json json) {
+std::shared_ptr<Document> build_document(Json json) {
   auto document = std::make_shared<Document>();
   document->text = json.dump();
   document->digest = sha256_hex(document->text);
   document->json = std::move(json);
   return document;
 }
+DocumentPtr make_document(Json json) { return build_document(std::move(json)); }
 
 // A playlist always has `items`, so an object whose only member is a string
 // `ref` cannot be one.
