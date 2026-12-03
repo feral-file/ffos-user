@@ -48,14 +48,22 @@ std::string frame(const Json& value) {
 // playlists (the watchdog) is served correctly by the reference form; one that
 // needs them could not have read them anyway.
 //
-// The margin covers everything in a snapshot besides the documents (history
-// is bounded at 1 MiB) and the reply envelope.
+// The size is the reply as that reader would get it: the reference-form
+// snapshot, which is small and already in hand, plus the stored length of
+// every document the inline form carries instead (counted once per place it
+// appears), plus the envelope around the snapshot. The reference objects the
+// inline form leaves out are counted too, so the estimate errs high by a few
+// hundred bytes, never low. Anything that still fits 4 MiB stays inline, as a
+// released version 1 reader requires: it refuses the reference form.
 constexpr size_t released_frame_bytes = 4 * 1024 * 1024;
-constexpr size_t snapshot_margin_bytes = 1536 * 1024;
+// The largest envelope around a snapshot: a hello result (capabilities,
+// limits) or an event header, with room to spare.
+constexpr size_t envelope_bytes = 16 * 1024;
 Json Protocol::snapshot_for(const Connection& connection) const {
-  const bool references = connection.version >= 2 ||
-                          playback_.inline_document_bytes() + snapshot_margin_bytes > released_frame_bytes;
-  return playback_.snapshot(references);
+  auto references = playback_.snapshot(true);
+  if (connection.version >= 2) return references;
+  const size_t inline_size = references.dump().size() + playback_.inline_document_bytes() + envelope_bytes;
+  return inline_size > released_frame_bytes ? references : playback_.snapshot(false);
 }
 Admission admit_frame(std::string_view body) {
   Admission admission;

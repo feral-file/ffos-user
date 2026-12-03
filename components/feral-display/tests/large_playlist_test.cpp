@@ -235,6 +235,18 @@ int main() {
                   ff::frame(reply).size() < 4 * 1024 * 1024 && reply["result"]["host"] == "responsive",
               "a version 1 status over 4 MiB is sent with references and fits the released frame");
       }
+      // Within the released caps the inline form is kept whenever the whole
+      // reply fits 4 MiB, even with documents in several places (PR #547
+      // review): a released version 1 controld refuses the reference form.
+      p.command("playback.replace", {{"playlist", playlist("near", 900, 900 * 1024)}}); present(p);
+      p.command("schedule.set", {{"playlist", playlist("later", 900, 900 * 1024)}, {"atMs", 9000000000000}});
+      const auto near = ask("state.get");
+      check(near["result"]["playlist"]["id"] == "near" && near["result"]["presentedPlaylist"]["id"] == "near" &&
+                near["result"]["schedule"]["playlist"]["id"] == "later" && !near["result"].contains("playlistRef") &&
+                ff::frame(near).size() > 2 * 1024 * 1024 && ff::frame(near).size() < 4 * 1024 * 1024,
+            "a version 1 snapshot that fits 4 MiB stays inline, documents in three places included");
+      p.command("schedule.set", {{"clear", true}});
+      p.command("playback.replace", {{"playlist", large}}); present(p);
       ff::Connection again;
       const auto greeting = hello(wire, again, {1});
       check(ff::frame(greeting).size() < 4 * 1024 * 1024 && greeting["result"]["snapshot"].contains("playlistRef"),
