@@ -41,7 +41,9 @@ type displayedSelector struct {
 // the item are both client bugs: answering them would mean guessing which
 // of two names the caller meant.
 func parseDisplayedSelector(args map[string]any) (displayedSelector, map[string]any) {
-	for _, other := range []string{"source", "playlistUrl", "dp1_call"} {
+	// dp1_call_gz is resolved into dp1_call before this runs (resolveInlineGz);
+	// it is listed too so a path that skips the resolver still refuses it.
+	for _, other := range []string{"source", "playlistUrl", "dp1_call", dp1CallGzArg} {
 		if _, present := args[other]; present {
 			return displayedSelector{}, errorResponse("invalid_request",
 				"displayed cannot be combined with "+other, false)
@@ -124,12 +126,12 @@ func (h *handler) handleDownloadDisplayedItem(ctx context.Context, args map[stri
 		return h.handleDownloadPlaylistItem(ctx, map[string]any{
 			"playlistUrl": *playerStatus.PlaylistURL,
 			"source":      item.Source,
-		})
+		}, nil)
 	}
 
 	playlistID := ""
 	if playerStatus.Playlist != nil {
-		playlistID = playerStatus.Playlist.ID
+		playlistID = offlinecache.PlaylistRecordKey(playerStatus.Playlist.ID, "", playerStatus.Playlist.Items)
 	}
 	if h.offlineCache.ClearedSinceBarrier(playlistID, barrier, item.Source) {
 		return errorResponse("busy",

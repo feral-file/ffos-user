@@ -15,6 +15,7 @@ import (
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 	"go.uber.org/zap"
 
+	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
 	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
 )
 
@@ -853,6 +854,9 @@ type service struct {
 	// call closes that window: a clear that races an active capture
 	// simply waits for it to finish saving before sweeping.
 	captureMu sync.Mutex
+	// clearing covers the interval between a clear's state reservation and
+	// its disk deletion. Capsule publication checks it under mu.
+	clearing map[string]int
 
 	// playlistRecordMu serializes writes to the playlist INDEX record (the
 	// offline displayPlaylist-by-URL fallback) against ClearPlaylist's
@@ -1389,8 +1393,12 @@ func (s *service) reserveForClear(keys map[string]bool) (res clearReservation, b
 			return clearReservation{}, key, ErrItemBusy
 		}
 	}
+	if s.clearing == nil {
+		s.clearing = make(map[string]int)
+	}
 	res.settled = make(map[string]bool, len(keys))
 	for key := range keys {
+		s.clearing[key]++
 		if st, tracked := s.state[key]; tracked && st != StateNotCached {
 			res.settled[key] = true
 		}
@@ -1421,6 +1429,17 @@ func (s *service) reserveForClear(keys map[string]bool) (res clearReservation, b
 	// and is cosmetic: dequeueAdmitted re-derives it from whatever is
 	// actually queued on the next scan.
 	return res, "", nil
+}
+
+func (s *service) finishClear(keys map[string]bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key := range keys {
+		s.clearing[key]--
+		if s.clearing[key] == 0 {
+			delete(s.clearing, key)
+		}
+	}
 }
 
 // clearReservation is what a reserveForClear call took away from clients,
@@ -1936,19 +1955,20 @@ func (s *service) DownloadPlaylist(ctx context.Context, playlistRaw json.RawMess
 	if !s.started.Load() {
 		return 0, 0, ErrServiceNotStarted
 	}
-	var playlist dp1playlist.Playlist
+	// dp1.Playlist, never the upstream type: playback decodes with it, so the
+	// cache must too. The upstream type lets a case variant ("itemſ") override
+	// the member the schema checked.
+	var playlist dp1.Playlist
 	if err := s.json.Unmarshal(playlistRaw, &playlist); err != nil {
 		return 0, 0, fmt.Errorf("offline cache: parse playlist: %w", err)
 	}
-	if playlist.ID == "" {
-		return 0, 0, errors.New("offline cache: playlist has no id")
-	}
+	key := PlaylistRecordKey(playlist.ID, sourceURL, playlist.Items)
 
 	// Sample the playlist's clear-epoch before the classify loop so a
 	// ClearPlaylist landing during classification is detected before the
 	// save below and cannot resurrect the cleared playlist record — see
 	// playlistClearEpoch's doc.
-	plEpoch := s.currentPlaylistEpoch(playlist.ID)
+	plEpoch := s.currentPlaylistEpoch(key)
 
 	// Classification only decides WHICH items are eligible — it must
 	// never itself start any work. Enqueuing is deliberately deferred
@@ -2014,7 +2034,7 @@ func (s *service) DownloadPlaylist(ctx context.Context, playlistRaw json.RawMess
 	// nothing has been enqueued yet and the per-item epoch checks in the
 	// enqueue loop below would abort every item anyway, so it is reported
 	// as a clean 0-queued/no-error outcome.
-	saved, err := s.savePlaylistAndURLIndex(playlist.ID, playlistRaw, sourceURL, plEpoch, segments)
+	saved, err := s.savePlaylistAndURLIndex(key, playlistRaw, sourceURL, plEpoch, segments)
 	if err != nil {
 		// Nothing has been enqueued yet at this point — a save failure
 		// here starts no background work at all, matching this error
@@ -2199,12 +2219,10 @@ func (s *service) IndexPlaylistForOfflineDisplay(playlistRaw json.RawMessage, so
 	if !s.started.Load() {
 		return ErrServiceNotStarted
 	}
-	var playlist dp1playlist.Playlist
+	// Same decode as DownloadPlaylist, so both derive one record key.
+	var playlist dp1.Playlist
 	if err := s.json.Unmarshal(playlistRaw, &playlist); err != nil {
 		return fmt.Errorf("offline cache: parse playlist: %w", err)
-	}
-	if playlist.ID == "" {
-		return errors.New("offline cache: playlist has no id")
 	}
 	// saved==false means a ClearPlaylist won the race and the write was
 	// skipped. That is reported as ErrPlaylistSaveClearedRace rather than
@@ -2214,7 +2232,8 @@ func (s *service) IndexPlaylistForOfflineDisplay(playlistRaw json.RawMessage, so
 	// playlist body that was never written. Callers using this purely for
 	// the best-effort by-URL index treat the sentinel as the benign no-op
 	// it is for them.
-	saved, err := s.savePlaylistAndURLIndex(playlist.ID, playlistRaw, sourceURL, sampledEpoch, segments)
+	key := PlaylistRecordKey(playlist.ID, sourceURL, playlist.Items)
+	saved, err := s.savePlaylistAndURLIndex(key, playlistRaw, sourceURL, sampledEpoch, segments)
 	if err != nil {
 		return err
 	}
@@ -2908,10 +2927,12 @@ func (s *service) oldestEvictableItem(excludeKey string, warmingSet map[string]b
 // without bound — purely as a side effect of having been cleared.
 func (s *service) ClearItem(source string) error {
 	key := SourceKey(source)
-	res, _, err := s.reserveForClear(map[string]bool{key: true})
+	keys := map[string]bool{key: true}
+	res, _, err := s.reserveForClear(keys)
 	if err != nil {
 		return fmt.Errorf("offline cache: clear item %s: %w", truncateSourceForLog(source), err)
 	}
+	defer s.finishClear(keys)
 	removed, err := s.store.DeleteItem(key)
 	if err != nil {
 		// Knowingly silent on the observer: the record survived, so the
@@ -3022,7 +3043,8 @@ func (s *service) ClearPlaylist(playlistID string) error {
 		return fmt.Errorf("offline cache: load playlist %s: %w", playlistID, err)
 	}
 
-	var playlist dp1playlist.Playlist
+	// Same decode as DownloadPlaylist: a record it accepted must clear.
+	var playlist dp1.Playlist
 	if err := s.json.Unmarshal(raw, &playlist); err != nil {
 		return fmt.Errorf("offline cache: parse playlist %s: %w", playlistID, err)
 	}
@@ -3055,6 +3077,7 @@ func (s *service) ClearPlaylist(playlistID string) error {
 		return fmt.Errorf("offline cache: clear playlist %s: item %s: %w",
 			playlistID, truncateSourceForLog(sourceOf[busyKey]), err)
 	}
+	defer s.finishClear(keys)
 	// Before any not_cached is emitted below — see
 	// awaitQueuedNotifications' doc for the inversion it prevents.
 	res.awaitQueuedNotifications()

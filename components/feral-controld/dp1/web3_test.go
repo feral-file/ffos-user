@@ -111,7 +111,7 @@ func TestResolveSeriesCastPlan_MapsWeb3EditionsInThePlan(t *testing.T) {
 	a, b := editionItem("a"), editionItem("b")
 	a.Source = "web3://" + generator + ":1/getTokenHtml/" + digitalSoulContract + "/1"
 	b.Source = "web3://" + generator + ":1/getTokenHtml/" + digitalSoulContract + "/2"
-	serveEditions(ts, "playlist-1", "item-series", editionsBody(2, a, b))
+	serveEditions(ts, "playlist-1", itemSeriesID, editionsBody(2, a, b))
 	ts.mockJSON.EXPECT().Unmarshal(gomock.Any(), gomock.Any()).AnyTimes().
 		DoAndReturn(func(data []byte, v interface{}) error { return json.Unmarshal(data, v) })
 

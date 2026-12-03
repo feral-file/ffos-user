@@ -228,6 +228,12 @@ type ClearFence interface {
 	ClearedSinceBarrier(playlistID string, barrier uint64, sources ...string) bool
 }
 
+// deviceLocalBrowserPolicyVersion is the response-policy version every
+// device-local resource is stamped with (onchfsResources, web3Resources), and
+// the lowest one the native host will serve (feral-display cache_client).
+// Raise it together with the host's check.
+const deviceLocalBrowserPolicyVersion = 2
+
 // errDeviceLocalCleared reports a job whose work was cleared while it was read.
 var errDeviceLocalCleared = errors.New("device-local: the work was cleared while it was being read")
 
@@ -353,12 +359,20 @@ func (m *DeviceLocalMaterializer) Ensure(ctx context.Context, items []dp1playlis
 // went missing (swept by a store without the publish guard, or removed by
 // hand) would otherwise stay "fresh" and unplayable until it expired; this
 // way the next display request rebuilds it.
+//
+// Likewise a record written under an older response policy: the native host
+// refuses every resource below deviceLocalBrowserPolicyVersion, so a record a
+// previous release saved would stay "fresh" and unplayable for the rest of
+// its 27 days. Treating it as stale rebuilds it from chain on next use.
 func (m *DeviceLocalMaterializer) fresh(source string, margin time.Duration) bool {
 	rec, err := m.store.LoadItem(SourceKey(source))
 	if err != nil || rec == nil || !rec.Coverage.Complete || !rec.freshForPlayback(m.now().Add(margin)) {
 		return false
 	}
 	for _, res := range rec.Resources {
+		if res.BrowserPolicyVersion < deviceLocalBrowserPolicyVersion {
+			return false
+		}
 		if res.SHA256 == "" {
 			continue
 		}
@@ -717,6 +731,17 @@ func onchfsResources(o contentpath.Onchfs, source string, tree *onchfs.Tree, fre
 	resources := make([]Resource, 0, len(paths)+4)
 	urls := map[string]bool{}
 	add := func(r Resource) {
+		// The virtual origin's complete response policy is synthesized here from
+		// the verified onchfs tree. No artist HTTP headers were discarded.
+		r.BrowserPolicyVersion = deviceLocalBrowserPolicyVersion
+		r.HeaderFields = []HeaderField{{Name: "Access-Control-Allow-Origin", Value: "*"}}
+		if r.ContentType != "" {
+			r.HeaderFields = append(r.HeaderFields, HeaderField{Name: "Content-Type", Value: r.ContentType})
+		}
+		if r.IsRedirect() {
+			r.HeaderFields = append(r.HeaderFields, HeaderField{Name: "Location", Value: r.RedirectTo})
+		}
+
 		if !urls[r.URL] {
 			urls[r.URL] = true
 			resources = append(resources, r)

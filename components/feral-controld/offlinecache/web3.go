@@ -85,13 +85,22 @@ func web3Resources(w contentpath.Web3, source string, work *web3.Work, freshUnti
 			continue
 		}
 		seen[u] = true
+		// The complete response policy is synthesized here, as onchfsResources
+		// does: a contract call carries no HTTP headers to discard. The stamp
+		// is what the native host and DeviceLocalMaterializer.fresh require;
+		// without it every web3 record reads stale and is refused.
 		resources = append(resources, Resource{
-			URL:         u,
-			Status:      200,
-			SHA256:      sha,
-			ContentType: contentType,
-			Headers:     map[string]string{"Access-Control-Allow-Origin": "*"},
-			FreshUntil:  freshUntil,
+			URL:                  u,
+			Status:               200,
+			SHA256:               sha,
+			ContentType:          contentType,
+			Headers:              map[string]string{"Access-Control-Allow-Origin": "*"},
+			BrowserPolicyVersion: deviceLocalBrowserPolicyVersion,
+			HeaderFields: []HeaderField{
+				{Name: "Access-Control-Allow-Origin", Value: "*"},
+				{Name: "Content-Type", Value: contentType},
+			},
+			FreshUntil: freshUntil,
 		})
 	}
 	return resources, blobs, nil

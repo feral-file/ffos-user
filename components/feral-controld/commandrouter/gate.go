@@ -136,11 +136,13 @@ func DefaultGateConfig() GateConfig {
 
 		// Heavy: the externally reachable display path and other costly work.
 		commands.CMD_DISPLAY_PLAYLIST:         heavy,
+		commands.CMD_DISPLAY_CAPSULE:          {Rate: heavy.Rate, Burst: heavy.Burst, Weight: heavy.Weight},
 		commands.CMD_DISPLAY_DEFAULT_PLAYLIST: heavy,
 		commands.CMD_REFRESH_ARTWORK:          heavy,
 		commands.CMD_PLAY_RECENTLY_PLAYED:     heavy,
 		commands.CMD_UPLOAD_LOGS:              heavy,
 		commands.CMD_SSH_ACCESS:               heavy,
+		commands.CMD_CLEAR_DISPLAY_CACHE:      disruptive,
 
 		// runNetworkDiagnostics holds its dispatch slot for up to ~25 s of
 		// live probe work and is reachable from the unauthenticated LAN hub,
@@ -210,6 +212,12 @@ func DefaultGateConfig() GateConfig {
 		// query tier like getRecentlyPlayed; the handler rejects a non-empty
 		// request for the same dedupe-key reason.
 		commands.CMD_GET_MEDIA_HEALTH: query,
+		// getPlaylistItems reads one player snapshot (the whole document on a
+		// version 1 player) and the store for one page, so it is a query like
+		// getMediaHealth; its request is parsed strictly for the same
+		// dedupe-key reason. setStatusForm is an in-memory write with no I/O
+		// and stays at the Default budget.
+		commands.CMD_GET_PLAYLIST_ITEMS: query,
 
 		// High-frequency input events: shared generous budget.
 		commands.CMD_KEYBOARD_EVENT:             input,

@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/config"
 	constants "github.com/feral-file/ffos-user/components/feral-controld/constant"
 	"github.com/feral-file/ffos-user/components/feral-controld/devicename"
@@ -33,13 +32,17 @@ type versionCache struct {
 	mu        sync.RWMutex
 }
 
+type PresentationSource interface {
+	PresentationURL(context.Context) (string, error)
+}
+
 type deviceStatus struct {
 	json       wrapper.JSON
 	os         wrapper.OS
 	exec       wrapper.Exec
 	httpClient wrapper.HTTPClient
 	io         wrapper.IO
-	cdp        cdp.CDP
+	player     PresentationSource
 	cache      *versionCache
 
 	// lastOutage, when wired (SetLastOutageSource), serves the netlog
@@ -67,7 +70,7 @@ func NewDeviceStatus(
 	exec wrapper.Exec,
 	httpClient wrapper.HTTPClient,
 	io wrapper.IO,
-	cdpClient cdp.CDP,
+	player PresentationSource,
 ) DeviceStatus {
 	return &deviceStatus{
 		json:       json,
@@ -75,7 +78,7 @@ func NewDeviceStatus(
 		exec:       exec,
 		httpClient: httpClient,
 		io:         io,
-		cdp:        cdpClient,
+		player:     player,
 		cache:      &versionCache{},
 	}
 }
@@ -167,7 +170,7 @@ type DeviceStatusResponse struct {
 	MACInfo             map[string]string `json:"macInfo,omitempty"`
 	Volume              *int              `json:"volume,omitempty"`
 	IsMuted             *bool             `json:"isMuted,omitempty"`
-	DisplayURL          *string           `json:"displayURL,omitempty"` // Chrome UI URL from CDP; omitted if unavailable.
+	DisplayURL          *string           `json:"displayURL,omitempty"` // Device UI URI, with legacy step=qr hint; omitted if host unavailable.
 	// DeviceName is the owner's label for this unit, empty when nobody has set
 	// one. Deliberately no omitempty, for the same reason as Contract above:
 	// its PRESENCE is the capability signal a controller gates its rename
@@ -183,6 +186,33 @@ type DeviceStatusResponse struct {
 	// §11), from SetControlStatusSource; omitted while control.enabled is
 	// false. Typed any so this package does not depend on package control.
 	Control any `json:"control,omitempty"`
+	// LANHost is the device's LAN IPv4 literal, the same value as the claim
+	// QR's host field (docs/ff1-control-v1.md §11): the source address of the
+	// default route, and only when it is private or link-local. Omitted when
+	// unknown. A paired phone remembers it to reach the hub when mDNS is
+	// blocked, and trusts it only after a sealed reply from that address
+	// verifies under the device's pinned key (feral-file#3597 part D); this
+	// field is a hint, never proof. Plaintext readers of device status
+	// already see MAC addresses and the SSID, so it adds little exposure.
+	// Being part of the status, a change of address reaches a phone with the
+	// next push through the poller's change hash.
+	LANHost string `json:"lanHost,omitempty"`
+}
+
+// lanHostSource supplies DeviceStatusResponse.LANHost
+// (controlgate.DefaultRouteIPv4 in production). A package-level seam for the
+// same reason as controlStatusSource, and so this package does not import
+// the control gate.
+var lanHostSource atomic.Pointer[func() string]
+
+// SetLANHostSource wires the LAN host source. Call before the poller starts;
+// nil clears it, and the field is then omitted.
+func SetLANHostSource(fn func() string) {
+	if fn == nil {
+		lanHostSource.Store(nil)
+		return
+	}
+	lanHostSource.Store(&fn)
 }
 
 // controlStatusSource supplies DeviceStatusResponse.Control. A package-level
@@ -208,6 +238,9 @@ func (d deviceStatus) GetStatus(ctx context.Context) (*DeviceStatusResponse, err
 	if fn := controlStatusSource.Load(); fn != nil {
 		response.Control = (*fn)()
 	}
+	if fn := lanHostSource.Load(); fn != nil {
+		response.LANHost = (*fn)()
+	}
 
 	// Use errgroup for parallel execution
 	g, ctx := errgroup.WithContext(ctx)
@@ -221,13 +254,13 @@ func (d deviceStatus) GetStatus(ctx context.Context) (*DeviceStatusResponse, err
 	var sleepScheduleStatus *sleepschedule.Status
 	var deviceName string
 
-	// Chrome UI document URL. This is the same target listing the poller uses, but
-	// keeping it here preserves the response shape for direct CMD_DEVICE_STATUS calls.
+	// Report the native device UI URI, never an artwork source/credential.
+	// Device status remains available while the player is absent or recovering.
 	g.Go(func() error {
-		if d.cdp == nil {
+		if d.player == nil {
 			return nil
 		}
-		u, err := d.cdp.PageNavigationURL(ctx)
+		u, err := d.player.PresentationURL(ctx)
 		if err != nil {
 			// Non-fatal: device status remains useful without this field.
 			return nil

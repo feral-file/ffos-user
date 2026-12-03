@@ -228,6 +228,12 @@ retired device's `factoryReset` is the one exception, spec §8). The
 relayer column applies only to an image that still configures a legacy
 relayer (none from the 3.0.0 LAN-open build on, spec §15.4).
 
+Relay v2 (both channels, spec §10) has no column: every plaintext command
+there is refused with the public `{"error":{"code":…}}` of the state
+(`enrollment_required`, `envelope_required`, `locked`), except one request
+in `legacy`, `showPairingQRCode` with exactly
+`{"show":true,"purpose":"enroll"}` (see that command, and spec §7.2).
+
 A refused relayer plaintext command gets the RPC `message`
 `{"ok":false,"error":"envelope_required"|"locked","command":"<name>","message":"<text>"}`:
 `ok:false` and a flat string `error`, the shape every released client
@@ -333,6 +339,12 @@ Example:
 }
 ```
 
+`request.purpose`, optional: `"enroll"` with `show:true` asks a claimed
+`legacy` device (set up under 2.0.x, or released by its owner) to put the
+first-owner invitation on its claim QR (spec §11). A code requested this way
+on a claimed device comes down after 10 minutes on screen without an
+enroll; a later `showPairingQRCode` re-arms or clears that deadline.
+
 Current success response: `{"ok": true}`.
 
 Current error cases:
@@ -340,6 +352,18 @@ Current error cases:
 - Invalid `request.show` shape causes command failure.
 
 Current relayer error response: none standardized; command failure is logged.
+
+Relay v2: in `legacy` this command is the one plaintext request admitted,
+and only with `request` exactly `{"show":true,"purpose":"enroll"}` (those
+two members, `show` the literal `true`). `show:false`, a missing or other
+`purpose`, or any extra member is refused `enrollment_required`. Before the
+command runs the device applies a precheck (spec §7.2): not claimed →
+`enrollment_required`; a live code already on screen, or an earlier request
+still in its gate or paint → `{"ok":true}` with nothing run; three gate runs
+already started from v2 since the daemon started → `rate_limited`. A
+command failure is `command_failed`. Errors are the public
+`{"error":{"code":"…"}}` body in the RPC `message`. The reply is plaintext
+on a public channel and proves nothing to the sender.
 
 ### getDeviceStatus
 
@@ -388,6 +412,15 @@ Current success response example:
 the capability signal: a controller offers renaming when the key exists and
 withholds the affordance when it does not. An empty value means "unnamed, show
 the serial", never "this frame cannot be renamed".
+
+`lanHost` (feral-file/feral-file#3597) is the device's LAN IPv4 literal: the
+source address of its default route, present only when that is a private or
+link-local address — the same value as the claim QR's host field. It rides
+both this reply and the pushed `device_status`, so a changed address reaches
+a phone within one status poll. A controller may remember it to reach the hub
+when mDNS is blocked, but it is a hint, never identity: a controller marks the
+address usable only after a sealed reply from it verifies under the device's
+pinned key, and probes it only from a matching private subnet.
 
 `contract` is always `"2"` on this firmware (equal to the hub's
 `/api/v2/status` contract — one firmware gate, two transports): it lets the
@@ -563,23 +596,22 @@ The player rejects `displayPlaylist` without a known DP1 action
 5-minute URL/dynamic refresher path (`refresh: true`), which does not use this
 default.
 
-When the resolved playlist contains item-level `displayAt` values, controld
-computes an active set
-(`max(displayAt <= now)` items plus items without `displayAt`) and sends only
-that filtered playlist to Chromium. Timezone-less `displayAt` values use device
-local time; values with `Z`/offset are absolute. Date-only (`YYYY-MM-DD`) is
-rejected per DP-1 §3.5.2 (not evergreen). If no playlist item has `displayAt`,
-controld forwards the full playlist unchanged. Controld keeps the resolved full
-playlist in memory while displaying, persists only its refreshable source identity
-after the player accepts the filtered request, and uses the in-memory playlist to
-arm the next `displayAt` transition and to recompute after wake or CDP
-reconnect. After a controld-only restart, the refresher must fetch the source
-again before scheduler cutovers resume; if that fetch fails, controld leaves the
-current player artwork alone and retries later. Static inline player status
-contains only the filtered active set and no stable full-playlist identity, so
-controld does not restart-resume a persisted static inline schedule from player
-status alone.
-Initial display requests and timed / wake / reconnect pushes are force displays
+When a resolved playlist contains `displayAt`, controld validates and compiles
+its dates into a parallel native `activationTimes` array. Timezone-less values
+use device local time, Z/offset values are absolute, and date-only values are
+rejected. It sends the complete source and times to the native host. The host
+persists the plan and executes the newest due cohort plus evergreen works.
+Future-only casts retain the current artwork until activation, but supersede
+older scheduled/pending casts. A later accepted schedule_play survives earlier
+cohort boundaries. Controld restart requires no refetch to resume host timers.
+
+Native refresh updates the full source/plan atomically and retains unchanged
+current occurrences. Refresh commands retain their pre-fetch generation fence.
+Host restart restores current playback; an OS boot applies saved boot intent
+once. Reconnect/wake does not force-recast a playlist. The former Go scheduler
+and document-session behavior below is historical, superseded by this contract.
+
+Legacy implementation (not active in the native session): initial casts and timed / wake / reconnect pushes were force casts
 (`intent.action=now_display`
 without `refresh`) so the player applies the playlist immediately even if the
 current artwork still has remaining duration; the 5-minute URL/dynamic
@@ -613,7 +645,9 @@ document `invalid` before any cryptography runs: that entry is reported as
 `malformed signature` with the oversized field blanked, and its in-bounds
 siblings as `unverified`. The outcome is one of three `signatureStatus` values:
 `valid`
-(every `signatures[]` entry verifies), `invalid` (signatures present, at
+(every `signatures[]` entry verifies and at least one has role `feed` or
+`curator`, §7.1.1; otherwise `invalid` with reason
+`no feed or curator signature`), `invalid` (signatures present, at
 least one fails: tampered content, placeholder or wrong-key signature,
 unsupported `alg`, a `role` outside the DP-1 §7.1 set
 (`curator`, `feed`, `agent`, `institution`, `licensor`) reported as `malformed signature`, malformed entry), or `unsigned` (no `signatures[]`; a
@@ -645,6 +679,32 @@ Playlist URL example:
 }
 ```
 
+**Schema conformance.** Every document the device plays must conform to the
+DP-1 playlist schema (core with the playlists and content-rating extensions):
+an inline `dp1_call`, a fetched `playlistUrl`, a replay or series re-display
+controld builds, an offline cached copy, and a persisted inline `displayAt`
+source. One that does not is refused as `playlistInvalid`, naming JSON
+pointers only. One allowance: signatures are not judged (a missing or
+malformed one never blocks; see signature verification above). `items` may be
+empty only beside `dynamicQuery`, never beside the legacy `dynamicQueries`
+(inline documents aside, below). A series edition or a
+legacy indexer item that fails the schema is dropped on its own; if a series
+has no conforming edition its representative item plays. Member names are
+matched exactly, so a case variant (`"Source"`) is an unknown member. A
+document that names a member twice in one object is refused.
+A dpVersion of another major is logged, not refused.
+
+**Temporary, inline documents only** (a `dp1_call`, and what controld rebuilds
+or keeps from one): a playlist or item `id` that is not a UUID, a `created`
+with no timezone offset, a playlist `title` over 200 characters, and an empty
+`items` beside the legacy `dynamicQueries` are also accepted, because released ff-app builds send them. A `playlistUrl` document
+gets none of this. To be removed once ff-app's wire converter is fixed,
+shipped, and made the app's `required_version`
+(`components/feral-controld/dp1/inline_exemption.go`).
+
+The `signatures` block in the examples below is a placeholder that does not
+verify.
+
 Inline DP1 example:
 
 ```json
@@ -654,12 +714,24 @@ Inline DP1 example:
     "command": "displayPlaylist",
     "request": {
       "dp1_call": {
+        "dpVersion": "1.1.0",
+        "title": "Works",
         "items": [
           {
-            "id": "work-1",
+            "id": "7f0c2b52-3f6a-4a37-9a55-0d8d4a5b1c10",
             "title": "Work 1",
             "source": "https://cdn.example/work-1.mp4",
             "duration": 300
+          }
+        ],
+        "signatures": [
+          {
+            "alg": "ed25519",
+            "kid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            "ts": "2025-01-01T00:00:00Z",
+            "payload_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "role": "feed",
+            "sig": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
           }
         ]
       }
@@ -677,7 +749,19 @@ Dynamic DP1 example:
     "command": "displayPlaylist",
     "request": {
       "dp1_call": {
+        "dpVersion": "1.1.0",
+        "title": "Dynamic works",
         "items": [],
+        "signatures": [
+          {
+            "alg": "ed25519",
+            "kid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            "ts": "2025-01-01T00:00:00Z",
+            "payload_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "role": "feed",
+            "sig": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        ],
         "dynamicQuery": {
           "profile": "graphql-v1",
           "endpoint": "https://api.example/graphql",
@@ -752,10 +836,27 @@ displayed and re-syncs replay scope to that, since the kiosk never
 actually switched away from it. This revert is itself best-effort and
 does not change the error/response shape below in any way.
 
+**Compressed inline document (`dp1_call_gz`, feral-file/feral-file#3597).**
+A sealed (`ff1Envelope`) request may carry `dp1_call_gz` — standard base64 of
+the gzip of the exact document JSON — in place of `dp1_call`, on firmware
+whose status `control.features` (or, for a display grant, `getDeviceStatus`
+`features`) lists `dp1_call_gz`. controld inflates it once, right after the
+tier check and before any reader (`commandrouter/inline_gz.go`), into the
+same `dp1_call` the caller could have sent: the schema gate, the signature
+verdict and the arguments forwarded to the player are identical, and the
+player never sees `dp1_call_gz`. The inflated document is capped at
+2,359,296 bytes (`dp1.MaxInflatedInlineBytes`). Wire rules and the sender's
+downgrade are in [`ff1-control-v1.md`](ff1-control-v1.md) §10. The same
+applies to `downloadPlaylist` and `downloadPlaylistItem`.
+
 Current error cases:
 
-- Missing both `playlistUrl` and `dp1_call`: command failure with
-  `unknown payload type`.
+- Missing both `playlistUrl` and `dp1_call` (and no `dp1_call_gz`): command
+  failure with `unknown payload type`.
+- `dp1_call_gz` refused: on a plaintext request, together with `dp1_call`,
+  or not a string that inflates (within the cap) to a JSON object. Command
+  failure naming `invalid dp1_call_gz`; on `downloadPlaylist` /
+  `downloadPlaylistItem` an `invalid_request` body instead.
 - `playlistUrl` is not a non-empty string.
 - DP1 URL fetch or processing fails, and no cached fallback exists for
   that URL (never downloaded, offline caching disabled, or since
@@ -766,7 +867,9 @@ Current error cases:
   `responseMapping.itemSchema` names a vendor shape this firmware has no
   mapper for, the error names the schema (`dynamicQuery: unsupported
   itemSchema "<schema>"`) and no request is made. This includes the
-  retired Raster wallet walk, `raster/tokensOwned/1.0`.
+  retired Raster wallet walk, `raster/tokensOwned/1.0`. A `dp1/*` response in
+  which no item is a valid DP-1 item fails as `playlistInvalid`; when only
+  some are invalid they are discarded and the command succeeds with the rest.
 - CDP send to Chromium fails.
 - Player response is not `{"message":{"ok":true}}`; this records playback
   failure metrics but the raw player response is still returned if CDP
@@ -854,6 +957,16 @@ Current error cases:
   error.
 
 Current relayer error response: none standardized; command failure is logged.
+
+### clearDisplayCache
+
+Send a signed `ff1Envelope` as an enrolled Owner with command
+`clearDisplayCache` and an empty request object. An applied response contains
+`message.ok: true` and `message.outcome: "applied"`.
+
+The display uses a fresh HTTP and media cache for subsequent artwork loads.
+An already-running renderer can keep data it has loaded. The display reclaims
+retired data after renderers release it. Saved offline artwork stays available.
 
 ### sendKeyboardEvent
 
@@ -3552,7 +3665,10 @@ cannot decode as a rating at all, so the playlist is rejected as
 `playlistInvalid`. That rejection names the failing field by **JSON pointer
 only** — `playlistInvalid: at /items/0/contentRating` — never the offending
 value: the underlying validator prints the value whole, and this text is
-returned verbatim to LAN and relayer callers. The
+returned verbatim to LAN and relayer callers. A pointer can still carry a
+member name the sender chose, so each one is cut to 256 bytes (ending in
+`…`) and at most 10 are named, to keep the reply and the log line small
+whatever the body. The
 rejection is carried as a typed error to both transports — HTTP 422 on the LAN
 hub, `"error":"playlistInvalid"` over the relayer — for inline `dp1_call` and
 for fetched `playlistUrl` documents alike. Inline bytes are validated before
@@ -3568,8 +3684,81 @@ refresh is left unprojected, rather than reclassified as `curated`. Guessing
 `personal`. Such a player has no policy mirror of its own either
 (`setContentPolicy` answers `unsupported`).
 
-`retireBlockedCurrent:true` is a narrow daemon-to-player, refresh-only flag.
+`retireBlockedCurrent:true` is a narrow daemon-to-player, refresh-only flag. The
+player reads it only beside `refresh:true`, so the daemon sends the two together
+on every retirement, including ones whose `intent.action` is `now_display`.
 Controllers do not send it.
+
+## Player Status Form Inbound Messages
+
+feral-file/feral-file#3597 step 2: a controller may receive a small player
+status (a playlist reference and the current item) and read the item list in
+pages. The wire contract, including the members every `player_status` body
+and `checkStatus` reply now carries (`playlistSummary`, `currentItem`,
+`currentItemHealth`), the `itemsDigest` definition and the "cannot fit" rule,
+is `docs/ff1-control-v1.md` §9.1. Both commands are controld-owned (never
+forwarded to the player), controller tier, and advertised by
+`"player_status_summary"` in `control.features`. Implementation:
+`commandrouter/statusform.go`, `statusform/`, and the sealing paths in
+`controlgate`.
+
+Their refusals follow the step 2 design rather than the object-shaped error
+recommended below: `{"ok": false, "error": "<code>", …}` with a string code,
+the shape ff-app implements against.
+
+### setStatusForm
+
+Purpose: opt this controller in (or out) of the summary form of its sealed
+`player_status` copies and its `checkStatus` replies.
+
+Request: exactly `{"playerStatus": "summary" | "full"}`, in a sealed request.
+
+```json
+{ "ok": true, "playerStatus": "summary", "ttlSeconds": 3600 }
+```
+
+The opt-in is held in memory for the sending `ctl` only, lapses after
+`ttlSeconds` unless renewed and on a daemon restart, and `"full"` cancels it.
+It changes nothing for other controllers or for plaintext copies.
+
+Error cases: `invalid_request`, `sealed_request_required` (plaintext has no
+controller to apply it to), `unavailable` (control protocol off). Each also
+carries a human-readable `message`.
+
+### getPlaylistItems
+
+Purpose: read the list the summary form leaves out, one page at a time,
+for the list identified by `itemsDigest`.
+
+Request: `{"itemsDigest": "<43 chars>", "offset"?: int ≥ 0, "limit"?: int,
+"form"?: "items" | "ids"}`. `limit` is 1–100 for `items` (the default form)
+and 1–5000 for `ids`, defaulting to the maximum. Anything else is
+`invalid_request`: the argument space stays bounded because the storm gate
+dedupes this query tier command on type + arguments.
+
+```json
+{ "ok": true, "itemsDigest": "…", "itemIdsDigest": "…", "itemCount": 1728,
+  "offset": 0, "items": [ … ], "mediaHealth": [ … ], "healthRevision": 17 }
+```
+
+`items` entries have `source` blanked, like `player_status`; a page holds at
+most 256 KiB of items but always at least one, so continue from
+`offset + items.length`. An `offset` past the end returns an empty page
+with `offset` clamped to `itemCount`. `mediaHealth` is index-aligned with
+`items` and is omitted when the device has no verdicts (and on an empty
+page). `form: "ids"` returns `"ids"` instead (`null` for an item without an
+id) and no health.
+
+Neither command is served while a factory reset is staged (unlike
+`getMediaHealth`): the screen then shows the reset narration, not a
+playlist.
+
+A digest that is not the current list's is
+`{"ok": false, "error": "stale_playlist", "itemsDigest": "<current>", "itemIdsDigest": "<current>", "itemCount": n}`
+(`null`, `null` and `0` when nothing is playing): start again from the new
+`itemsDigest`. An unchanged `itemIdsDigest` means the same works in the same
+order with rotated sources, so rows already shown stay valid while they are
+re-read (spec §9.1).
 
 ## Response Shape Recommendation for New Inbound Commands
 
@@ -3641,6 +3830,8 @@ Rules:
   control protocol on, plaintext on it is limited to the LAN-open set
   (controller tier) in every state, plus `showPairingQRCode` before an
   owner exists, and to nothing once the owner closes the switch; see
-  "Plaintext policy" above. With the protocol off (no control state and
+  "Plaintext policy" above. Relay v2 admits one plaintext request, the
+  exact "show your code" form of `showPairingQRCode`, before an owner
+  exists. With the protocol off (no control state and
   `control.enabled` false) the hub admits every command from a local
   source, as before the protocol.

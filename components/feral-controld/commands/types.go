@@ -67,6 +67,9 @@ type Command struct {
 	// Populated only by UnmarshalJSON (both ingress paths decode through it);
 	// nil for commands built in-process, which have no wire form.
 	RawArguments json.RawMessage `json:"-"`
+	// OfflineCapsuleID is set only by controld after verifying and storing a
+	// capsule. It fences the local player to that exact offline capture.
+	OfflineCapsuleID string `json:"-"`
 	// Ambiguous is set by UnmarshalJSON when the message's top level repeats
 	// a member name, exactly or in another letter case ("request" twice, or
 	// "request" and "Request"). encoding/json resolves such a document
@@ -203,6 +206,7 @@ const (
 	CMD_DEVICE_STATUS              Type = "getDeviceStatus"
 	CMD_UPDATE_TO_LATEST           Type = "updateToLatestVersion"
 	CMD_DISPLAY_PLAYLIST           Type = "displayPlaylist"
+	CMD_DISPLAY_CAPSULE            Type = "displayCapsule"
 	CMD_FACTORY_RESET              Type = "factoryReset"
 	CMD_UPLOAD_LOGS                Type = "uploadLogs"
 	CMD_SET_VOLUME                 Type = "setVolume"
@@ -266,6 +270,7 @@ const (
 	CMD_CLEAR_PLAYLIST_ITEM_CACHE Type = "clearPlaylistItemCache"
 	CMD_CLEAR_PLAYLIST_CACHE      Type = "clearPlaylistCache"
 	CMD_GET_OFFLINE_CACHE_STATUS  Type = "getOfflineCacheStatus"
+	CMD_CLEAR_DISPLAY_CACHE       Type = "clearDisplayCache"
 	CMD_GET_CONTENT_POLICY        Type = "getContentPolicy"
 	CMD_SET_CONTENT_POLICY        Type = "setContentPolicy"
 
@@ -284,6 +289,14 @@ const (
 	// (mediahealth.HintPusher). Internal: a controller must never install a
 	// skip map, so the router refuses it like resolveRecentlyPlayed.
 	CMD_SET_MEDIA_HEALTH Type = "setMediaHealth"
+
+	// Player status without the full item list (feral-file/feral-file#3597
+	// step 2): controld-owned, never forwarded to the player.
+	// setStatusForm is a sealed controller's per-connection opt-in to the
+	// summary form of player_status and checkStatus; getPlaylistItems pages
+	// the list the summary form leaves out.
+	CMD_SET_STATUS_FORM    Type = "setStatusForm"
+	CMD_GET_PLAYLIST_ITEMS Type = "getPlaylistItems"
 )
 
 func (c Type) DeviceCtlCommand() bool {

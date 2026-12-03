@@ -83,6 +83,11 @@ func TestWeb3MaterializerWritesARecordReplayServes(t *testing.T) {
 	assert.True(t, rec.Automatic, "kept out of the app's Downloads list")
 	assert.True(t, rec.Coverage.Complete)
 	assert.Equal(t, source, rec.Item.Source)
+	// The native host serves only stamped resources, and fresh() treats an
+	// unstamped record as stale, so every resource carries the version.
+	for _, res := range rec.Resources {
+		assert.Equal(t, 2, res.BrowserPolicyVersion, res.URL)
+	}
 
 	// A second Ensure finds the record fresh and makes no call.
 	require.Equal(t, 1, m.Ensure(context.Background(), items, time.Second))

@@ -199,8 +199,10 @@ func TestCommandHandler_Process_DisplayPlaylist_Inline_VerifiesWireTokenNotRemar
 	doc := map[string]any{
 		"dpVersion": "1.1.0",
 		"id":        "amp-1",
-		"title":     strings.Repeat("&", sigverify.MaxDocumentBytes/5),
-		"items":     []any{map[string]any{"id": "i", "source": "https://example.com/a", "duration": 10, "license": "open"}},
+		"title":     "t",
+		// An unknown member carries the bulk: the schema caps the title.
+		"padding": strings.Repeat("&", sigverify.MaxDocumentBytes/5),
+		"items":   []any{map[string]any{"id": "i", "source": "https://example.com/a", "duration": 10, "license": "open"}},
 	}
 	unsignedBytes, err := json.Marshal(doc) // encoding/json escapes: NOT the wire form
 	require.NoError(t, err)
@@ -284,11 +286,11 @@ func TestCommandHandler_Process_DisplayPlaylist_LogsBoundedPlaylistID(t *testing
 	ts := setup(t)
 	defer ts.teardown()
 	core, logs := observer.New(zap.InfoLevel)
-	ts.handler = commandrouter.New(ts.mockExecutor, ts.mockCDP, ts.mockDP1, ts.mockStatusPoller, nil, nil, nil, nil, ts.mockJSON, zap.New(core))
+	ts.handler = commandrouter.New(ts.mockExecutor, mocks.CommandSender{CDP: ts.mockCDP}, ts.mockDP1, ts.mockStatusPoller, nil, nil, nil, nil, ts.mockJSON, zap.New(core))
 	wireVerification(ts)
 
 	hugeID := strings.Repeat("x", 1<<20)
-	raw := []byte(`{"dpVersion":"1.1.0","id":"` + hugeID + `","title":"t","items":[]}`)
+	raw := []byte(`{"dpVersion":"1.1.0","id":"` + hugeID + `","title":"t","items":[{"source":"https://example.com/a"}]}`)
 	command := inlineCast(ts, raw, inlineTyped(hugeID))
 	ts.mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(playerOkResponse(), nil).Times(1)
 	ts.mockStatusPoller.EXPECT().ForceRefresh().Times(1)
@@ -362,7 +364,7 @@ func TestCommandHandler_Process_DisplayPlaylist_CachedFallback_NotVerified(t *te
 	defer ts.teardown()
 
 	mockOfflineCache := mocks.NewMockOfflineCacheService(ts.ctrl)
-	ts.handler = commandrouter.New(ts.mockExecutor, ts.mockCDP, ts.mockDP1, ts.mockStatusPoller, nil, mockOfflineCache, nil, nil, ts.mockJSON, ts.logger)
+	ts.handler = commandrouter.New(ts.mockExecutor, mocks.CommandSender{CDP: ts.mockCDP}, ts.mockDP1, ts.mockStatusPoller, nil, mockOfflineCache, nil, nil, ts.mockJSON, ts.logger)
 	active := wireVerification(ts)
 
 	playlistURL := "https://feed.example/p.json"
@@ -412,8 +414,8 @@ func TestCommandHandler_Process_DisplayPlaylist_Deferred_PendingUntilCutover(t *
 		func(c context.Context, _ time.Duration) error { <-c.Done(); return c.Err() },
 	).AnyTimes()
 
-	sched := playlistschedule.New(ctx, mockCDP, mockClock, func() *time.Location { return time.UTC }, logger)
-	handler := commandrouter.New(mockExecutor, mockCDP, mockDP1, mockStatusPoller, nil, nil, nil, sched, mockJSON, logger)
+	sched := playlistschedule.New(ctx, mocks.CommandSender{CDP: mockCDP}, mockClock, func() *time.Location { return time.UTC }, logger)
+	handler := commandrouter.New(mockExecutor, mocks.CommandSender{CDP: mockCDP}, mockDP1, mockStatusPoller, nil, nil, nil, sched, mockJSON, logger)
 	active := &sigverify.Active{}
 	commandrouter.SetSignatureVerification(handler, commandrouter.SignatureVerificationOptions{Active: active}, logger)
 	sched.SetPushObserver(func(p playlistschedule.PushPhase) {
@@ -477,9 +479,9 @@ func TestCommandHandler_Process_ScheduledCast_SurvivesReconnectRepush(t *testing
 		func(c context.Context, _ time.Duration) error { <-c.Done(); return c.Err() },
 	).AnyTimes()
 
-	sched := playlistschedule.New(ctx, mockCDP, mockClock, func() *time.Location { return time.UTC }, logger)
+	sched := playlistschedule.New(ctx, mocks.CommandSender{CDP: mockCDP}, mockClock, func() *time.Location { return time.UTC }, logger)
 	defer sched.Stop()
-	handler := commandrouter.New(mockExecutor, mockCDP, mockDP1, mockStatusPoller, nil, nil, nil, sched, mockJSON, logger)
+	handler := commandrouter.New(mockExecutor, mocks.CommandSender{CDP: mockCDP}, mockDP1, mockStatusPoller, nil, nil, nil, sched, mockJSON, logger)
 	active := &sigverify.Active{}
 	commandrouter.SetSignatureVerification(handler, commandrouter.SignatureVerificationOptions{Active: active}, logger)
 	sched.SetPushObserver(func(p playlistschedule.PushPhase) {
@@ -492,7 +494,7 @@ func TestCommandHandler_Process_ScheduledCast_SurvivesReconnectRepush(t *testing
 	})
 
 	// Static inline schedule: one cohort active now, one tomorrow.
-	raw := []byte(`{"dpVersion":"1.1.0","id":"sched-1","title":"t","items":[]}`)
+	raw := []byte(`{"dpVersion":"1.1.0","id":"sched-1","title":"t","items":[{"source":"https://example.com/now"}]}`)
 	typed := &dp1.Playlist{Playlist: dp1playlist.Playlist{
 		ID: "sched-1",
 		Items: []dp1playlist.PlaylistItem{
@@ -592,8 +594,8 @@ func TestCommandHandler_Process_DisplayPlaylist_PublishesInsidePushLock(t *testi
 		func(c context.Context, _ time.Duration) error { <-c.Done(); return c.Err() },
 	).AnyTimes()
 
-	sched := playlistschedule.New(ctx, mockCDP, mockClock, func() *time.Location { return time.UTC }, logger)
-	handler := commandrouter.New(mockExecutor, mockCDP, mockDP1, mockStatusPoller, nil, nil, nil, sched, mockJSON, logger)
+	sched := playlistschedule.New(ctx, mocks.CommandSender{CDP: mockCDP}, mockClock, func() *time.Location { return time.UTC }, logger)
+	handler := commandrouter.New(mockExecutor, mocks.CommandSender{CDP: mockCDP}, mockDP1, mockStatusPoller, nil, nil, nil, sched, mockJSON, logger)
 	active := &sigverify.Active{}
 	commandrouter.SetSignatureVerification(handler, commandrouter.SignatureVerificationOptions{Active: active}, logger)
 

@@ -62,15 +62,16 @@ verify-go-component-test:
 	@cd components/$(GO_COMPONENT) && go test -v -race $$(go list ./... | grep -vE "/mocks|/wrapper")
 
 # verify-scripts pins the user-session shell contracts that ship only on the
-# full-image rail (feral-player static serving + the headless startup contract),
-# plus the agent ISO build guard (AGENTS.md "Release guardrail: ISO image
-# builds"). These have no cargo/go test to run them, so they are their own
-# verify target.
+# full-image rail (native display and headless startup contracts),
+# the agent release guards, and the post-release device report contract.
 .PHONY: verify-scripts
 verify-scripts:
-	@./scripts/test-serve-feral-player.sh
 	@./scripts/test-headless-startup-contract.sh
 	@./scripts/test-enable-wake-on-lan.sh
 	@./scripts/test-wifi-reading.sh
+	@./scripts/test-unit-checks.sh
+	@./scripts/test-display-check.sh
+	@./scripts/test-ff1-burnin.sh
 	@./scripts/test-agent-iso-build-guard.sh
 	@./scripts/test-agent-branch-flow-guard.sh
+	@python3 scripts/test-post-release-health-check.py

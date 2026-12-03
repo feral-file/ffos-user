@@ -21,19 +21,26 @@ import (
 // instead waits for its context, as a peer that never acknowledges would.
 type fakePeer struct {
 	got      chan []byte
-	block    bool
+	block    atomic.Bool
+	blocked  chan struct{}
 	canceled chan struct{}
 	once     sync.Once
+	// replies counts frames sent on the reply path (SendReply).
+	replies atomic.Int32
 }
 
 func newFakePeer() *fakePeer {
-	return &fakePeer{got: make(chan []byte, 64), canceled: make(chan struct{})}
+	return &fakePeer{got: make(chan []byte, 64), blocked: make(chan struct{}, 1), canceled: make(chan struct{})}
 }
 
 func (p *fakePeer) Live() bool { return true }
 
 func (p *fakePeer) Send(ctx context.Context, b []byte) error {
-	if p.block {
+	if p.block.Load() {
+		select {
+		case p.blocked <- struct{}{}:
+		default:
+		}
 		<-ctx.Done()
 		if errors.Is(ctx.Err(), context.Canceled) {
 			p.once.Do(func() { close(p.canceled) })
@@ -42,6 +49,12 @@ func (p *fakePeer) Send(ctx context.Context, b []byte) error {
 	}
 	p.got <- b
 	return nil
+}
+
+// SendReply records like Send and counts the frame as a reply.
+func (p *fakePeer) SendReply(ctx context.Context, b []byte) error {
+	p.replies.Add(1)
+	return p.Send(ctx, b)
 }
 
 func (p *fakePeer) next(t *testing.T) map[string]json.RawMessage {
@@ -176,6 +189,90 @@ func TestV2PlaintextRefusedByState(t *testing.T) {
 	}
 }
 
+// §7.2: the one plaintext request v2 admits runs only behind the executor's
+// precheck, which answers before the command and its side effects.
+func TestV2ShowCodeRequest(t *testing.T) {
+	const req = `{"command":"showPairingQRCode","request":{"show":true,"purpose":"enroll"}}`
+	code := func(msg json.RawMessage) string {
+		var e struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(msg, &e)
+		return e.Error.Code
+	}
+	tests := []struct {
+		name string
+		// hook is nil for an unwired gate.
+		hook     func(done *int) controlgate.ShowCodeHook
+		wantCode string
+		wantBody string
+		wantRuns int
+		wantDone int
+		runErr   error
+	}{
+		{name: "a failed run is released too", wantCode: control.CodeCommandFailed, wantRuns: 1, wantDone: 1, runErr: errors.New("boom"),
+			hook: func(done *int) controlgate.ShowCodeHook {
+				return func() (any, func(), string) { return nil, func() { *done++ }, "" }
+			}},
+		{name: "unwired hook refuses", wantCode: control.CodeEnrollmentRequired},
+		{name: "precheck refuses", wantCode: control.CodeRateLimited,
+			hook: func(*int) controlgate.ShowCodeHook {
+				return func() (any, func(), string) { return nil, nil, control.CodeRateLimited }
+			}},
+		{name: "precheck answers without running", wantBody: `{"ok":true}`,
+			hook: func(*int) controlgate.ShowCodeHook {
+				return func() (any, func(), string) { return map[string]bool{"ok": true}, nil, "" }
+			}},
+		{name: "precheck admits: runs, then done", wantBody: `{"ok":true,"ran":"showPairingQRCode"}`, wantRuns: 1, wantDone: 1,
+			hook: func(done *int) controlgate.ShowCodeHook {
+				return func() (any, func(), string) { return nil, func() { *done++ }, "" }
+			}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newV2Rig(t)
+			r.rec.err = tc.runErr
+			done := 0
+			if tc.hook != nil {
+				r.adapter.SetShowCodeHook(tc.hook(&done))
+			}
+			msg := r.cast(t, newFakePeer(), []byte(req))
+			if got := code(msg); got != tc.wantCode {
+				t.Fatalf("code %q, want %q (%s)", got, tc.wantCode, msg)
+			}
+			if tc.wantCode == "" && string(msg) != tc.wantBody {
+				t.Fatalf("body %s, want %s", msg, tc.wantBody)
+			}
+			if r.rec.count() != tc.wantRuns || done != tc.wantDone {
+				t.Fatalf("ran %d (want %d), done %d (want %d)", r.rec.count(), tc.wantRuns, done, tc.wantDone)
+			}
+		})
+	}
+}
+
+// The precheck is never consulted for a request the policy refuses: the
+// wrong shape, or an owned device.
+func TestV2ShowCodePrecheckOnlyAfterPolicy(t *testing.T) {
+	r := newV2Rig(t)
+	asked := 0
+	r.adapter.SetShowCodeHook(func() (any, func(), string) { asked++; return nil, func() {}, "" })
+	p := newFakePeer()
+	for _, req := range []string{
+		`{"command":"showPairingQRCode","request":{"show":false,"purpose":"enroll"}}`,
+		`{"command":"showPairingQRCode","request":{"show":true}}`,
+		`{"command":"connect","request":{"show":true,"purpose":"enroll"}}`,
+	} {
+		r.cast(t, p, []byte(req))
+	}
+	enrollOwner(t, r.g, r.a)
+	r.cast(t, p, []byte(`{"command":"showPairingQRCode","request":{"show":true,"purpose":"enroll"}}`))
+	if asked != 0 || r.rec.count() != 0 {
+		t.Fatalf("precheck asked %d times, %d commands ran", asked, r.rec.count())
+	}
+}
+
 // §13: a v2 frame labeled messageID "system" is a no-op, whatever it carries:
 // no reply, no execution, no binding.
 func TestV2SystemMessageIDIsNoop(t *testing.T) {
@@ -239,6 +336,59 @@ func TestV2BindsOnAuthorityAnsweredOpAndSendsSnapshot(t *testing.T) {
 		t.Fatalf("getDeviceStatus: %+v", reply)
 	}
 	p.quiet(t)
+}
+
+// feral-file#3597 part E: a player status whose only change is runtime.media
+// (sample times, frame counters) is not pushed again on v2, and the reply to
+// a request went on the reply path, ahead of queued notifications.
+func TestV2PlayerStatusIgnoresRuntimeMedia(t *testing.T) {
+	r := newV2Rig(t)
+	owner := enrollOwner(t, r.g, r.a)
+	nk := owner.nkFrom(t, r.g)
+	p := newFakePeer()
+	s := owner.build(control.OpCmd, control.CmdListControllers, `{}`, "")
+	if reply := owner.open(s, r.cast(t, p, s.cast)); !reply.OK {
+		t.Fatalf("listControllers: %+v", reply)
+	}
+	if p.replies.Load() != 1 {
+		t.Fatalf("replies on the reply path = %d, want 1", p.replies.Load())
+	}
+	first := `{"index":0,"runtime":{"instance":"a","media":{"t":1}}}`
+	r.adapter.Publish("player_status", json.RawMessage(first), true)
+	if n := openNotification(t, p.next(t), owner, nk); string(n.Body) != first {
+		t.Fatalf("first: %+v", n)
+	}
+	r.adapter.Publish("player_status", json.RawMessage(`{"runtime":{"media":{"t":2},"instance":"a"},"index":0}`), true)
+	p.quiet(t)
+	// Not for any other snapshot type: only the player status has a
+	// runtime.media to leave out.
+	r.adapter.Publish("device_status", json.RawMessage(`{"runtime":{"media":1}}`), true)
+	_ = p.next(t)
+	r.adapter.Publish("device_status", json.RawMessage(`{"runtime":{"media":2}}`), true)
+	_ = p.next(t)
+	// A real change goes out, carrying the newest media with it.
+	changed := `{"index":1,"runtime":{"instance":"a","media":{"t":3}}}`
+	r.adapter.Publish("player_status", json.RawMessage(changed), true)
+	if n := openNotification(t, p.next(t), owner, nk); string(n.Body) != changed {
+		t.Fatalf("changed: %+v", n)
+	}
+	if p.replies.Load() != 1 {
+		t.Fatal("a notification went on the reply path")
+	}
+	// The unsent media-only body is still the newest snapshot: a binding
+	// made now gets current values.
+	newest := `{"index":1,"runtime":{"instance":"a","media":{"t":4}}}`
+	r.adapter.Publish("player_status", json.RawMessage(newest), true)
+	p.quiet(t)
+	p2 := newFakePeer()
+	s = owner.build(control.OpCmd, control.CmdListControllers, `{}`, "")
+	if reply := owner.open(s, r.cast(t, p2, s.cast)); !reply.OK {
+		t.Fatalf("second binding: %+v", reply)
+	}
+	_ = p2.next(t) // device_status, sorted first
+	if n := openNotification(t, p2.next(t), owner, nk); string(n.Body) != newest {
+		t.Fatalf("snapshot for a new binding: %+v", n)
+	}
 }
 
 // §9: mint pairing goes to owner bindings only on v2, is never a
@@ -461,7 +611,7 @@ func TestV2MintPairingNotQueuedWhenOwnerQueueIsFull(t *testing.T) {
 	p := newFakePeer()
 	s := owner.build(control.OpCmd, "getDeviceStatus", `{}`, "")
 	owner.open(s, r.cast(t, p, s.cast))
-	p.block = true
+	p.block.Store(true)
 	legacy := &toggleRelayer{connected: make(chan struct{})}
 	wrapped := controlgate.WrapRelayer(legacy, r.a, zap.NewNop())
 	wrapped.NotifyV2 = func(typ string, body json.RawMessage, snapshot bool) bool {
@@ -493,7 +643,14 @@ func TestV2SendsNeverBlockProducers(t *testing.T) {
 	p := newFakePeer()
 	s := owner.build(control.OpCmd, "getDeviceStatus", `{}`, "")
 	owner.open(s, r.cast(t, p, s.cast))
-	p.block = true
+	p.block.Store(true)
+	// Revoking before the sender is scheduled legitimately skips Send entirely.
+	r.adapter.Publish("player_status", json.RawMessage(`{"i":0}`), true)
+	select {
+	case <-p.blocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sender never entered the blocked send")
+	}
 	start := time.Now()
 	for i := 0; i < 100; i++ {
 		r.adapter.Publish("player_status", json.RawMessage(`{"i":`+strings.Repeat("1", i+1)+`}`), true)

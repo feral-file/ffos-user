@@ -13,9 +13,11 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/feral-file/ffos-user/components/feral-controld/commandrouter"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/control"
 	"github.com/feral-file/ffos-user/components/feral-controld/relayer"
+	"github.com/feral-file/ffos-user/components/feral-controld/statusform"
 )
 
 // v2 binding limits (§9).
@@ -35,7 +37,11 @@ const (
 // v2Peer is the routing handle of one relay source (relayer.Peer).
 type v2Peer interface {
 	Live() bool
+	// Send carries notifications; SendReply carries the answer to the peer's
+	// request and goes ahead of notifications queued for it
+	// (relayer.Peer.SendReply).
 	Send(context.Context, []byte) error
+	SendReply(context.Context, []byte) error
 }
 
 // v2Binding is one peer→ctl binding and the queue that feeds it.
@@ -69,7 +75,35 @@ type RelayV2 struct {
 	// type that went out on v2: v2's own dedupe, and what a new binding is
 	// sent. It is separate from the status poller's per-channel hashes.
 	latest map[string]json.RawMessage
+
+	// forms is the player_status opt-in (SetStatusForms); summaries memoises
+	// the summary of the last body an opted-in controller was sent. Both are
+	// read under mu, in deliverLocked.
+	forms     *statusform.Registry
+	summaries summaryMemo
+
+	// showCode is the precheck of the one plaintext request the v2 policy
+	// admits (SetShowCodeHook). nil refuses it.
+	showCode ShowCodeHook
 }
+
+// ShowCodeHook decides a policy-admitted "show your code" request before it
+// runs (devicectl's RelayShowCode). Exactly one result is set:
+//   - code: refuse with this public error code;
+//   - reply: answer with it and run nothing;
+//   - done: run the command, then call done.
+type ShowCodeHook func() (reply any, done func(), code string)
+
+// SetShowCodeHook wires the precheck. Call before serving. Without it the
+// request is refused: the policy alone never runs a command on v2, because
+// the policy cannot see whether the device is claimed, what is on screen, or
+// how many runs this boot has already spent.
+func (r *RelayV2) SetShowCodeHook(fn ShowCodeHook) { r.showCode = fn }
+
+// SetStatusForms wires the player_status opt-in (feral-file#3597 step 2):
+// an opted-in controller's sealed copies carry the summary form. Call before
+// serving; without it every controller gets the body as published.
+func (r *RelayV2) SetStatusForms(forms *statusform.Registry) { r.forms = forms }
 
 // NewRelayV2 installs the transport binding hook on a dedicated v2 gate.
 func NewRelayV2(gate *Gate) *RelayV2 {
@@ -227,7 +261,8 @@ func (r *RelayV2) unbindCtl(ctl string) {
 }
 
 // Handle admits every v2 request through RouteRelayV2. It never dispatches legacy
-// system messages, plaintext commands or public-profile shortcuts.
+// system messages or public-profile shortcuts, and the only plaintext command
+// it runs is the one of plaintext below.
 func (r *RelayV2) Handle(ctx context.Context, payload relayer.Payload) error {
 	peer, ok := r.source(ctx)
 	// §10: a frame with no command is never answered, and nothing without a
@@ -246,18 +281,7 @@ func (r *RelayV2) Handle(ctx context.Context, payload relayer.Payload) error {
 	var result any
 	switch {
 	case *payload.Message.Command != control.CmdEnvelope:
-		// §7.2: every plaintext command is refused on v2, with the code of
-		// the current state (or invalid_message for an ambiguous message).
-		d, _ := r.gate.Plaintext(control.RouteRelayV2, commands.Command{
-			Type:         commands.Type(*payload.Message.Command),
-			RawArguments: payload.Message.RawRequest,
-			Ambiguous:    payload.Message.Ambiguous,
-		})
-		code := d.Code
-		if d.Allow {
-			code = control.CodeEnvelopeRequired // unreachable: the v2 policy allows nothing
-		}
-		result = json.RawMessage(control.PublicErrorBody(code))
+		result = r.plaintext(ctx, payload)
 	case payload.Message.Ambiguous:
 		result = json.RawMessage(control.PublicErrorBody(control.CodeBadEnvelope))
 	default:
@@ -272,7 +296,50 @@ func (r *RelayV2) Handle(ctx context.Context, payload relayer.Payload) error {
 	if err != nil {
 		return err
 	}
-	return peer.Send(ctx, body)
+	return peer.SendReply(ctx, body)
+}
+
+// plaintext answers a non-envelope v2 request. §7.2: all of them are refused
+// with the code of the current state (or invalid_message for an ambiguous
+// message), except the one request that asks an ownerless device to show its
+// first-owner code, which runs behind the executor's precheck.
+//
+// The reply is in clear and unauthenticated, like the request: a controller
+// must not read it as proof of anything (any peer on the channel can forge
+// it). It exists so an honest sender is not left waiting.
+func (r *RelayV2) plaintext(ctx context.Context, payload relayer.Payload) json.RawMessage {
+	refuse := func(code string) json.RawMessage { return control.PublicErrorBody(code) }
+	d, cmd := r.gate.Plaintext(control.RouteRelayV2, commands.Command{
+		Type:         commands.Type(*payload.Message.Command),
+		RawArguments: payload.Message.RawRequest,
+		Ambiguous:    payload.Message.Ambiguous,
+	})
+	if !d.Allow {
+		return refuse(d.Code)
+	}
+	if r.showCode == nil {
+		return refuse(control.CodeEnrollmentRequired)
+	}
+	reply, done, code := r.showCode()
+	if code != "" {
+		return refuse(code)
+	}
+	if done != nil {
+		defer done()
+		var err error
+		if reply, err = r.gate.handler.Process(commands.FromController(ctx), cmd); err != nil {
+			r.logger.Warn("V2 show-code request failed", zap.Error(err))
+			if commandrouter.IsRateLimited(err) {
+				return refuse(control.CodeRateLimited)
+			}
+			return refuse(control.CodeCommandFailed)
+		}
+	}
+	body, err := json.Marshal(reply)
+	if err != nil {
+		return refuse(control.CodeCommandFailed)
+	}
+	return body
 }
 
 // releaseAfterReply releases a new binding's queue after its reply, first
@@ -320,13 +387,26 @@ func (r *RelayV2) Publish(typ string, body json.RawMessage, snapshot bool) bool 
 	if len(body) == 0 {
 		body = json.RawMessage("null")
 	}
+	// The summary projection parses a body of up to several MiB; do it before
+	// taking mu, which every v2 send and binding waits on. r.forms is set
+	// before serving and has its own lock.
+	var summary json.RawMessage
+	if needsSummary(r.forms, typ, body) {
+		summary = summaryFor(body)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if summary != nil {
+		r.summaries.set(body, summary)
+	}
 	if snapshot {
-		if prev, ok := r.latest[typ]; ok && bytes.Equal(prev, body) {
+		prev, seen := r.latest[typ]
+		// Kept as the newest body either way, so a later binding's snapshot
+		// carries current values even when this one is not sent.
+		r.latest[typ] = append(json.RawMessage(nil), body...)
+		if seen && sameSnapshot(typ, prev, body) {
 			return false
 		}
-		r.latest[typ] = append(json.RawMessage(nil), body...)
 	}
 	return r.notifyLocked(typ, body, "", snapshot, ownerOnly) > 0
 }
@@ -371,7 +451,7 @@ func (r *RelayV2) deliverLocked(ctl, typ string, body any, bs []*v2Binding, owne
 	if ownerOnly {
 		seal = r.gate.auth.SealOwner
 	}
-	sealed, err := seal(ctl, typ, body)
+	sealed, err := seal(ctl, typ, r.summaries.bodyFor(r.forms, ctl, typ, body))
 	if err == nil {
 		var wire []byte
 		if wire, err = sealed.Wire(); err == nil {
@@ -401,4 +481,56 @@ func (r *RelayV2) Disconnected(peer relayer.Peer) {
 	if b := r.bindings[peer]; b != nil {
 		r.dropLocked(b)
 	}
+}
+
+// playerStatusType is the player status notification type
+// (relayer.NOTIFICATION_TYPE_PLAYER_STATUS), the one snapshot type whose
+// change view differs from its bytes.
+const playerStatusType = string(relayer.NOTIFICATION_TYPE_PLAYER_STATUS)
+
+// sameSnapshot reports whether body need not be sent after prev. Bytes equal
+// is always the same; for a player status, a difference only in
+// runtime.media is too.
+//
+// LOCKSTEP: status.hashView leaves out the same member from the poller's
+// send-on-change hash; see its comment for why (feral-file#3597 part E).
+// The poller's hash does not cover v2 on its own: while only relay v2 is up,
+// SealingRelayer.Send reports ErrNotConnected for the legacy leg, the poller
+// never records its relayer hash, and every poll reaches Publish. This
+// comparison is then the only thing between a media-only change and a push.
+func sameSnapshot(typ string, prev, body json.RawMessage) bool {
+	if bytes.Equal(prev, body) {
+		return true
+	}
+	if typ != playerStatusType {
+		return false
+	}
+	a, okA := playerStatusChangeView(prev)
+	b, okB := playerStatusChangeView(body)
+	return okA && okB && bytes.Equal(a, b)
+}
+
+// playerStatusChangeView is body with runtime.media removed, re-encoded so
+// two views compare by bytes. Only the comparison uses it; the body sent is
+// never this. ok is false for a body that is not an object, which then
+// compares by its bytes alone.
+func playerStatusChangeView(body json.RawMessage) ([]byte, bool) {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil || top == nil {
+		return nil, false
+	}
+	if rawRuntime, ok := top["runtime"]; ok {
+		var runtime map[string]json.RawMessage
+		if json.Unmarshal(rawRuntime, &runtime) == nil && runtime != nil {
+			delete(runtime, "media")
+			encoded, err := json.Marshal(runtime)
+			if err != nil {
+				return nil, false
+			}
+			top["runtime"] = encoded
+		}
+	}
+	// encoding/json writes map keys sorted, so equal members encode equally.
+	view, err := json.Marshal(top)
+	return view, err == nil
 }

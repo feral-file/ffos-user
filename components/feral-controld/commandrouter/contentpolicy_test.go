@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"go.uber.org/zap/zaptest"
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
@@ -23,6 +27,7 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
 	"github.com/feral-file/ffos-user/components/feral-controld/mediahealth"
 	"github.com/feral-file/ffos-user/components/feral-controld/mocks"
+	"github.com/feral-file/ffos-user/components/feral-controld/playerlink"
 	"github.com/feral-file/ffos-user/components/feral-controld/playlistschedule"
 	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
 )
@@ -67,8 +72,8 @@ func newPolicyHandler(t *testing.T) (commandrouter.Handler, *mocks.MockCDP, *con
 	player := mocks.NewMockCDP(ctrl)
 	store, err := contentpolicy.Open(filepath.Join(t.TempDir(), "policy.json"), false)
 	require.NoError(t, err)
-	h := commandrouter.New(ex, player, newPassthroughMockDP1(ctrl), mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+	h := commandrouter.New(ex, mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl), mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 	return h, player, store
 }
 
@@ -81,8 +86,8 @@ func newPolicyHandlerWithPoller(t *testing.T) (commandrouter.Handler, *mocks.Moc
 	poller := mocks.NewMockStatusPoller(ctrl)
 	store, err := contentpolicy.Open(filepath.Join(t.TempDir(), "policy.json"), false)
 	require.NoError(t, err)
-	h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl), poller, nil, nil, nil, nil, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl), poller, nil, nil, nil, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 	return h, player, poller
 }
 
@@ -136,17 +141,7 @@ func TestPlayRecentlyPlayedPreservesTheRecordedContentContext(t *testing.T) {
 	poller.EXPECT().ForceRefresh().Times(1)
 
 	var displayExpression string
-	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
-		func(_ string, params map[string]interface{}) (interface{}, error) {
-			require.Contains(t, params["expression"].(string), "resolveRecentlyPlayed")
-			return map[string]interface{}{"message": map[string]interface{}{
-				"ok": true, "status": "ok",
-				"contentContext": "personal",
-				"item": map[string]interface{}{
-					"id": "retained", "source": "https://example.test/retained", "contentRating": "mature",
-				},
-			}}, nil
-		}).Times(1)
+	setHistoryRecord(t, h, "rp-7", map[string]any{"id": "retained", "source": "https://example.test/retained", "contentRating": "mature"}, "personal")
 	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			displayExpression = params["expression"].(string)
@@ -171,14 +166,7 @@ func TestPlayRecentlyPlayedIgnoresAnUnrecognizedRecordedContext(t *testing.T) {
 	poller.EXPECT().ForceRefresh().Times(1)
 
 	var displayExpression string
-	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
-		func(_ string, _ map[string]interface{}) (interface{}, error) {
-			return map[string]interface{}{"message": map[string]interface{}{
-				"ok": true, "status": "ok",
-				"contentContext": "not-a-context",
-				"item":           map[string]interface{}{"id": "retained", "source": "https://example.test/retained"},
-			}}, nil
-		}).Times(1)
+	setHistoryRecord(t, h, "rp-8", map[string]any{"id": "retained", "source": "https://example.test/retained"}, "not-a-context")
 	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			displayExpression = params["expression"].(string)
@@ -211,9 +199,9 @@ func TestGetContentPolicyRejectsANonEmptyRequest(t *testing.T) {
 func TestGetContentPolicyIsUnavailableWhileTheStoreIsNotDurable(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	player := mocks.NewMockCDP(ctrl)
-	h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl), mocks.NewMockStatusPoller(ctrl),
-		nil, nil, nil, nil, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, contentpolicy.Fallback(filepath.Join(t.TempDir(), "policy.json"), false), newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl), mocks.NewMockStatusPoller(ctrl),
+		nil, nil, nil, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, contentpolicy.Fallback(filepath.Join(t.TempDir(), "policy.json"), false), zaptest.NewLogger(t))
 
 	// No player.EXPECT(): an unavailable store must not reach the player.
 	result, err := h.Process(context.Background(), commands.Command{
@@ -242,9 +230,9 @@ func TestSetContentPolicyInstallsTheSchedulerProjector(t *testing.T) {
 	store, err := contentpolicy.Open(filepath.Join(t.TempDir(), "policy.json"), false)
 	require.NoError(t, err)
 	sched := &capturingScheduler{}
-	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.NewMockCDP(ctrl), newPassthroughMockDP1(ctrl),
-		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, sched, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: mocks.NewMockCDP(ctrl)}, newPassthroughMockDP1(ctrl),
+		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, sched, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 	require.NotNil(t, sched.projector, "scheduler pushes would escape the content policy")
 
 	mature := contentrating.RatingMature
@@ -367,9 +355,9 @@ func TestSetContentPolicySerializesWithSchedulerPushes(t *testing.T) {
 	store, err := contentpolicy.Open(filepath.Join(t.TempDir(), "policy.json"), false)
 	require.NoError(t, err)
 	sched := &barrierScheduler{}
-	h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl),
-		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, sched, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl),
+		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, sched, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 
 	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, _ map[string]interface{}) (interface{}, error) {
@@ -447,9 +435,9 @@ func TestDisplayPlaylistDoesNotHoldThePolicyLockAcrossResolution(t *testing.T) {
 	dp1Mock := newPassthroughMockDP1(ctrl)
 	store, err := contentpolicy.Open(filepath.Join(t.TempDir(), "policy.json"), false)
 	require.NoError(t, err)
-	h := commandrouter.New(newRoutableExecutor(ctrl), player, dp1Mock, poller,
-		nil, nil, nil, nil, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, dp1Mock, poller,
+		nil, nil, nil, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 
 	lockFree := false
 	dp1Mock.EXPECT().ProcessPlaylistURLForCast(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
@@ -521,9 +509,9 @@ func TestDisplayPlaylistDoesNotHoldThePolicyLockAcrossSourcePreflight(t *testing
 	poller := mocks.NewMockStatusPoller(ctrl)
 	store, err := contentpolicy.Open(filepath.Join(t.TempDir(), "policy.json"), false)
 	require.NoError(t, err)
-	h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl), poller,
-		nil, nil, nil, nil, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl), poller,
+		nil, nil, nil, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 
 	lockFree := false
 	commandrouter.SetMediaHealth(h, &stallingProber{during: func() {
@@ -540,7 +528,7 @@ func TestDisplayPlaylistDoesNotHoldThePolicyLockAcrossSourcePreflight(t *testing
 		case <-time.After(3 * time.Second):
 			lockFree = false
 		}
-	}}, newTestLogger(t))
+	}}, zaptest.NewLogger(t))
 
 	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, _ map[string]interface{}) (interface{}, error) {
@@ -574,16 +562,16 @@ func TestDisplayPlaylistReprojectsAfterAPolicyChangeDuringPreflight(t *testing.T
 	store.Unlock()
 	require.NoError(t, err)
 
-	h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl), poller,
-		nil, nil, nil, nil, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl), poller,
+		nil, nil, nil, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 	commandrouter.SetMediaHealth(h, &stallingProber{during: func() {
 		// The owner turns mature content off while the probe is running.
 		store.Lock()
 		_, updateErr := store.UpdateLocked(false, false)
 		store.Unlock()
 		require.NoError(t, updateErr)
-	}}, newTestLogger(t))
+	}}, zaptest.NewLogger(t))
 
 	var sent string
 	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
@@ -639,9 +627,9 @@ func TestDisplayPlaylistTakesThePolicyLockBeforeThePlaybackLock(t *testing.T) {
 	replay.EXPECT().SyncPlaylist(gomock.Any(), gomock.Any()).Return(1, nil).AnyTimes()
 	replay.EXPECT().MarkPlaybackChanged().AnyTimes()
 
-	h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl), poller,
-		nil, nil, replay, nil, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl), poller,
+		nil, nil, replay, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 
 	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, _ map[string]interface{}) (interface{}, error) {
@@ -672,9 +660,9 @@ func TestSyncContentPolicySerializesWithSchedulerPushes(t *testing.T) {
 	store, err := contentpolicy.Open(filepath.Join(t.TempDir(), "policy.json"), false)
 	require.NoError(t, err)
 	sched := &barrierScheduler{}
-	h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl),
-		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, sched, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl),
+		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, sched, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 
 	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, _ map[string]interface{}) (interface{}, error) {
@@ -705,9 +693,9 @@ func TestDisplayPlaylistProjectionRechecksKnownSourceVerdicts(t *testing.T) {
 			store.Unlock()
 			require.NoError(t, err)
 
-			h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl), poller,
-				nil, nil, nil, nil, wrapper.NewJSON(), newTestLogger(t))
-			commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+			h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl), poller,
+				nil, nil, nil, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+			commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 
 			const live = "https://live.example/mature"
 			const dead = "https://dead.example/general"
@@ -724,7 +712,7 @@ func TestDisplayPlaylistProjectionRechecksKnownSourceVerdicts(t *testing.T) {
 					store.Unlock()
 					require.NoError(t, updateErr)
 				},
-			}, newTestLogger(t))
+			}, zaptest.NewLogger(t))
 
 			// A canceled source remains unknown; the filtered-out witness must
 			// never reach the player even on the fail-open path.
@@ -802,9 +790,9 @@ func TestSetContentPolicyPersistsNothingWithoutAnAcknowledgement(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "policy.json")
 	store, err := contentpolicy.Open(path, false)
 	require.NoError(t, err)
-	h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl),
-		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl),
+		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 
 	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, _ map[string]interface{}) (interface{}, error) {
@@ -861,9 +849,9 @@ func TestSetContentPolicyRejectsAPartialAcknowledgement(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "policy.json")
 			store, err := contentpolicy.Open(path, false)
 			require.NoError(t, err)
-			h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl),
-				mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), newTestLogger(t))
-			commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+			h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl),
+				mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+			commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 
 			player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 				func(_ string, _ map[string]interface{}) (interface{}, error) {
@@ -929,9 +917,9 @@ func TestSetContentPolicyRestoresThePlayerWhenTheWriteFails(t *testing.T) {
 	// store starts on defaults either way, which is what the restore must send.
 	broken := contentpolicy.Fallback(path, false)
 
-	h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl),
-		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, broken, newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl),
+		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, broken, zaptest.NewLogger(t))
 
 	var sentPolicies []bool
 	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
@@ -978,9 +966,9 @@ func TestDisplayPlaylistRechecksSignedURLsAfterTheProjection(t *testing.T) {
 	store.Unlock()
 	require.NoError(t, err)
 
-	h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl), poller,
-		nil, nil, nil, nil, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl), poller,
+		nil, nil, nil, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 
 	// Both sources carry query strings, which is what the log redaction strips.
 	const live = "https://live.example/mature.html?token=abc123&sig=deadbeef"
@@ -997,7 +985,7 @@ func TestDisplayPlaylistRechecksSignedURLsAfterTheProjection(t *testing.T) {
 			store.Unlock()
 			require.NoError(t, updateErr)
 		},
-	}, newTestLogger(t))
+	}, zaptest.NewLogger(t))
 
 	// No player.EXPECT(): the known-dead remainder must not be displayed.
 	poller.EXPECT().ForceRefresh().AnyTimes()
@@ -1027,9 +1015,9 @@ func TestSchedulerProjectorLeavesALegacyCohortUnprojected(t *testing.T) {
 	store, err := contentpolicy.Open(filepath.Join(t.TempDir(), "policy.json"), false)
 	require.NoError(t, err)
 	sched := &capturingScheduler{}
-	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.NewMockCDP(ctrl), newPassthroughMockDP1(ctrl),
-		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, sched, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: mocks.NewMockCDP(ctrl)}, newPassthroughMockDP1(ctrl),
+		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, sched, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 	require.NotNil(t, sched.projector)
 
 	mature := contentrating.RatingMature
@@ -1064,11 +1052,11 @@ func TestSetContentPolicyResendsTheCurrentPlaylistOnlyWhenItCommits(t *testing.T
 		player := mocks.NewMockCDP(ctrl)
 		store, err := contentpolicy.Open(filepath.Join(t.TempDir(), "policy.json"), false)
 		require.NoError(t, err)
-		h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl),
-			mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), newTestLogger(t))
-		commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+		h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl),
+			mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+		commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 		refresher := &fakePolicyRefresher{}
-		commandrouter.SetPolicyRefresher(h, refresher, newTestLogger(t))
+		commandrouter.SetPolicyRefresher(h, refresher, zaptest.NewLogger(t))
 
 		player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 			func(_ string, _ map[string]interface{}) (interface{}, error) {
@@ -1114,9 +1102,9 @@ func TestResetContentPolicyClearsTheOwnerSettingAndSyncsThePlayer(t *testing.T) 
 	path := filepath.Join(t.TempDir(), "policy.json")
 	store, err := contentpolicy.Open(path, false)
 	require.NoError(t, err)
-	h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl),
-		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl),
+		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 
 	// The previous owner allowed mature content.
 	store.Lock()
@@ -1164,9 +1152,9 @@ func TestSetContentPolicyReportsUnavailableWhenDurabilityStaysUnconfirmed(t *tes
 	store, err := contentpolicy.Open(filepath.Join(dir, "policy.json"), false)
 	require.NoError(t, err)
 
-	h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl),
-		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl),
+		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 
 	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, _ map[string]interface{}) (interface{}, error) {
@@ -1203,13 +1191,7 @@ func TestPlayRecentlyPlayedBoundsThePlayerAcknowledgement(t *testing.T) {
 	poller.EXPECT().ForceRefresh().Times(1)
 
 	const signed = "https://cdn.example/work.html?token=secret&sig=deadbeef"
-	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
-		func(_ string, _ map[string]interface{}) (interface{}, error) {
-			return map[string]interface{}{"message": map[string]interface{}{
-				"ok": true, "status": "ok",
-				"item": map[string]interface{}{"id": "retained", "source": signed},
-			}}, nil
-		}).Times(1)
+	setHistoryRecord(t, h, "rp-9", map[string]any{"id": "retained", "source": signed}, "curated")
 	// The player echoes the whole request back in its acknowledgement.
 	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, _ map[string]interface{}) (interface{}, error) {
@@ -1245,18 +1227,11 @@ func TestPlayRecentlyPlayedBoundsThePlayerAcknowledgement(t *testing.T) {
 // failure naming or echoing the record escaped the same boundary the success
 // path is bounded for.
 func TestPlayRecentlyPlayedBoundsAFailedResolve(t *testing.T) {
-	h, player, _ := newPolicyHandler(t)
+	h, _, _ := newPolicyHandler(t)
 	const signed = "https://cdn.example/work.html?token=secret&sig=deadbeef"
 
 	// No second Send: a failed resolve never reaches displayPlaylist.
-	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
-		func(_ string, _ map[string]interface{}) (interface{}, error) {
-			return map[string]interface{}{"message": map[string]interface{}{
-				"ok": false, "status": "error",
-				"error": "record source unreachable: " + signed,
-				"item":  map[string]interface{}{"id": "retained", "source": signed},
-			}}, nil
-		}).Times(1)
+	commandrouter.SetNativeControls(h, &historyPlayer{err: &playerlink.RemoteError{Code: "not_found", Message: "record source unreachable: " + signed}})
 
 	result, err := h.Process(context.Background(), commands.Command{
 		Type: commands.CMD_PLAY_RECENTLY_PLAYED, Arguments: map[string]any{"recordId": "rp-5"},
@@ -1282,13 +1257,7 @@ func TestPlayRecentlyPlayedSanitizesADisplayError(t *testing.T) {
 	poller.EXPECT().ForceRefresh().AnyTimes()
 
 	const signed = "https://cdn.example/work.html?token=secret&sig=deadbeef"
-	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
-		func(_ string, _ map[string]interface{}) (interface{}, error) {
-			return map[string]interface{}{"message": map[string]interface{}{
-				"ok": true, "status": "ok",
-				"item": map[string]interface{}{"id": "retained", "source": signed},
-			}}, nil
-		}).Times(1)
+	setHistoryRecord(t, h, "rp-11", map[string]any{"id": "retained", "source": signed}, "curated")
 	// The display attempt fails and names the source it could not load.
 	player.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, _ map[string]interface{}) (interface{}, error) {
@@ -1356,9 +1325,9 @@ func TestDisplayPlaylistAppliesTheUnratedGateToAnUnknownRatingString(t *testing.
 	// blockUnratedCurated is the operator gate, set from device config.
 	store, err := contentpolicy.Open(filepath.Join(t.TempDir(), "policy.json"), true)
 	require.NoError(t, err)
-	h := commandrouter.New(newRoutableExecutor(ctrl), player, newPassthroughMockDP1(ctrl),
-		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), newTestLogger(t))
-	commandrouter.SetContentPolicy(h, store, newTestLogger(t))
+	h := commandrouter.New(newRoutableExecutor(ctrl), mocks.CommandSender{CDP: player}, newPassthroughMockDP1(ctrl),
+		mocks.NewMockStatusPoller(ctrl), nil, nil, nil, nil, wrapper.NewJSON(), zaptest.NewLogger(t))
+	commandrouter.SetContentPolicy(h, store, zaptest.NewLogger(t))
 
 	// No player.EXPECT(): every item is withheld, so the display request is blocked.
 	_, err = h.Process(context.Background(), commands.Command{
@@ -1522,4 +1491,33 @@ func TestDisplayPlaylistRespellsAnOnchfsStartItemAsTheItemSource(t *testing.T) {
 func TestValidationPointersKeepsTheRootLocation(t *testing.T) {
 	require.Equal(t, []string{"/"},
 		dp1.ValidationPointers(errors.New("validation failed\n- at '': missing property 'title'")))
+}
+
+// A member name is sender-chosen and lands inside the pointer; a long one is
+// cut so a refusal's reply and log line stay small, on a rune boundary.
+func TestValidationPointersCapsASenderChosenMemberName(t *testing.T) {
+	long := "/items/0/display/userOverrides/" + strings.Repeat("k", 100000)
+	got := dp1.ValidationPointers(errors.New("validation failed\n- at '" + long + "': got string, want boolean"))
+	require.Len(t, got, 1)
+	require.LessOrEqual(t, len(got[0]), 256+len("…"))
+	require.True(t, strings.HasPrefix(got[0], "/items/0/display/userOverrides/kkk"))
+	require.True(t, strings.HasSuffix(got[0], "…"))
+
+	multi := "/" + strings.Repeat("é", 200) // 2-byte runes: 256 falls mid-rune
+	got = dp1.ValidationPointers(errors.New("x\n- at '" + multi + "': bad"))
+	require.True(t, utf8.ValidString(got[0]))
+
+	// Many failing items (a content-rating fragment error, a checkItem error)
+	// name only the first few locations.
+	var many strings.Builder
+	many.WriteString("validation failed")
+	for i := 0; i < 100000; i++ {
+		fmt.Fprintf(&many, "\n- at '/items/%d/contentRating': got number, want object", i)
+	}
+	got = dp1.ValidationPointers(errors.New(many.String()))
+	require.Len(t, got, 10)
+	require.Equal(t, "/items/0/contentRating", got[0])
+
+	short := "/items/3/source"
+	require.Equal(t, []string{short}, dp1.ValidationPointers(errors.New("x\n- at '"+short+"': bad")))
 }

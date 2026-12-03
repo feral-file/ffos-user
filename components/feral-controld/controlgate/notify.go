@@ -9,6 +9,7 @@ import (
 
 	"github.com/feral-file/ffos-user/components/feral-controld/control"
 	"github.com/feral-file/ffos-user/components/feral-controld/relayer"
+	"github.com/feral-file/ffos-user/components/feral-controld/statusform"
 	"github.com/feral-file/ffos-user/components/feral-controld/ws"
 )
 
@@ -137,8 +138,12 @@ type SealingRelayer struct {
 	// for at least one owner binding.
 	NotifyV2    func(string, json.RawMessage, bool) bool
 	V2Connected func() bool
-	auth        *control.Authority
-	logger      *zap.Logger
+	// Forms is the player_status opt-in (setStatusForm): an opted-in
+	// controller's sealed copy carries the summary form. nil seals the body
+	// as published for everyone.
+	Forms  *statusform.Registry
+	auth   *control.Authority
+	logger *zap.Logger
 }
 
 // WrapRelayer returns r wrapped for notification sealing.
@@ -181,7 +186,7 @@ func (s *SealingRelayer) Send(ctx context.Context, data any) error {
 		firstErr = s.Relayer.Send(ctx, data)
 	}
 	if sealed {
-		for _, w := range sealAll(s.auth, n, s.logger) {
+		for _, w := range sealAll(s.auth, n, s.Forms, s.logger) {
 			if err := s.Relayer.Send(ctx, w); err != nil && firstErr == nil {
 				firstErr = err
 			}
@@ -196,6 +201,8 @@ func (s *SealingRelayer) Send(ctx context.Context, data any) error {
 // SealingWS wraps the WebSocket handle given to notification producers.
 type SealingWS struct {
 	ws.WS
+	// Forms: as SealingRelayer.Forms.
+	Forms  *statusform.Registry
 	auth   *control.Authority
 	logger *zap.Logger
 }
@@ -217,7 +224,7 @@ func (s *SealingWS) SendAll(message any) error {
 		firstErr = s.WS.SendAll(message)
 	}
 	if sealed {
-		for _, w := range sealAll(s.auth, n, s.logger) {
+		for _, w := range sealAll(s.auth, n, s.Forms, s.logger) {
 			if err := s.WS.SendAll(w); err != nil && firstErr == nil {
 				firstErr = err
 			}
@@ -226,12 +233,12 @@ func (s *SealingWS) SendAll(message any) error {
 	return firstErr
 }
 
-func sealAll(auth *control.Authority, n notificationMeta, logger *zap.Logger) []json.RawMessage {
+func sealAll(auth *control.Authority, n notificationMeta, forms *statusform.Registry, logger *zap.Logger) []json.RawMessage {
 	msg := n.Message
 	if len(msg) == 0 {
 		msg = json.RawMessage("null")
 	}
-	sealed, err := auth.SealAll(n.NotificationType, msg)
+	sealed, err := auth.SealEach(n.NotificationType, bodyChooser(forms, n.NotificationType, msg))
 	if err != nil {
 		logger.Warn("Failed to seal notification", zap.String("notification_type", n.NotificationType), zap.Error(err))
 		return nil

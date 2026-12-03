@@ -412,6 +412,61 @@ func TestOnchfsMaterializerRebuildsARecordWhoseBlobsWentMissing(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+// A record a previous release saved carries no (or an older) response policy
+// version. The native host refuses it, so it must not count as fresh: the
+// next Ensure rebuilds it under the current version.
+func TestOnchfsMaterializerRebuildsARecordFromAnOlderPolicyVersion(t *testing.T) {
+	tests := []struct {
+		name string
+		// age rewrites the saved record as an older release would have left it.
+		age         func(*offlinecache.ItemRecord)
+		wantRebuilt bool
+	}{
+		{name: "current record stays fresh", age: func(*offlinecache.ItemRecord) {}},
+		{name: "no version on any resource", wantRebuilt: true, age: func(rec *offlinecache.ItemRecord) {
+			for i := range rec.Resources {
+				rec.Resources[i].BrowserPolicyVersion = 0
+			}
+		}},
+		{name: "version 1 on every resource", wantRebuilt: true, age: func(rec *offlinecache.ItemRecord) {
+			for i := range rec.Resources {
+				rec.Resources[i].BrowserPolicyVersion = 1
+			}
+		}},
+		{name: "one resource left behind", wantRebuilt: true, age: func(rec *offlinecache.ItemRecord) {
+			rec.Resources[len(rec.Resources)-1].BrowserPolicyVersion = 0
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store, _ := newTestStore(t)
+			resolver := &fakeOnchfsResolver{tree: onchfsTestTree()}
+			m := newTestMaterializer(t, store, resolver, offlinecache.DeviceLocalMaterializerConfig{})
+			source := onchfsSource(t, "onchfs://"+onchfsTestRoot)
+			items := []dp1playlist.PlaylistItem{{Source: source}}
+			require.Equal(t, 1, m.Ensure(context.Background(), items, 5*time.Second))
+
+			rec, err := store.LoadItem(offlinecache.SourceKey(source))
+			require.NoError(t, err)
+			require.NotEmpty(t, rec.Resources)
+			tt.age(rec)
+			require.NoError(t, store.SaveItem(rec))
+
+			require.Equal(t, 1, m.Ensure(context.Background(), items, 5*time.Second))
+			want := int32(1)
+			if tt.wantRebuilt {
+				want = 2
+			}
+			assert.Equal(t, want, resolver.calls.Load())
+			rec, err = store.LoadItem(offlinecache.SourceKey(source))
+			require.NoError(t, err)
+			for _, res := range rec.Resources {
+				assert.Equal(t, 2, res.BrowserPolicyVersion, res.URL)
+			}
+		})
+	}
+}
+
 // PR #461 review F4: a root that is a single file, not a directory.
 func TestOnchfsMaterializerServesASingleFileRoot(t *testing.T) {
 	store, _ := newTestStore(t)

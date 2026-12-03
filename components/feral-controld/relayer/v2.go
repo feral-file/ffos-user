@@ -19,12 +19,16 @@ func V2Eligible(endpoint, deviceID string, authorityPresent bool) bool {
 	return endpoint != "" && authorityPresent && regexp.MustCompile(`^FF1-[A-Z0-9]{8}$`).MatchString(deviceID)
 }
 
-// NewV2 creates an independent carrier. The caller supplies only RouteRelayV2
-// gate handlers; no legacy system/topic messages may reach their state handlers.
-func NewV2(endpoint, deviceID string, dialer wrapper.WebSocketDialer, randomizer wrapper.Randomizer,
+// NewV2 creates an independent carrier on one relay channel. The device runs
+// two (spec §10): the keyed channel, thumb(devSig), and the device-ID
+// channel. Each is its own socket, session, redial backoff and peer set, so
+// a channel that is full or refused costs the other nothing. The caller
+// supplies only RouteRelayV2 gate handlers; no legacy system/topic messages
+// may reach their state handlers.
+func NewV2(endpoint, channel string, dialer wrapper.WebSocketDialer, randomizer wrapper.Randomizer,
 	clock wrapper.Clock, os wrapper.OS, json wrapper.JSON, logger *zap.Logger) Relayer {
 	r := New(endpoint, "", dialer, randomizer, clock, os, json, logger).(*relayer)
-	r.deviceID = deviceID
+	r.deviceID = channel
 	r.v2Wake = make(chan struct{}, 1)
 	return r
 }
@@ -54,12 +58,23 @@ func (p Peer) Live() bool {
 	return p.source.session.peers[p.source.peer] != nil
 }
 
-// Send targets exactly this peer and never redirects an old response on reconnect.
+// Send targets exactly this peer and never redirects an old response on
+// reconnect. It is the notification path: it waits behind any queued reply
+// (sendSlot).
 func (p Peer) Send(ctx context.Context, payload []byte) error {
 	if !p.Live() {
 		return ErrNotConnected
 	}
-	return p.source.session.sendPeer(ctx, p.source.peer, payload)
+	return p.source.session.sendPeer(ctx, p.source.peer, payload, false)
+}
+
+// SendReply is Send for the answer to this peer's request: it goes ahead of
+// queued notifications to the same peer, never ahead of one being sent.
+func (p Peer) SendReply(ctx context.Context, payload []byte) error {
+	if !p.Live() {
+		return ErrNotConnected
+	}
+	return p.source.session.sendPeer(ctx, p.source.peer, payload, true)
 }
 
 // SetPeerDisconnectHandler clears endpoint bindings when a peer or generation
