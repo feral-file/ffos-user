@@ -627,14 +627,14 @@ func (s *poller) pollPlayerStatus(ctx context.Context) {
 }
 
 // annotatePlaylistSummary fills the members both status forms carry
-// (Summarize) and advances the media-health revision from this round's list
-// and health.
+// (Summarize) and advances the page revision from this round's list (every
+// member of every item) and health.
 func (s *poller) annotatePlaylistSummary(playerStatus *PlayerStatus) {
 	if playerStatus.Items == nil {
 		Summarize(playerStatus, nil, s.healthRevision.current())
 		return
 	}
-	revision := s.healthRevision.observe(ItemsDigest(*playerStatus.Items), playerStatus.MediaHealth)
+	revision := s.healthRevision.observe(*playerStatus.Items, playerStatus.MediaHealth)
 	var current *mediahealth.ItemHealth
 	if i := playerStatus.Index; i != nil && *i >= 0 && *i < len(playerStatus.MediaHealth) {
 		current = &playerStatus.MediaHealth[*i]

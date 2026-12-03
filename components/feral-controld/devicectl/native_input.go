@@ -155,7 +155,22 @@ func (n *nativeInput) execute(ctx context.Context, command commands.Type, args [
 	if drag {
 		steps = steps[:len(steps)-1] // releaseDrag sends the release
 		if n.held != "" {
-			steps = steps[1:] // already pressed by an earlier batch
+			// Already pressed by an earlier batch. Known risk (PR #530 review,
+			// F3): held is controld's belief. The player can release the
+			// button without an error while the same occurrence stays
+			// presented, and the rest of the drag is then plain movement
+			// until that work leaves or the finger lifts for dragRelease:
+			//   - the next work is selected (slot timer, a next from another
+			//     controller, a refresh) and the outgoing one stays on screen
+			//     while it loads. This does happen; the work is leaving.
+			//   - its renderer restarts for the same occurrence (a fit or
+			//     rotation change mid-drag), or the host window loses focus,
+			//     which nothing on the device does during a drag today.
+			// Resets that block input or change the occurrence (overlay,
+			// sleep, failure, retirement) fail the batch or end the hold
+			// above. Telling controld about every player release would need
+			// a new contract, which these cases do not justify.
+			steps = steps[1:]
 		}
 	}
 	for _, step := range steps {
@@ -276,6 +291,11 @@ func gestureSteps(command commands.Type, args []byte) ([]inputStep, error) {
 		// batch as one step. A drag with the button held keeps every point,
 		// because the work sees the path (at most
 		// maxClickAndDragCursorOffsets of them); execute sends them in one turn.
+		// Known risk (PR #530 review, F4): the host clamps to the screen once
+		// per move, so a batch that passes an edge and comes back inside the
+		// same batch ends short by the overshoot. Sending up to 128 moves
+		// instead costs 16 passes of the host loop (it reads eight requests a
+		// pass), which is the lag the single step removed.
 		var sumX, sumY float64
 		for _, offset := range in.Offsets {
 			dx, dy := offset.DX, offset.DY

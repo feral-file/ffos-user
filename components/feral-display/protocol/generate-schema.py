@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Canonical v1 wire schema. Regenerate/check without runtime dependencies."""
+"""Canonical wire schema, envelope major 1 (negotiated versions 1 and 2). Regenerate/check without runtime dependencies."""
 import argparse
 import json
 from pathlib import Path
@@ -60,6 +60,7 @@ methods={
     'hello':obj({'client':identifier,'versions':{'type':'array','minItems':1,'maxItems':16,'items':number(1,65535,True)}},('client','versions')),
     **{name:empty for name in ('state.get','health.get','state.subscribe','artworkPermissions.get','policy.get','history.list','playback.refresh','playback.stop','playback.cancel')},
     'history.resolve':obj({'recordId':identifier},('recordId',)),
+    'playlist.get':obj({'digest':identifier},('digest',)),
     'playback.replace':obj({'playlist':ref('playlist'),'index':number(0,4096,True),'context':context,'playlistUrl':text(16384),'boot':boolean,'onlyIfNoPlaylist':boolean,'activationTimes':{'type':'array','maxItems':4096,'items':nullable({'type':'integer'})}},('playlist',)),
     'playback.update':obj({'items':{'type':'array','maxItems':4096,'items':ref('item')},'context':context,'retireBlockedCurrent':boolean,'activationTimes':{'type':'array','maxItems':4096,'items':nullable({'type':'integer'})}},('items',)),
     'playback.select':obj({'index':number(0,4096,True)},('index',)),
@@ -88,7 +89,7 @@ for name in ('schedule.set','boot.set'):
 
 request=obj({'v':{'const':1},'id':identifier,'method':{'type':'string','enum':list(methods)},'params':{'type':'object'},
     'instance':identifier,'generation':uint,'ifRevision':uint,'deadlineMs':{'type':'integer'},'key':identifier},('v','id','method'))
-queries=('state.get','health.get','state.subscribe','artworkPermissions.get','policy.get','history.list','history.resolve')
+queries=('state.get','health.get','state.subscribe','artworkPermissions.get','policy.get','history.list','history.resolve','playlist.get')
 request['allOf']=[
     {'if':{'properties':{'method':{'not':{'const':'hello'}}}},'then':{'required':['deadlineMs']}},
     {'if':{'properties':{'method':{'not':enum('hello',*queries)}}},'then':{'required':['instance','generation','key']}},
@@ -104,6 +105,7 @@ snapshot=obj({'instance':identifier,'generation':uint,'revision':uint,'host':enu
     'selected':nullable(ref('occurrence')),'presented':nullable(ref('occurrence')),
     'composition':nullable(obj({'occurrence':identifier,'revision':uint,'displayRevision':uint,'display':ref('display')},('occurrence','revision','displayRevision','display'))),
     'playlist':nullable(ref('playlist')),'playlistUrl':{'type':'string'},'presentedPlaylist':nullable(ref('playlist')),'presentedPlaylistUrl':{'type':'string'},
+    'playlistRef':nullable(ref('playlistRef')),'presentedPlaylistRef':nullable(ref('playlistRef')),
     'stopped':boolean,'sleeping':boolean,'paused':boolean,'mediaPaused':boolean,'loop':enum('none','playlist','one'),'shuffle':boolean,'order':{'type':'array','maxItems':4096,'items':{'type':'integer','minimum':0}},
     'artworkPermissions':ref('artworkPermissions'),'online':boolean,'context':context,'settings':ref('settings'),'overlay':nullable({'type':'object'}),'media':nullable({'type':'object'}),
     'schedule':nullable({'type':'object'}),'scheduleOutcome':nullable(ref('scheduleOutcome')),'recovery':ref('recovery'),
@@ -111,16 +113,27 @@ snapshot=obj({'instance':identifier,'generation':uint,'revision':uint,'host':enu
     'updateOutcome':nullable(obj({'id':identifier,'outcome':enum('deferred','applied','failed'),'contentBlocked':boolean},('id','outcome','contentBlocked'))),
     'presentationFailure':nullable(obj({'occurrence':identifier,'generation':uint,'error':{'type':'string'}},('occurrence','generation','error'))),
     'storage':obj({'health':enum('available','write_failed'),'error':{'type':'string'}},('health','error'))},
-    ('instance','generation','revision','host','renderer','selected','presented','playlist','presentedPlaylist','settings','storage'))
+    ('instance','generation','revision','host','renderer','selected','presented','settings','storage'))
+# A snapshot carries its playlists (negotiated version 1) or names them
+# (version 2), never a mix. schedule and waitingSource stay untyped objects.
+documents,references=('playlist','presentedPlaylist'),('playlistRef','presentedPlaylistRef')
+def carries(present,absent):
+    return {'required':list(present),'not':{'anyOf':[{'required':[name]} for name in absent]}}
+snapshot['oneOf']=[carries(documents,references),carries(references,documents)]
 # Readers tolerate additive snapshot fields within a major version.
 snapshot['additionalProperties']=True
 response=obj({'v':{'const':1},'id':nullable(identifier),'result':{},'error':obj({'code':identifier,'message':{'type':'string'}},('code','message'))},('v','id'))
 response['oneOf']=[{'required':['result'],'not':{'required':['error']}},{'required':['error'],'not':{'required':['result']}}]
 event=obj({'v':{'const':1},'event':{'const':'state'},'previous':uint,'cursor':uint,'snapshot':ref('snapshot')},('v','event','previous','cursor','snapshot'))
 receipt=obj({'outcome':enum('accepted','applied'),'generation':uint,'revision':uint,'occurrence':nullable(identifier),'updateId':identifier,'acceptedCompositionRevision':uint},('outcome',))
-hello=obj({'version':{'const':1},'instance':identifier,'maxFrameBytes':{'const':4194304},'receiptWindow':{'const':1024},
+hello=obj({'version':enum(1,2),'instance':identifier,'maxFrameBytes':{'const':4194304},'receiptWindow':{'const':1024},
     'capabilities':{'type':'array','items':{'type':'string'}},'snapshot':ref('snapshot')},
     ('version','instance','maxFrameBytes','receiptWindow','capabilities','snapshot'))
+# The snapshot in a hello has the form of the version it selected.
+hello['allOf']=[{'if':{'properties':{'version':{'const':2}}},'then':{'properties':{'snapshot':{'required':list(references)}}},
+    'else':{'properties':{'snapshot':{'required':list(documents)}}}}]
+playlist_ref=obj({'digest':{'type':'string','pattern':'^[0-9a-f]{64}$'},'id':text(),'itemCount':number(0,4096,True),'bytes':number(1,1<<20,True)},('digest','id','itemCount','bytes'))
+playlist_document=obj({'digest':{'type':'string','pattern':'^[0-9a-f]{64}$'},'playlist':ref('playlist')},('digest','playlist'))
 subscription=obj({'snapshot':ref('snapshot'),'cursor':uint},('snapshot','cursor'))
 record={'type':'object','properties':{'recordId':identifier,'castId':identifier,'index':number(0,4095,True),'playedAtMs':{'type':'integer'},'item':ref('item'),'context':context,'defaults':{'type':'object'}},
     'required':['recordId','playedAtMs','item','context'],'additionalProperties':True}
@@ -134,11 +147,11 @@ recovery=obj({'attempt':number(0,3,True),'limit':{'const':3},'pending':boolean,'
     'lastError':{'type':'string'},'failedOccurrence':{'type':'string'},'retryDelayMs':enum(0,1000,2000,4000)},
     ('attempt','limit','pending','exhausted','lastError','failedOccurrence','retryDelayMs'))
 schema={'$schema':'https://json-schema.org/draft/2020-12/schema','$id':'urn:feral-file:player-protocol:1',
-    'title':'Feral File native player local protocol v1',
+    'title':'Feral File native player local protocol, envelope major 1',
     'description':'Framing, UTF-8 byte/depth limits, duplicate-key rejection, deadlines, live identity and transition rules are specified in README.md and enforced by peers. JSON Schema integer accepts integral decimal lexemes; the wire additionally requires integer JSON lexemes for integer fields.',
     'oneOf':[ref('request'),ref('response'),ref('event')],
     '$defs':{'request':request,'response':response,'event':event,'snapshot':snapshot,'occurrence':occurrence,
-             'artworkPermissions':obj({name:boolean for name in ('autoplay','localNetwork','geolocation','camera','microphone','notifications')} | {'cache':obj({'maxAgeDays':number(1,36500,True),'maxBytes':number(1,1<<50,True)})}),'settings':settings,'policy':policy,'display':display,'playlist':playlist,'item':item,
+             'artworkPermissions':obj({name:boolean for name in ('autoplay','localNetwork','geolocation','camera','microphone','notifications')} | {'cache':obj({'maxAgeDays':number(1,36500,True),'maxBytes':number(1,1<<50,True)})}),'settings':settings,'policy':policy,'display':display,'playlist':playlist,'playlistRef':playlist_ref,'playlistDocument':playlist_document,'item':item,
              'receipt':receipt,'hello':hello,'subscription':subscription,'record':record,'history':history,'scheduleOutcome':schedule_outcome,'recovery':recovery}}
 
 parser=argparse.ArgumentParser();parser.add_argument('--check',action='store_true');args=parser.parse_args()

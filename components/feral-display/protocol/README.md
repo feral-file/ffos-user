@@ -165,6 +165,11 @@ snapshot names. It is a read: no `instance`, `generation` or `key`. The
 so read a fresh snapshot and use the digest found there. On a version 1
 connection `playlist.get` is `unsupported`.
 
+`schema.json` describes both versions: a snapshot carries its two documents or
+names them, never a mix, and the snapshot in a `hello` reply has the form of the
+version it selected. `tools/test-protocol-schema.py` runs a real host through
+both.
+
 Why: a version 1 snapshot is sent to every subscriber on every revision, and a
 revision rises about once a second while media plays. With a 1 MiB playlist
 that was megabytes a second across the socket, re-parsed by a caller whose
