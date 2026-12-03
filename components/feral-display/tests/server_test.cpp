@@ -389,6 +389,33 @@ int main(int argc,char** argv){
       check(replies.size()==1&&replies[0]["id"]=="alive","the server serves on after a peer left mid-admission");
       close(peer);pass();
     }
+    {
+      // A version 1 subscriber whose state event no longer fits a frame is
+      // closed; the host carries on (PR #546 review). The frame is the
+      // player's own, so two 13 MiB documents in one version 1 snapshot exceed it.
+      ff::Store big_store((directory/"v1.sqlite").string());ff::Playback big(big_store);big.tick(1000,1000);ff::Protocol big_protocol(big);
+      const auto big_path=(directory/"v1sock").string();
+      ff::Server big_server(big_path,big_protocol,[&]{return now;});
+      const auto pass=[&]{big_server.poll();};
+      const auto huge=[](const std::string& id){
+        ff::Json items=ff::Json::array();
+        for(int i=0;i<2000;++i)items.push_back({{"id",id+std::to_string(i)},{"source","https://example.org/"+id+std::to_string(i)+"/"+std::string(6800,'q')}});
+        return ff::Json{{"id",id},{"items",items}};
+      };
+      int subscriber=connect_to(big_path);pass();
+      send_request(subscriber,{{"v",1},{"id","h"},{"method","hello"},{"params",{{"client","v1"},{"versions",{1}}}}});
+      check(read_frames(subscriber,1,pass).size()==1,"a version 1 subscriber negotiates");
+      send_request(subscriber,{{"v",1},{"id","s"},{"method","state.subscribe"},{"params",ff::Json::object()},{"deadlineMs",ff::wall_ms()+20000}});
+      check(read_frames(subscriber,1,pass).size()==1,"and subscribes");
+      big.command("playback.replace",{{"playlist",huge("first")}});
+      auto id=big.desired()->id;big.committed(id);big.presented(id);
+      big.command("playback.replace",{{"playlist",huge("second")}});
+      for(int i=0;i<50;++i)pass();
+      char probe[1];
+      check(recv(subscriber,probe,1,MSG_DONTWAIT)==0||read_frames(subscriber,1,pass).empty(),"the subscriber is closed, not sent an oversize event");
+      check(big.desired()&&big.document(big.state()["playlist"])["id"]=="second","the host carries on");
+      close(subscriber);
+    }
     check_slow_swap(server,playback,path);
     std::filesystem::remove_all(directory);std::cout<<"socket framing, deadlines and slow presentation checks passed\n";
   }catch(const std::exception& error){std::filesystem::remove_all(directory);std::cerr<<error.what()<<'\n';return 1;}

@@ -218,11 +218,13 @@ func (c *Client) exchangeAll(ctx context.Context, method string, all []any, resu
 	// any input it holds, survives.
 	bodies := make([][]byte, 0, len(requests))
 	for _, request := range requests {
-		body, err := encodeFrame(request)
+		body, err := marshalFrame(request)
 		if err != nil {
 			return fmt.Errorf("native player write: %w", err)
 		}
-		if len(body) > c.frameLimit {
+		// Over the player's frame, or over this build's own: either way a
+		// known refusal with nothing written, so the connection survives.
+		if len(body) > c.frameLimit || len(body) > MaxFrameBytes {
 			return ErrRequestTooLarge
 		}
 		bodies = append(bodies, body)

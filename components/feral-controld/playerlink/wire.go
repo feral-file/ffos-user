@@ -201,7 +201,7 @@ func WriteFrame(writer io.Writer, value any) error {
 // encoding from writing so it can refuse an oversize request before any byte
 // of a batch is on the wire.
 func encodeFrame(value any) ([]byte, error) {
-	body, err := json.Marshal(value)
+	body, err := marshalFrame(value)
 	if err != nil {
 		return nil, err
 	}
@@ -209,6 +209,22 @@ func encodeFrame(value any) ([]byte, error) {
 		return nil, errors.New("frame_size")
 	}
 	return body, nil
+}
+
+// marshalFrame is json.Marshal without HTML escaping. json.Marshal writes
+// each &, < and > as a six-byte \u escape, so a playlist within the
+// player's 16 MiB cap (as the player measures it) could encode to more than
+// the frame carries: 1,000 sources of 5,000 ampersands took 5 MB as the
+// player counts it and 30 MB escaped (PR #546 review). The socket is not
+// HTML; the player reads either form the same.
+func marshalFrame(value any) ([]byte, error) {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(value); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buffer.Bytes(), []byte("\n")), nil
 }
 
 func writeFrame(writer io.Writer, body []byte) error {

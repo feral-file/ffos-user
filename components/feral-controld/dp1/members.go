@@ -36,9 +36,16 @@ func scanMembers(raw []byte, visit func(name []byte)) (repeated, ok bool) {
 	// One entry per open container. names is nil for an array. Entries are
 	// reused across siblings, so a 10,000-item list allocates a handful of
 	// name slices, not ten thousand maps.
+	// An object's names are kept in a short list, compared one by one, until
+	// it has setThreshold of them; then in a set. The list keeps the common
+	// case (a few members per object) free of map allocation; the set keeps a
+	// wide object (thousands of extension members) linear. Without it, 40,000
+	// members took 11 s (PR #546 review).
+	const setThreshold = 32
 	type level struct {
 		object bool
 		names  [][]byte
+		set    map[string]struct{}
 	}
 	var stack []level
 	depth := 0
@@ -48,6 +55,7 @@ func scanMembers(raw []byte, visit func(name []byte)) (repeated, ok bool) {
 		}
 		stack[depth].object = object
 		stack[depth].names = stack[depth].names[:0]
+		stack[depth].set = nil
 		depth++
 	}
 	// expectName: the next string in the current object is a member name.
@@ -71,12 +79,29 @@ func scanMembers(raw []byte, visit func(name []byte)) (repeated, ok bool) {
 			if expectName {
 				name := memberName(raw[i+1 : end])
 				current := &stack[depth-1]
-				for _, seen := range current.names {
-					if bytes.Equal(seen, name) {
+				switch {
+				case current.set != nil:
+					if _, seen := current.set[string(name)]; seen {
 						repeated = true
 					}
+					current.set[string(name)] = struct{}{}
+				case len(current.names) < setThreshold:
+					for _, seen := range current.names {
+						if bytes.Equal(seen, name) {
+							repeated = true
+						}
+					}
+					current.names = append(current.names, name)
+				default:
+					current.set = make(map[string]struct{}, 2*setThreshold)
+					for _, seen := range current.names {
+						current.set[string(seen)] = struct{}{}
+					}
+					if _, seen := current.set[string(name)]; seen {
+						repeated = true
+					}
+					current.set[string(name)] = struct{}{}
 				}
-				current.names = append(current.names, name)
 				if visit != nil {
 					visit(name)
 				}

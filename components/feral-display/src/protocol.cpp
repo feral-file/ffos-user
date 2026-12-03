@@ -163,6 +163,12 @@ Json Protocol::receive(Connection& connection, const Json& r, const Admission* a
           require(admission->document->text.size() <= released_playlist_bytes &&
                       (!admission->document->validated || admission->document->json["items"].size() <= released_playlist_items),
                   "playlist_invalid", "Playlist exceeds what protocol version 1 carries (4096 items, 1 MiB)");
+        // A refresh carries items, not a document, and the document it makes
+        // keeps the current one's other members: hold the items to the same
+        // caps, with the rest bounded by the 1 MiB the current one already met.
+        if (connection.version < 2 && method == "playback.update" && p.contains("items") && p["items"].is_array())
+          require(p["items"].size() <= released_playlist_items && p["items"].dump().size() <= released_playlist_bytes,
+                  "playlist_invalid", "Playlist exceeds what protocol version 1 carries (4096 items, 1 MiB)");
         if (admitted) playback_.admit(admission->document);
         result = playback_.command(method, p, admitted);
         if (method == "input.dispatch") input_connection_ = p.value("kind", "") == "releaseAll" ? "" : connection.token;

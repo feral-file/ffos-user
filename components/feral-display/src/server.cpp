@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <iostream>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/socket.h>
@@ -212,7 +213,19 @@ bool Server::service(Client& c, Phase phase) {
   }
   if (consumed > 0) c.input.erase(0, consumed);
   // A peer that has ended its input gets its replies but no further events.
-  if (!c.eof && c.output.empty()) if (auto event = protocol_.event(c.protocol)) {c.output = frame(*event);c.writing=now;}
+  // An event too large for one frame (a version 1 subscriber receives every
+  // playlist whole, and a version 2 connection may have cast 16 MiB ones)
+  // cannot be sent. poll() must not throw: the host treats that as fatal. The
+  // subscriber is closed instead, as one that stopped reading would be; it
+  // reconnects and reads the state that fits its protocol version.
+  if (!c.eof && c.output.empty()) if (auto event = protocol_.event(c.protocol)) {
+    try { c.output = frame(*event); }
+    catch (const Error& e) {
+      std::cerr << "Closing a subscriber whose state event exceeds the frame: " << e.what() << '\n';
+      return false;
+    }
+    c.writing=now;
+  }
   // Write until the socket buffer is full, up to io_budget per pass, for the
   // same reason as reading: a single send per pass moves one kernel buffer
   // (about 200 KiB) a frame, and a large playlist.get reply would otherwise

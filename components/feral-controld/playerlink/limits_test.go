@@ -67,3 +67,31 @@ func TestClientCarriesALargeFrame(t *testing.T) {
 	large := map[string]any{"playlist": map[string]any{"title": strings.Repeat("y", 6<<20), "items": []any{}}}
 	require.NoError(t, client.Call(context.Background(), "playback.replace", large, nil, nil))
 }
+
+// Ampersands and angle brackets are written as themselves: escaped, a
+// playlist within the player's byte cap could exceed the frame (PR #546
+// review). The player reads either form the same.
+func TestFramesAreNotHTMLEscaped(t *testing.T) {
+	body, err := encodeFrame(map[string]any{"source": "https://example.org/?a=1&b=<2>"})
+	require.NoError(t, err)
+	require.Equal(t, `{"source":"https://example.org/?a=1&b=<2>"}`, string(body))
+
+	host := &fakeHost{version: 2, snapshots: []map[string]any{baseSnapshot()}, hello: map[string]any{"maxFrameBytes": 64 << 10}}
+	client := connect(t, host)
+	// 40 KiB of ampersands: 240 KiB escaped, over the 64 KiB frame; 40 KiB as written.
+	fits := map[string]any{"playlist": map[string]any{"title": strings.Repeat("&", 40<<10), "items": []any{}}}
+	require.NoError(t, client.Call(context.Background(), "playback.replace", fits, nil, nil))
+	require.Equal(t, 1, host.count("playback.replace"))
+}
+
+// A request over this build's own frame limit is the same known refusal as
+// one over the player's: nothing written, the connection kept.
+func TestClientRefusesARequestOverItsOwnFrame(t *testing.T) {
+	host := &fakeHost{version: 2, snapshots: []map[string]any{baseSnapshot()}, hello: map[string]any{"maxFrameBytes": 1 << 30}}
+	client := connect(t, host)
+	require.NoError(t, client.Call(context.Background(), "state.get", nil, nil, nil))
+	huge := map[string]any{"playlist": map[string]any{"title": strings.Repeat("x", MaxFrameBytes), "items": []any{}}}
+	require.ErrorIs(t, client.Call(context.Background(), "playback.replace", huge, nil, nil), ErrRequestTooLarge)
+	require.NoError(t, client.Call(context.Background(), "state.get", nil, nil, nil))
+	require.Equal(t, 1, host.count("hello"), "the connection survived the refusal")
+}

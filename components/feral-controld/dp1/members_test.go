@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // hasRepeatedMemberReference is the token-stream implementation scanMembers
@@ -274,5 +275,41 @@ func TestMayHoldCaseVariantNeverMissesOne(t *testing.T) {
 	}
 	if skipped == 0 {
 		t.Fatal("no generated document took the shortcut")
+	}
+}
+
+// A wide object stays linear: names move from the short list to a set
+// (PR #546 review: 40,000 extension members took 11 s with the list alone).
+func TestScanMembersWideObject(t *testing.T) {
+	const members = 80000
+	var b strings.Builder
+	b.WriteString("{")
+	for i := 0; i < members; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `"x-%d":%d`, i, i)
+	}
+	wide := b.String() + "}"
+	start := time.Now()
+	repeated, ok := scanMembers([]byte(wide), nil)
+	elapsed := time.Since(start)
+	if !ok || repeated {
+		t.Fatalf("distinct members: repeated=%v ok=%v", repeated, ok)
+	}
+	// Linear work is a few milliseconds; the quadratic scan took 44 s here.
+	if elapsed > 2*time.Second {
+		t.Fatalf("80,000 members took %v", elapsed)
+	}
+	// A repeat past the switch to a set, and one of a name still in the list.
+	if repeated, _ := scanMembers([]byte(b.String()+`,"x-79999":0}`), nil); !repeated {
+		t.Fatal("a repeat found only in the set was missed")
+	}
+	if repeated, _ := scanMembers([]byte(b.String()+`,"x-3":0}`), nil); !repeated {
+		t.Fatal("a repeat of an early name was missed after the switch")
+	}
+	// Sibling objects each start empty, list and set alike.
+	if repeated, _ := scanMembers([]byte(`[`+wide+`,`+wide+`]`), nil); repeated {
+		t.Fatal("two wide siblings with the same names are not a repeat")
 	}
 }

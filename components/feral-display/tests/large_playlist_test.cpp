@@ -190,6 +190,13 @@ int main() {
       check(cast(wire, old, p, playlist("small", 3), "old-small").contains("result"), "a version 1 connection still casts a small playlist");
       check(cast(wire, modern, p, large, "new-large").contains("result") && p.document(p.state()["playlist"]) == large,
             "a version 2 connection casts the large playlist");
+      const auto too_many = ff::Json::array();
+      ff::Json refresh = too_many;
+      for (int i = 0; i < 5000; ++i) refresh.push_back({{"id", "r" + std::to_string(i)}, {"source", "https://example.org/r" + std::to_string(i)}});
+      const ff::Json update = {{"v", 1}, {"id", "upd"}, {"method", "playback.update"}, {"params", {{"items", refresh}}},
+                               {"instance", p.instance()}, {"generation", p.generation()}, {"deadlineMs", ff::wall_ms() + 20000}, {"key", "old-update"}};
+      check(wire.receive(old, update)["error"]["code"] == "playlist_invalid" && p.document(p.state()["playlist"]) == large,
+            "a version 1 connection cannot refresh a playlist past the released caps");
       const auto digest = ff::sha256_hex(large.dump());
       const auto fetched = wire.receive(modern, {{"v", 1}, {"id", "get"}, {"method", "playlist.get"}, {"params", {{"digest", digest}}}, {"deadlineMs", ff::wall_ms() + 20000}});
       check(fetched["result"]["playlist"] == large && ff::frame(fetched).size() > 2 * 1024 * 1024, "playlist.get returns the large document in one frame");
