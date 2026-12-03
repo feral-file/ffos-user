@@ -20,7 +20,7 @@ class PublicBrowser {
                 const std::string& profile, const std::string& bundle_root,
                 const std::string& resources, bool decoration = false, bool debugger = false,
                 const std::string& cache_mode = "", bool render_ahead = false, Json streams = Json::object(),
-                std::shared_ptr<const CaptureSnapshot> capture = {});
+                std::shared_ptr<const CaptureSnapshot> capture = {}, bool software_video = false);
   ~PublicBrowser();
   void poll();
   void input(const Json&);
@@ -49,6 +49,10 @@ class PublicBrowser {
            std::chrono::steady_clock::now()-*resize_started_at_>std::chrono::seconds(2);
   }
   bool failed() const { return failed_; }
+  // This hardware-decoded work failed to upload a <video> frame to WebGL (see
+  // video_decode_fallback.hpp). The host remembers the work and rebuilds the
+  // client for the same occurrence with software decoding.
+  bool needs_software_video() const { return software_video_needed_; }
   FramePair frames;
   const std::string id;
 
@@ -70,6 +74,7 @@ class PublicBrowser {
   std::string buffer_, session_, profile_, main_frame_, main_document_request_, navigation_url_, document_url_, navigation_error_;
   bool initial_response_seen_ = false, decoration_ = false;
   bool routed_document_ = false, blocked_init_script_ = false, missing_init_binding_ = false;
+  bool software_video_ = false, software_video_needed_ = false;
   int main_world_ = 0;
   uint64_t document_generation_ = 0;
   bool check_sketch_startup_ = false, checking_bootstrap_ = false;
