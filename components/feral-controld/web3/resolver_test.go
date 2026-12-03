@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.uber.org/zap/zaptest"
 
@@ -484,5 +485,50 @@ func TestResolveFailsWhenNodesDisagreeOnTheResolveMode(t *testing.T) {
 	_, err := r.Resolve(context.Background(), web3.Request{Contract: testContract, ChainID: 1, Path: "artpiece"})
 	if !errors.Is(err, web3.ErrDisagree) {
 		t.Fatalf("Resolve err = %v, want ErrDisagree: the nodes read different resolve modes", err)
+	}
+}
+
+// confirm runs inside the 15 s the display gives the opening work, so its
+// budget is what stops a blocked second node from making the work miss its
+// own opening. Spending the budget serves the first node's answer
+// unconfirmed, and no node after the blocked one is asked once the deadline
+// has passed (round 5 review, F2; the seam is round 6, D5).
+func TestConfirmBudgetServesUnconfirmedAndStopsAsking(t *testing.T) {
+	const want = "<!DOCTYPE html><html>a work</html>"
+	first := &node{chainID: 1, head: 100, answers: map[string]string{artpieceSelector: abiBytes(want)}}
+	// The blocked node answers nothing until the test ends; release lets its
+	// handler return so Close does not wait on it (cleanups run last-first).
+	release := make(chan struct{})
+	blocked := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(blocked.Close)
+	t.Cleanup(func() { close(release) })
+	var lateCalls atomic.Int64
+	late := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		lateCalls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(late.Close)
+
+	r := resolverOver(t, 1, first.serve(t), blocked.URL, late.URL)
+	web3.SetConfirmBudgetForTest(r, 50*time.Millisecond)
+
+	start := time.Now()
+	work, err := r.Resolve(context.Background(), web3.Request{Contract: testContract, ChainID: 1, Path: "artpiece"})
+	if err != nil {
+		t.Fatalf("Resolve err = %v, want the first node's work served unconfirmed", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("Resolve took %v; the confirm budget did not bound it", elapsed)
+	}
+	if string(work.Body) != want || work.Confirmed {
+		t.Fatalf("work = %q confirmed=%v, want the first node's bytes, unconfirmed", work.Body, work.Confirmed)
+	}
+	if n := lateCalls.Load(); n != 0 {
+		t.Fatalf("a node after the spent budget was asked %d times", n)
 	}
 }

@@ -50,7 +50,7 @@ const pinDepth = 3
 // of its chain's list.
 const endpointCooldown = time.Minute
 
-// confirmBudget is all the time the second opinion gets, counted from the
+// defaultConfirmBudget is all the time the second opinion gets, counted from the
 // moment the first node has answered.
 //
 // It is sized against the display, not against the network: the opening work
@@ -62,7 +62,7 @@ const endpointCooldown = time.Minute
 // So the budget is what separates "the second opinion was not available" —
 // an outcome the scheme already serves on — from "the work missed its own
 // opening" (round 5 review, F2).
-const confirmBudget = 5 * time.Second
+const defaultConfirmBudget = 5 * time.Second
 
 // errWrongChain marks a node that answers for a chain other than the one it
 // was configured for.
@@ -109,6 +109,10 @@ func NewResolver(endpoints Endpoints, client *http.Client, logger *zap.Logger) *
 			logger:    logger,
 			cooling:   map[string]time.Time{},
 			now:       time.Now,
+			// A field, not the const read in place, so a test can spend
+			// the budget in milliseconds rather than seconds, as c.now
+			// lets one move the cooldown clock.
+			confirmBudget: defaultConfirmBudget,
 		}
 	}
 	return r
@@ -150,6 +154,8 @@ type chainReader struct {
 	client    *http.Client
 	logger    *zap.Logger
 	now       func() time.Time
+	// confirmBudget bounds confirm (see defaultConfirmBudget).
+	confirmBudget time.Duration
 
 	mu      sync.Mutex
 	cooling map[string]time.Time // endpoint -> until; guarded by mu
@@ -201,7 +207,7 @@ func (c *chainReader) read(ctx context.Context, req Request) (*Work, error) {
 // that could not answer: it is saying there is no work at that address, at
 // the same block the first node returned bytes for.
 //
-// Confirmation runs on its own budget (confirmBudget), because it runs
+// Confirmation runs on its own budget (defaultConfirmBudget), because it runs
 // *inside* the read and the read runs inside the 15 s the display gives the
 // work it is opening (Ensure -> start -> materialize -> resources -> Resolve
 // -> read -> confirm). Without a budget, a chain whose other nodes are
@@ -217,7 +223,7 @@ func (c *chainReader) confirm(ctx context.Context, rest []string, work *Work) er
 	if !ok {
 		return fmt.Errorf("web3: block %q is not a number", work.Block)
 	}
-	ctx, cancel := context.WithTimeout(ctx, confirmBudget)
+	ctx, cancel := context.WithTimeout(ctx, c.confirmBudget)
 	defer cancel()
 	for _, ep := range rest {
 		// The budget is spent: stop asking rather than letting each

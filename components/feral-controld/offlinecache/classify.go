@@ -72,24 +72,24 @@ const (
 	// is display, not captured. Classified without a round trip, ahead of the
 	// guard (which would refuse the unresolvable host), and skipped at
 	// queue time exactly like ClassInline.
-	ClassOnchfs MediaClass = "onchfs"
+	//
+	// A device-local class is the scheme's own name (MediaClass(scheme)),
+	// derived rather than listed: Classify returns it and IsDeviceHeldClass
+	// recognizes it through contentpath, so a scheme added there needs no
+	// edit here. A test pins the two strings, which logs carry.
+	ClassOnchfs = MediaClass(contentpath.SchemeOnchfs)
 
 	// ClassWeb3 is a device-local web3 source
 	// (https://<contract>.<chain>.web3.invalid/…, feral-file#3599). It
 	// behaves exactly as ClassOnchfs does — unresolvable host, written by
 	// DeviceLocalMaterializer rather than captured, classified with no round
 	// trip ahead of the guard — and differs only in which resolver produces
-	// it. The two are told apart by IsDeviceHeldClass, never by a list a
-	// third scheme could be left out of.
-	//
-	// A scheme added to contentpath but NOT given a class here and a case in
-	// Classify below falls through to the source guard, which refuses the
-	// unresolvable host: the work still plays, because replay and the
-	// materializer go by the predicate, but the app's download command gets
-	// a classification failure instead of ErrItemInlineNotQueued and the
-	// queue logs a failed item. This file is step 3 of the five in
-	// contentpath/devicelocal.go's list (round 3 review, F-D).
-	ClassWeb3 MediaClass = "web3"
+	// it. Like ClassOnchfs it is derived from the scheme, so a third scheme
+	// gets its class, its Classify answer and its IsDeviceHeldClass answer
+	// from contentpath alone. Before that, a scheme registered there and not
+	// here fell through to the source guard and the app's download command
+	// answered a classification failure (round 3 review, F-D; round 6, D4).
+	ClassWeb3 = MediaClass(contentpath.SchemeWeb3)
 )
 
 // IsDeviceHeldClass reports whether a class is one the device produces itself
@@ -98,11 +98,7 @@ const (
 // this instead of listing the classes, so a scheme added later cannot be
 // forgotten at one of the sites that has to skip it (feral-file#3599).
 func IsDeviceHeldClass(class MediaClass) bool {
-	switch class {
-	case ClassInline, ClassOnchfs, ClassWeb3:
-		return true
-	}
-	return false
+	return class == ClassInline || contentpath.IsDeviceLocalScheme(contentpath.DeviceLocalScheme(class))
 }
 
 //go:generate mockgen -source=classify.go -destination=../mocks/offlinecache_classify.go -package=mocks -mock_names=Classifier=MockOfflineCacheClassifier
@@ -279,11 +275,8 @@ func (c *classifier) Classify(ctx context.Context, url string) (MediaClass, erro
 		}
 		return ClassInline, nil
 	}
-	switch contentpath.DeviceLocalSourceScheme(url) {
-	case contentpath.SchemeOnchfs:
-		return ClassOnchfs, nil
-	case contentpath.SchemeWeb3:
-		return ClassWeb3, nil
+	if scheme := contentpath.DeviceLocalSourceScheme(url); scheme != contentpath.SchemeNone {
+		return MediaClass(scheme), nil
 	}
 
 	// Before ANY network round trip, and before the streaming-suffix

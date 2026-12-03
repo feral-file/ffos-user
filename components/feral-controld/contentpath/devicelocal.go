@@ -29,8 +29,10 @@ package contentpath
 //     `DeviceLocalSourceScheme`;
 //  2. the scheme's own parser beside `onchfs.go` / `web3.go` here, with its
 //     `SourceURL` / `Parse…SourceURL` inverse pair;
-//  3. `offlinecache/classify.go` — a `MediaClass`, its case in `Classify`,
-//     and its case in `IsDeviceHeldClass`;
+//  3. `deviceLocalSchemes` in this file. `offlinecache`'s media class for a
+//     device-local source IS the scheme (`MediaClass(scheme)`), so `Classify`
+//     and `IsDeviceHeldClass` follow with no edit; an exported `Class…`
+//     constant there is only a name for tests and logs (round 6 review, D4);
 //  4. `offlinecache.DeviceLocalMaterializer.resources` — the resolver call
 //     and the resources it produces, plus the config field that wires it;
 //  5. `dp1/devicelocal.go` — `deviceLocalItemSource`, and the three raw-URI
@@ -57,6 +59,24 @@ const (
 	// There is no content address, so the trust is the node's.
 	SchemeWeb3 DeviceLocalScheme = "web3"
 )
+
+// deviceLocalSchemes is every scheme DeviceLocalSourceScheme can return
+// other than SchemeNone. A test pins the two against each other, so a scheme
+// added to the switch below and not here fails there rather than at a caller
+// that asks IsDeviceLocalScheme.
+var deviceLocalSchemes = []DeviceLocalScheme{SchemeOnchfs, SchemeWeb3}
+
+// IsDeviceLocalScheme reports whether s names a scheme the device resolves
+// itself. offlinecache derives its device-local media classes from this, so
+// the class list cannot drift from the scheme list (round 6 review, D4).
+func IsDeviceLocalScheme(s DeviceLocalScheme) bool {
+	for _, known := range deviceLocalSchemes {
+		if s == known {
+			return true
+		}
+	}
+	return false
+}
 
 // DeviceLocalSourceScheme reports which scheme raw is a device-local source
 // for, or SchemeNone when it is an ordinary source the device dials.

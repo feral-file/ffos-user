@@ -60,7 +60,7 @@ The work plays on one node and the log says it was not confirmed. A read that re
 would make every web3 work hostage to a second host being up, which is the failure this
 whole issue exists to end.
 
-**Confirmation has five seconds, counted from the first node's answer** (`confirmBudget`).
+**Confirmation has five seconds, counted from the first node's answer** (`defaultConfirmBudget`).
 It runs inside the read, and the read runs inside the 15 s the display gives the work it is
 opening, so an unreachable sibling node — blocked rather than refused, which costs a full
 15 s HTTP timeout, and there can be several — would otherwise make every web3 work on that
