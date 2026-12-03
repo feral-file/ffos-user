@@ -2,6 +2,7 @@ package playerlink
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -94,4 +95,31 @@ func TestClientRefusesARequestOverItsOwnFrame(t *testing.T) {
 	require.ErrorIs(t, client.Call(context.Background(), "playback.replace", huge, nil, nil), ErrRequestTooLarge)
 	require.NoError(t, client.Call(context.Background(), "state.get", nil, nil, nil))
 	require.Equal(t, 1, host.count("hello"), "the connection survived the refusal")
+}
+
+// U+2028 and U+2029 go on the socket as UTF-8, not six-byte escapes, and a
+// literal backslash before "u2028" is left alone (PR #546 review).
+func TestFramesCarryLineSeparatorsAsUTF8(t *testing.T) {
+	for _, tc := range []struct{ value, want string }{
+		{"a\u2028b\u2029c", "{\"t\":\"a\u2028b\u2029c\"}"},
+		{`\u2028`, `{"t":"\\u2028"}`},
+		{"\\\u2028", "{\"t\":\"\\\\\u2028\"}"},
+		{"\n\u2029\"", "{\"t\":\"\\n\u2029\\\"\"}"},
+		{"plain", `{"t":"plain"}`},
+	} {
+		body, err := encodeFrame(map[string]any{"t": tc.value})
+		require.NoError(t, err)
+		require.Equal(t, tc.want, string(body), "value %q", tc.value)
+		var back map[string]string
+		require.NoError(t, json.Unmarshal(body, &back))
+		require.Equal(t, tc.value, back["t"], "the frame decodes to the value it encoded")
+		require.NoError(t, ValidateJSON(body), "the player's own JSON policy accepts it")
+	}
+
+	// 40,000 separators: 120 KiB as UTF-8, 240 KiB escaped; the frame is 128 KiB.
+	host := &fakeHost{version: 2, snapshots: []map[string]any{baseSnapshot()}, hello: map[string]any{"maxFrameBytes": 128 << 10}}
+	client := connect(t, host)
+	fits := map[string]any{"playlist": map[string]any{"title": strings.Repeat("\u2028", 20000) + strings.Repeat("\u2029", 20000), "items": []any{}}}
+	require.NoError(t, client.Call(context.Background(), "playback.replace", fits, nil, nil))
+	require.Equal(t, 1, host.count("playback.replace"))
 }

@@ -224,7 +224,43 @@ func marshalFrame(value any) ([]byte, error) {
 	if err := encoder.Encode(value); err != nil {
 		return nil, err
 	}
-	return bytes.TrimSuffix(buffer.Bytes(), []byte("\n")), nil
+	return unescapeLineSeparators(bytes.TrimSuffix(buffer.Bytes(), []byte("\n"))), nil
+}
+
+// unescapeLineSeparators writes U+2028 and U+2029 as their UTF-8 bytes.
+// encoding/json escapes both as six bytes whatever SetEscapeHTML says, for
+// JavaScript embedding; three bytes become six, so a title of separators could
+// push a playlist within the player's cap past the frame (PR #546 review). JSON
+// allows both raw in a string, and the player reads either form the same.
+//
+// Only an escape the encoder wrote is replaced: the scan steps over every
+// escape pair, so `\\u2028` (a literal backslash, then "u2028") is left as it
+// was. Outside strings the encoder writes no backslash at all.
+func unescapeLineSeparators(body []byte) []byte {
+	if !bytes.Contains(body, []byte(`\u202`)) {
+		return body
+	}
+	out := make([]byte, 0, len(body))
+	for i := 0; i < len(body); i++ {
+		if body[i] != '\\' || i+1 >= len(body) {
+			out = append(out, body[i])
+			continue
+		}
+		if body[i+1] == 'u' && i+5 < len(body) && string(body[i+2:i+5]) == "202" && (body[i+5] == '8' || body[i+5] == '9') {
+			if body[i+5] == '8' {
+				out = append(out, "\u2028"...)
+			} else {
+				out = append(out, "\u2029"...)
+			}
+			i += 5
+			continue
+		}
+		// Any other escape: copy both bytes, so the second is never read as
+		// the start of a new escape.
+		out = append(out, body[i], body[i+1])
+		i++
+	}
+	return out
 }
 
 func writeFrame(writer io.Writer, body []byte) error {
