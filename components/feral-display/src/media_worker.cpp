@@ -68,7 +68,12 @@ class Worker {
     player_=mpv_create();ff::require(player_!=nullptr,"media_backend","Cannot allocate libmpv");
     for(auto [key,value]:{std::pair{"config","no"},{"input-default-bindings","no"},
         {"input-vo-keyboard","no"},{"input-terminal","no"},{"terminal","no"},{"osd-level","0"},
-        {"image-display-duration","inf"},{"vo","libmpv"},{"hwdec","auto-safe"},{"idle","yes"},{"keep-open","no"},{"audio-display","no"},{"force-window","no"},
+        {"image-display-duration","inf"},{"vo","libmpv"},{"hwdec","auto-safe"},{"idle","yes"},
+        // Stay on the last frame at EOF, still playing, so the host can rewind the
+        // same occurrence for its next play-through. Unloading the file would
+        // leave nothing to seek and force a new worker for every repeat.
+        // `ended` is reported from `eof-reached` below.
+        {"keep-open","yes"},{"keep-open-pause","no"},{"audio-display","no"},{"force-window","no"},
         // Preserve artwork alpha and transparent letterboxes. The compositor
         // paints the stage once behind both layers during a crossfade.
         {"background","none"},{"background-color","#00000000"},
@@ -201,6 +206,9 @@ class Worker {
               if(name=="video-params/rotate")source_rotation_=v.get<int>();
             }
             ff::send_media(channel,{{"event","property"},{"name",value->name},{"value",v}});
+            // With keep-open, EOF never unloads the file, so END_FILE does not
+            // fire; the flag rising is the end of this play-through.
+            if(std::string_view(value->name)=="eof-reached" && v==true)ff::send_media(channel,{{"event","ended"}});
           }
         }
         if(event->event_id==MPV_EVENT_COMMAND_REPLY||event->event_id==MPV_EVENT_SET_PROPERTY_REPLY)
