@@ -69,6 +69,14 @@ func CheckPlayable(logger *zap.Logger, source string, raw []byte) error {
 	if err := refuseRepeatedMembers(logger, source, raw); err != nil {
 		return err
 	}
+	return checkPlayableUnrepeated(logger, source, raw)
+}
+
+// checkPlayableUnrepeated is CheckPlayable for a document already known to
+// repeat no member. CheckInlineCast makes that check itself, on the bytes as
+// received, before it rewrites them; making it again here on the rewritten
+// copy scanned a large playlist twice for nothing.
+func checkPlayableUnrepeated(logger *zap.Logger, source string, raw []byte) error {
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
 		return refuse(logger, source, []string{"/"})
