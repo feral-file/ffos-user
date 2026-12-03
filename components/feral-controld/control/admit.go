@@ -489,20 +489,41 @@ type Limits struct {
 	InlineBytes int `json:"inlineBytes"`
 }
 
-// The player's caps today (feral-display validate_playlist: 4,096 items,
-// 1 MiB). Step 3 raises them and has the player report them in its hello;
-// until then they are fixed here, and a change to the player's caps must
-// change these with it.
+// The caps of a player that reports none (feral-display before
+// feral-file#3597 step 3: 4,096 items, 1 MiB), and what is advertised until a
+// player has been heard from: nothing larger may be promised to a sender.
 const (
-	PlayerPlaylistItems = 4096
-	PlayerPlaylistBytes = 1 << 20
+	ReleasedPlaylistItems = 4096
+	ReleasedPlaylistBytes = 1 << 20
 )
 
-// CurrentLimits returns the limits this build advertises. InlineBytes is the
-// player's byte cap: dp1.MaxInflatedInlineBytes (2.25 MiB) is larger, but a
-// document the player refuses is no use inflating. A test pins that order.
+// MaxInlineBytes is the most a `dp1_call_gz` may inflate to on any player:
+// the largest playlist the native player takes, and the limit of the URL
+// fetch and the signature check (dp1.MaxPlaylistBodyBytes,
+// sigverify.MaxDocumentBytes). dp1.MaxInflatedInlineBytes is the same number;
+// a test pins them together.
+const MaxInlineBytes = 16 << 20
+
+// playerLimits reads the caps the native player reported in its hello. Set
+// once at wiring (SetPlayerLimits); nil in tests and before wiring.
+var playerLimits atomic.Pointer[func() (items, bytes int)]
+
+// SetPlayerLimits names where the player's caps are read from. The player
+// owns them: it reports them in hello, and this daemon advertises what it
+// read there, so there is no second copy to keep in step.
+func SetPlayerLimits(source func() (items, bytes int)) { playerLimits.Store(&source) }
+
+// CurrentLimits returns the limits this device advertises: the player's
+// caps, and as InlineBytes the smaller of its byte cap and MaxInlineBytes. A
+// document the player refuses is no use inflating.
 func CurrentLimits() Limits {
-	return Limits{PlaylistItems: PlayerPlaylistItems, PlaylistBytes: PlayerPlaylistBytes, InlineBytes: PlayerPlaylistBytes}
+	items, bytes := ReleasedPlaylistItems, ReleasedPlaylistBytes
+	if source := playerLimits.Load(); source != nil {
+		if i, b := (*source)(); i > 0 && b > 0 {
+			items, bytes = i, b
+		}
+	}
+	return Limits{PlaylistItems: items, PlaylistBytes: bytes, InlineBytes: min(bytes, MaxInlineBytes)}
 }
 
 // SetTransports records the configured transports reported in Status. Call

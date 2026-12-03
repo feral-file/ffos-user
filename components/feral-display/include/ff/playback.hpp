@@ -111,6 +111,9 @@ class Playback {
   const std::string& recovery_error() const { return recovery_error_; }
   const Json& presentation_failure() const { return presentation_failure_; }
   void set_input_handler(std::function<void(const Json&)> fn) { input_ = std::move(fn); }
+  // Where superseded documents are freed. Without one they are freed on the
+  // host loop, which is right for a test and wrong for a 16 MiB playlist.
+  void set_document_disposer(std::function<void(std::vector<DocumentPtr>)> fn) { dispose_ = std::move(fn); }
   void set_seek_handler(std::function<void(const std::string&, double)> fn) { seek_ = std::move(fn); }
   bool display_rejected() const { return rejection_until_ != 0 && rejection_generation_ == generation_; }
   Json runtime_notice() const { return selected_&&!runtime_notice_.is_null()&&runtime_notice_.value("occurrence","")==selected_->id?runtime_notice_:Json(nullptr); }
@@ -176,6 +179,7 @@ class Playback {
   // state_ and every `next` built from it hold references, so copying a state
   // copies no document.
   Documents documents_;
+  std::function<void(std::vector<DocumentPtr>)> dispose_;
   // Digest admit() vouched for; cleared when the command it preceded ends.
   std::string admitted_valid_;
   const Json& doc(const Json& slot) const { return documents_.resolve(slot); }
@@ -186,6 +190,11 @@ class Playback {
   void sweep_documents();
   // The state as it is saved: compact JSON with every document in place.
   std::string serialized(const Json& state) const;
+  // Saves a state whose slots hold references, in the layout it needs
+  // (store.hpp). Throws on failure; state_ is not touched.
+  void write(const Json& state);
+  // Holds every document a loaded state refers to (reference layout).
+  void load_documents(const Json& state);
   int prepare_replace(Json& next,const Json& params);
   void clear_recovery();
   void persist(Json next);

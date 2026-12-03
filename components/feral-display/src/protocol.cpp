@@ -95,6 +95,10 @@ Json Protocol::receive(Connection& connection, const Json& r, const Admission* a
       connection.negotiated = true;
       connection.version = selected;
       result = {{"version", selected}, {"instance", playback_.instance()}, {"maxFrameBytes", max_frame}, {"receiptWindow", 1024},
+                // The playlist caps, for the caller to enforce and advertise
+                // (feral-file/feral-file#3597, step 3). A caller that does not
+                // know the member ignores it.
+                {"limits", {{"playlistItems", max_playlist_items}, {"playlistBytes", max_playlist_bytes}}},
                 {"capabilities", {"playback", "playback.update.v1", "presentation.v1", "settings", "overlays", "overlay.setup.v1", "history", "schedule", "input", "snapshots"}}, {"snapshot", playback_.snapshot(connection.version >= 2)}};
       if (artwork_permissions_) result["capabilities"].push_back("artworkPermissions.v1");
       if (offline_capsules_) result["capabilities"].push_back("offlineCapsule.v1");
@@ -151,6 +155,14 @@ Json Protocol::receive(Connection& connection, const Json& r, const Admission* a
         // An admitted request names its playlist by reference: hold the
         // document before the command resolves it.
         const bool admitted = admission && admission->document;
+        // A version 1 connection receives every playlist whole in each
+        // snapshot, in frames its released peer caps at 4 MiB. Hold it to the
+        // caps that peer was built for, so a cast it makes can never produce
+        // a snapshot it cannot read.
+        if (admitted && connection.version < 2)
+          require(admission->document->text.size() <= released_playlist_bytes &&
+                      (!admission->document->validated || admission->document->json["items"].size() <= released_playlist_items),
+                  "playlist_invalid", "Playlist exceeds what protocol version 1 carries (4096 items, 1 MiB)");
         if (admitted) playback_.admit(admission->document);
         result = playback_.command(method, p, admitted);
         if (method == "input.dispatch") input_connection_ = p.value("kind", "") == "releaseAll" ? "" : connection.token;
@@ -158,7 +170,7 @@ Json Protocol::receive(Connection& connection, const Json& r, const Admission* a
       Json response = {{"v", 1}, {"id", id}, {"result", result}};
       if (!query) {
         const auto bytes = fingerprint.size() + response.dump().size();
-        while (!receipt_order_.empty() && (receipts_.size() >= 1024 || receipt_bytes_ + bytes > 8 * max_frame)) {
+        while (!receipt_order_.empty() && (receipts_.size() >= 1024 || receipt_bytes_ + bytes > 8 * max_state_bytes)) {
           const auto& oldest = receipts_.at(receipt_order_.front());
           receipt_bytes_ -= oldest.fingerprint.size() + oldest.response.dump().size();
           receipts_.erase(receipt_order_.front()); receipt_order_.pop_front();

@@ -51,6 +51,24 @@ share of a 16 MiB cast fell from 708 ms to 73 ms. `playback.update` carries
 items only, so its frame is parsed off the loop but its document is still
 built on it.
 
+The caps are 10,000 items and 16 MiB (`include/ff/json.hpp`), in a 24 MiB
+frame, and hello reports them as `limits`. feral-controld advertises what it
+reads there. Why these numbers: at 10,000 items, 16 MiB fits 99.3% of the
+feed's playlists by average item size (12 MiB fits 92%), and 16 MiB is also
+where controld's URL fetch and signature check stop.
+
+A document over what a released player accepted (1 MiB or 4,096 items) is
+saved in the reference layout (`include/ff/store.hpp`): the state row holds
+its digest and the document is written once, to its own table. A state change
+then writes a few kilobytes at any playlist size. The row a released player
+reads is left as it was, because that player refuses to start on a document
+it cannot validate; after a downgrade it resumes from that row. A superseded
+document is freed on the socket server's worker thread, not the frame loop:
+freeing 16 MiB took most of what was left of a cast's time there.
+
+Measured on a Mac at 16 MiB after all of the above: a state change 0.6 ms
+(99 ms before), the frame loop's share of a cast 47 ms (697 ms before).
+
 An isolated core test submitted a 143,419-byte request with 4,097 items and
 received `At most 4096 items are allowed`. A separate 1,124,024-byte request with
 1,000 items received `Playlist exceeds 1 MiB`. Both were below the socket frame

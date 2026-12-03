@@ -29,7 +29,31 @@ var offeredVersions = []int{ReferenceVersion, Version}
 
 func negotiable(version int) bool { return version == Version || version == ReferenceVersion }
 
-const MaxFrameBytes = 4 * 1024 * 1024
+// MaxFrameBytes is the largest frame this build reads or writes: a 16 MiB
+// playlist plus the request or reply around it (feral-display json.hpp
+// max_frame, feral-file/feral-file#3597 step 3). What one connection may send
+// is the smaller of this and the maxFrameBytes its player reported in hello;
+// a released player reports ReleasedFrameBytes and closes on anything larger.
+const MaxFrameBytes = 24 * 1024 * 1024
+
+// ReleasedFrameBytes is the frame limit of a player that predates step 3,
+// and the limit assumed for one that reports none.
+const ReleasedFrameBytes = 4 * 1024 * 1024
+
+// PlayerLimits are the playlist caps a player reports in hello (`limits`).
+type PlayerLimits struct {
+	PlaylistItems int `json:"playlistItems"`
+	PlaylistBytes int `json:"playlistBytes"`
+}
+
+// ReleasedLimits are the caps of a player that predates step 3, which
+// reports none: 4,096 items and 1 MiB.
+var ReleasedLimits = PlayerLimits{PlaylistItems: 4096, PlaylistBytes: 1 << 20}
+
+// ErrRequestTooLarge refuses a request the player's frame limit cannot carry,
+// before anything is written, so the connection stays usable. Only a playlist
+// makes a request that large, hence the code a sender already understands.
+var ErrRequestTooLarge = &RemoteError{Code: "playlist_invalid", Message: "Playlist exceeds what this player's connection carries"}
 
 // RemoteError distinguishes a known refusal from an uncertain transport outcome.
 type RemoteError struct {
@@ -166,15 +190,30 @@ func validateSurrogates(body []byte) error {
 }
 
 func WriteFrame(writer io.Writer, value any) error {
-	body, err := json.Marshal(value)
+	body, err := encodeFrame(value)
 	if err != nil {
 		return err
 	}
-	if len(body) == 0 || len(body) > MaxFrameBytes {
-		return errors.New("frame_size")
+	return writeFrame(writer, body)
+}
+
+// encodeFrame serializes a frame body within MaxFrameBytes. Call splits
+// encoding from writing so it can refuse an oversize request before any byte
+// of a batch is on the wire.
+func encodeFrame(value any) ([]byte, error) {
+	body, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
 	}
+	if len(body) == 0 || len(body) > MaxFrameBytes {
+		return nil, errors.New("frame_size")
+	}
+	return body, nil
+}
+
+func writeFrame(writer io.Writer, body []byte) error {
 	var prefix [4]byte
-	binary.BigEndian.PutUint32(prefix[:], uint32(len(body))) //nolint:gosec // G115: length is bounded to 4 MiB above.
+	binary.BigEndian.PutUint32(prefix[:], uint32(len(body))) //nolint:gosec // G115: length is bounded to MaxFrameBytes by encodeFrame.
 	for _, part := range [][]byte{prefix[:], body} {
 		for len(part) > 0 {
 			n, err := writer.Write(part)

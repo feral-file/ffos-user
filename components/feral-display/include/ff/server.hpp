@@ -44,14 +44,16 @@ class Server {
   std::function<int64_t()> clock_;
   std::vector<Client> clients_;
   bool service(Client& client, Phase phase);
-  // The admission worker. One thread: admissions are rare and CPU-bound, and
-  // at most one per live connection is queued. A connection dropped while its
-  // frame waits leaves that job to run and be discarded.
-  struct Job { std::string body; std::promise<Admission> done; };
+  // The worker for what must stay off the host loop: admitting a large frame
+  // and freeing a superseded document. One thread: both are rare and
+  // CPU-bound, and at most one admission per live connection is queued. A
+  // connection dropped while its frame waits leaves that job to run and be
+  // discarded.
   const size_t admission_threshold_;
   std::mutex admit_mutex_;
   std::condition_variable admit_ready_;
-  std::deque<Job> admit_queue_;
+  std::deque<std::function<void()>> admit_queue_;
+  void enqueue(std::function<void()> job);
   bool admit_stopping_ = false;
   std::thread admitter_;
   std::future<Admission> submit(std::string body);

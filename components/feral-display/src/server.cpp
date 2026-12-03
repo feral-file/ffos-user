@@ -55,15 +55,33 @@ Server::Server(const std::string& path, Protocol& protocol, std::function<int64_
   } catch (...) { if (listener_ >= 0) close(listener_); if (lock_ >= 0) close(lock_); throw; }
   // Last: nothing above can throw once the thread exists.
   admitter_ = std::thread([this] { admit_loop(); });
+  // Superseded documents are freed on that thread: the job owns them, and
+  // running it destroys them.
+  protocol_.set_document_disposer([this](std::vector<DocumentPtr> unshared) {
+    enqueue([unshared = std::move(unshared)]() mutable { unshared.clear(); });
+  });
 }
-std::future<Admission> Server::submit(std::string body) {
-  Job job{std::move(body), {}};
-  auto result = job.done.get_future();
+void Server::enqueue(std::function<void()> job) {
   {
     std::lock_guard lock(admit_mutex_);
     admit_queue_.push_back(std::move(job));
   }
   admit_ready_.notify_one();
+}
+std::future<Admission> Server::submit(std::string body) {
+  // std::function needs a copyable callable, so the promise is shared.
+  auto done = std::make_shared<std::promise<Admission>>();
+  auto result = done->get_future();
+  enqueue([done, body = std::move(body)] {
+    // admit_frame() reports a bad frame or playlist in its result. Anything
+    // else must still resolve the promise: the host loop reads it with get().
+    try { done->set_value(admit_frame(body)); }
+    catch (const std::exception& e) {
+      Admission failed;
+      failed.reply = Json{{"v", 1}, {"id", nullptr}, {"error", {{"code", "internal_error"}, {"message", e.what()}}}};
+      done->set_value(std::move(failed));
+    }
+  });
   return result;
 }
 void Server::admit_loop() {
@@ -71,20 +89,18 @@ void Server::admit_loop() {
     std::unique_lock lock(admit_mutex_);
     admit_ready_.wait(lock, [&] { return admit_stopping_ || !admit_queue_.empty(); });
     if (admit_stopping_) return;
-    Job job = std::move(admit_queue_.front());
+    auto job = std::move(admit_queue_.front());
     admit_queue_.pop_front();
     lock.unlock();
-    // admit_frame() reports a bad frame or playlist in its result. Anything
-    // else must still resolve the promise: the host loop reads it with get().
-    try { job.done.set_value(admit_frame(job.body)); }
-    catch (const std::exception& e) {
-      Admission failed;
-      failed.reply = Json{{"v", 1}, {"id", nullptr}, {"error", {{"code", "internal_error"}, {"message", e.what()}}}};
-      job.done.set_value(std::move(failed));
-    }
+    job();
+    // Destroy what the job owned (a superseded document) before taking the
+    // lock again.
+    job = nullptr;
   }
 }
 Server::~Server() {
+  // Playback outlives this server; it must not call into a stopped worker.
+  protocol_.set_document_disposer(nullptr);
   {
     std::lock_guard lock(admit_mutex_);
     admit_stopping_ = true;

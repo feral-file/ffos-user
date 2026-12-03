@@ -26,11 +26,21 @@ import (
 // than this plays with no status reaching the phone (the push fails and is
 // not retried). Raise this only after status stops carrying the full item
 // list (#3597 phase 5).
-const MaxInflatedInlineBytes = 9 * (4 << 20) / 16
+//
+// Since step 3 of #3597 that has happened (status forms, playlist
+// references), and the native player takes 16 MiB. This constant is now the
+// ceiling for any player: the largest playlist it takes, which is also
+// MaxPlaylistBodyBytes and sigverify.MaxDocumentBytes. The limit one request
+// is held to is the caller's (InflateInline's `limit`): the byte cap of the
+// player actually connected, so a document a released player would refuse is
+// never inflated for it. A sender still needs the sealed request to fit the
+// 4 MiB envelope, which bounds the compressed size, not the document.
+const MaxInflatedInlineBytes = 16 << 20
 
-// maxCompressedInlineBytes bounds the decoded gzip stream: an incompressible
-// document at the cap still fits, with room to spare for gzip's framing.
-const maxCompressedInlineBytes = MaxInflatedInlineBytes + MaxInflatedInlineBytes/1024 + 1024
+// compressedBound bounds the decoded gzip stream for a document limit: an
+// incompressible document at the limit still fits, with room to spare for
+// gzip's framing.
+func compressedBound(limit int) int { return limit + limit/1024 + 1024 }
 
 // ErrInlineGzip marks every refusal of a `dp1_call_gz` value, so a caller can
 // answer it as a malformed request rather than a device failure.
@@ -42,13 +52,16 @@ var ErrInlineGzip = errors.New("invalid dp1_call_gz")
 // sigverify.Verify must see: a signer covered the document, never its
 // compressed form.
 //
-// Inflation stops one byte past MaxInflatedInlineBytes, so a decompression
+// `limit` is the largest document to accept, held within
+// MaxInflatedInlineBytes. Inflation stops one byte past it, so a decompression
 // bomb costs at most that much memory before it is refused. Callers still
 // run under the command router's heavy gate (commandrouter/gate.go), which
 // bounds how many of these run at once. This is the same bounded-read shape
 // as onchfs's gzip handling, without its shared budget: one request inflates
 // one document.
-func InflateInline(encoded string) ([]byte, error) {
+func InflateInline(encoded string, limit int) ([]byte, error) {
+	limit = max(1, min(limit, MaxInflatedInlineBytes))
+	maxCompressedInlineBytes := compressedBound(limit)
 	if encoded == "" {
 		return nil, fmt.Errorf("%w: empty", ErrInlineGzip)
 	}
@@ -69,12 +82,12 @@ func InflateInline(encoded string) ([]byte, error) {
 	}
 	// ReadAll to EOF also checks each member's CRC and length trailer, so a
 	// truncated or corrupted stream is refused here, not decoded partially.
-	doc, err := io.ReadAll(io.LimitReader(zr, MaxInflatedInlineBytes+1))
+	doc, err := io.ReadAll(io.LimitReader(zr, int64(limit)+1))
 	if err != nil {
 		return nil, fmt.Errorf("%w: gzip: %w", ErrInlineGzip, err)
 	}
-	if len(doc) > MaxInflatedInlineBytes {
-		return nil, fmt.Errorf("%w: document exceeds %d bytes", ErrInlineGzip, MaxInflatedInlineBytes)
+	if len(doc) > limit {
+		return nil, fmt.Errorf("%w: document exceeds %d bytes", ErrInlineGzip, limit)
 	}
 	trimmed := bytes.TrimSpace(doc)
 	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {

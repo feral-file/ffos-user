@@ -44,7 +44,20 @@ const Json& Documents::resolve(const Json& slot) const {
 }
 
 void Documents::retain(const std::vector<std::string>& live) {
-  for (auto it = held_.begin(); it != held_.end();)
-    it = std::find(live.begin(), live.end(), it->first) == live.end() ? held_.erase(it) : std::next(it);
+  for (auto it = held_.begin(); it != held_.end();) {
+    if (std::find(live.begin(), live.end(), it->first) != live.end()) { ++it; continue; }
+    dropped_.push_back(std::move(it->second));
+    it = held_.erase(it);
+  }
+}
+
+std::vector<DocumentPtr> Documents::take_unshared() {
+  std::vector<DocumentPtr> unshared;
+  for (auto it = dropped_.begin(); it != dropped_.end();) {
+    if (it->use_count() != 1) { ++it; continue; }
+    unshared.push_back(std::move(*it));
+    it = dropped_.erase(it);
+  }
+  return unshared;
 }
 }

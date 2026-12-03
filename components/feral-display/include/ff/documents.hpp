@@ -58,10 +58,18 @@ class Documents {
   // the state and this table are written and swept together, so that is a
   // defect, never an input error.
   const Json& resolve(const Json& slot) const;
-  // Drops every document whose digest is not in `live`.
+  // Drops every document whose digest is not in `live`. A dropped document
+  // is kept aside, still alive, until take_unshared() hands it out: freeing a
+  // 16 MiB document takes tens of milliseconds, which the host loop must not
+  // spend.
   void retain(const std::vector<std::string>& live);
+  // The dropped documents nothing else holds any more (an occurrence may keep
+  // one for a while). The caller owns them and frees them where it can afford
+  // to.
+  std::vector<DocumentPtr> take_unshared();
 
  private:
   std::unordered_map<std::string, DocumentPtr> held_;
+  std::vector<DocumentPtr> dropped_;
 };
 }

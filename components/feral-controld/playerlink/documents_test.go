@@ -31,6 +31,8 @@ type fakeHost struct {
 	documents map[string]string
 	// tamper replaces the document playlist.get returns for a digest.
 	tamper map[string]string
+	// hello adds members to the hello result (maxFrameBytes, limits).
+	hello map[string]any
 
 	mu       sync.Mutex
 	calls    map[string]int
@@ -67,7 +69,13 @@ func (h *fakeHost) serve(t *testing.T, connection net.Conn) {
 				h.offered = append(h.offered, int(v.(float64)))
 			}
 			h.mu.Unlock()
-			reply["result"] = map[string]any{"version": h.version, "instance": "host", "snapshot": map[string]any{"instance": "host", "generation": 1, "revision": 1, "host": "responsive"}}
+			result := map[string]any{"version": h.version, "instance": "host", "snapshot": map[string]any{"instance": "host", "generation": 1, "revision": 1, "host": "responsive"}}
+			for key, value := range h.hello {
+				result[key] = value
+			}
+			reply["result"] = result
+		case "playback.replace":
+			reply["result"] = map[string]any{"outcome": "accepted", "generation": 2}
 		case "state.get":
 			h.mu.Lock()
 			index := min(h.stateGet, len(h.snapshots)-1)

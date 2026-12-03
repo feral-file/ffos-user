@@ -90,7 +90,7 @@
     },
     {
       "name": "oversize rejected before body",
-      "hex": "00400001",
+      "hex": "01800001",
       "error": "frame_size"
     },
     {

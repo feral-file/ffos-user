@@ -120,6 +120,7 @@ Json cohort(const Json& plan,const Json& source,int64_t wall,Json& active) {
 
 }
 Playback::Playback(Store& store) : store_(store), state_(store.load()) {
+  load_documents(state_);
   // Validate before exposing a socket. Corruption must not start an empty cast.
   auto expected = initial_state();
   for (auto it = expected.begin(); it != expected.end(); ++it)
@@ -144,17 +145,20 @@ Playback::Playback(Store& store) : store_(store), state_(store.load()) {
   // Schema-v1 settings are optional overrides. Materialize known defaults in
   // snapshots without resetting any saved value or requiring an eager write.
   auto settings = expected["settings"]; settings.update(state_["settings"]); state_["settings"] = std::move(settings);
-  global_policy_ = store_.load_global_policy(state_);
-  // A saved state carries its documents inline. Intern them after the policy
-  // migration above, which may save the state as loaded, and before select():
-  // a restored occurrence shares the playlist's document.
+  bool policy_moved = false;
+  global_policy_ = store_.load_global_policy(state_, policy_moved);
+  // A state saved in the released layout carries its documents inline. Intern
+  // them before select(): a restored occurrence shares the playlist's
+  // document.
   intern_documents(state_);
+  // The policy migration took a member out of the state; save it without it.
+  if (policy_moved) write(state_);
   if (!state_["stopped"].get<bool>() && !state_["sleeping"].get<bool>()) select();
 }
 void Playback::validate_state() const {
   require(state_["context"]=="curated"||state_["context"]=="personal","storage_corrupt","Invalid stored content context");
   require(state_["loop"]=="none"||state_["loop"]=="one"||state_["loop"]=="playlist","storage_corrupt","Invalid stored loop mode");
-  require(state_["index"].is_number_integer()&&state_["index"]>=0&&state_["index"]<=4095,"storage_corrupt","Invalid stored index");
+  require(state_["index"].is_number_integer()&&state_["index"]>=0&&state_["index"]<static_cast<int64_t>(max_playlist_items),"storage_corrupt","Invalid stored index");
   const size_t count=state_["playlist"].is_null()?0:doc(state_["playlist"])["items"].size();
   require(count?state_["index"].get<size_t>()<count:state_["index"]==0,"storage_corrupt","Stored index is outside the playlist");
   require(state_["order"].size()==count,"storage_corrupt","Stored shuffle order does not match playlist");
@@ -221,12 +225,43 @@ void Playback::persist(Json next) {
   // Code may leave a derived document inline in a slot; the state itself
   // holds references only.
   intern_documents(next);
-  try { store_.save_text(serialized(next)); }
+  try { write(next); }
   catch(const Error& error) {
     storage_error_=error.what();storage_retry_at_=now_+5000;++revision_;
     throw;
   }
   state_=std::move(next);storage_error_.clear();storage_retry_at_=0;++revision_;
+}
+void Playback::write(const Json& state) {
+  // The released layout while a released player could read every document;
+  // the reference layout once one is larger than it accepts, or the state
+  // with its documents inline would not fit one row (store.hpp).
+  std::vector<DocumentPtr> documents;
+  bool released = true;
+  each_document_slot(state, [&](const Json& slot) {
+    const auto document = documents_.of(slot);
+    if (!document) return;
+    documents.push_back(document);
+    const auto& items = document->json["items"];
+    if (document->text.size() > released_playlist_bytes || items.size() > released_playlist_items) released = false;
+  });
+  if (released) {
+    auto text = serialized(state);
+    if (text.size() <= max_state_bytes) { store_.save_text(text); return; }
+  }
+  store_.save_references(state.dump(), documents);
+}
+void Playback::load_documents(const Json& state) {
+  each_document_slot(state, [&](const Json& slot) {
+    if (!Documents::is_reference(slot)) return;
+    const auto& digest = slot["ref"].get_ref<const std::string&>();
+    if (documents_.find(digest)) return;
+    const auto body = store_.load_document(digest);
+    require(!body.empty(), "storage_corrupt", "A saved playlist reference names no stored document");
+    const auto document = build_document(parse(body));
+    require(document->digest == digest, "storage_corrupt", "A stored playlist does not match its digest");
+    documents_.hold(document);
+  });
 }
 void Playback::intern_documents(Json& state) {
   each_document_slot(state, [&](Json& slot) {
@@ -241,6 +276,9 @@ void Playback::sweep_documents() {
   // Always, not only when the table looks larger than the slot count: two
   // slots can name one document, so the counts say nothing about orphans.
   documents_.retain(live);
+  // Freed off the host loop when the host gave somewhere to do it.
+  auto unshared = documents_.take_unshared();
+  if (!unshared.empty() && dispose_) dispose_(std::move(unshared));
 }
 // Byte-identical to dump() of the state with every document inline, which is
 // the saved layout a released player reads. Each document's text was
@@ -301,11 +339,10 @@ void Playback::validate_cast(const Json& slot) const {
 }
 void validate_playlist_document(const Json& playlist, bool restoring, size_t serialized_bytes) {
   require(playlist.is_object() && playlist.contains("items") && playlist["items"].is_array(), "playlist_invalid", "Playlist must contain items");
-  // These two caps are advertised to senders by feral-controld as constants
-  // (control.CurrentLimits, feral-file#3597 step 3): change them together.
-  require(playlist["items"].size() <= 4096, "playlist_invalid", "At most 4096 items are allowed");
-  // Leave room for occurrence snapshots and durable history within 4 MiB.
-  require(serialized_bytes<=1024*1024,"playlist_invalid","Playlist exceeds 1 MiB");
+  // The caps (json.hpp). hello reports them as `limits`, and feral-controld
+  // advertises what it reads there, so there is no second copy to keep in step.
+  require(playlist["items"].size() <= max_playlist_items, "playlist_invalid", "At most 10000 items are allowed");
+  require(serialized_bytes<=max_playlist_bytes,"playlist_invalid","Playlist exceeds 16 MiB");
   // An item cannot be larger than the document that holds it, so a small
   // document needs no per-item serialization.
   const bool measure_items = serialized_bytes > 65536;
@@ -453,7 +490,7 @@ void Playback::replace(Json& next, const Json& p) {
   next["context"] = p.value("context", "curated");
   require(next["context"] == "curated" || next["context"] == "personal", "invalid_params", "Invalid content context");
   const auto& items = doc(next["playlist"])["items"];
-  if(p.contains("index")) require(p["index"].is_number_integer() && p["index"] >= 0 && p["index"] <= 4096, "invalid_params", "Invalid playlist index");
+  if(p.contains("index")) require(p["index"].is_number_integer() && p["index"] >= 0 && p["index"] <= max_playlist_items, "invalid_params", "Invalid playlist index");
   int index = p.value("index", 0);
   require(index >= 0 && (items.empty() ? index == 0 : index < static_cast<int>(items.size())), "invalid_params", "Index out of bounds");
   bool any = items.empty();
@@ -894,7 +931,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
   }
   else if (method == "playback.select") {
     fields(p, {"index"}); require(!next["playlist"].is_null() && p.contains("index") && p["index"].is_number_integer(), "invalid_params", "Missing playlist or index");
-    require(p["index"] >= 0 && p["index"] <= 4096, "invalid_params", "Invalid playlist index");
+    require(p["index"] >= 0 && p["index"] <= max_playlist_items, "invalid_params", "Invalid playlist index");
     int index = p["index"].get<int>();
     require(index >= 0 && index < static_cast<int>(doc(next["playlist"])["items"].size()), "invalid_params", "Index out of bounds");
     if (waiting_for_refresh_activation() && index != next["index"]) {

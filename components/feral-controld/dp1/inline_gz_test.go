@@ -53,6 +53,9 @@ func paddedDoc(n int) []byte {
 // document comes back, and every malformed or oversize value is refused with
 // ErrInlineGzip before more than the cap is inflated.
 func TestInflateInline(t *testing.T) {
+	// The limit a caller passes: the connected player's byte cap. 1 MiB is a
+	// released player's.
+	const limit = 1 << 20
 	doc := []byte(`{"dpVersion":"1.1.0","title":"a & <b>","items":[]}`)
 	valid := gzipB64(t, doc)
 	compressed, _ := base64.StdEncoding.DecodeString(valid)
@@ -61,7 +64,7 @@ func TestInflateInline(t *testing.T) {
 	corrupt[len(corrupt)-5] ^= 0xff // CRC trailer
 	// A JSON object of exactly the cap whose gzip (stored, no compression)
 	// is larger than the cap.
-	incompressible := paddedDoc(MaxInflatedInlineBytes)
+	incompressible := paddedDoc(limit)
 	std := gzipB64(t, []byte(`{"a":"`+strings.Repeat("\xff\xfe", 64)+`"}`))
 	urlSafe := strings.NewReplacer("+", "-", "/", "_").Replace(std)
 	if urlSafe == std {
@@ -75,9 +78,9 @@ func TestInflateInline(t *testing.T) {
 	}{
 		{"plain document, byte for byte", valid, doc},
 		{"surrounding whitespace trimmed", gzipB64(t, []byte("\n "+string(doc)+"\n")), doc},
-		{"exactly the cap", gzipB64(t, paddedDoc(MaxInflatedInlineBytes)), paddedDoc(MaxInflatedInlineBytes)},
-		{"one byte over the cap (bomb)", gzipB64(t, paddedDoc(MaxInflatedInlineBytes+1)), nil},
-		{"far over the cap (bomb)", gzipB64(t, paddedDoc(8*MaxInflatedInlineBytes)), nil},
+		{"exactly the cap", gzipB64(t, paddedDoc(limit)), paddedDoc(limit)},
+		{"one byte over the cap (bomb)", gzipB64(t, paddedDoc(limit+1)), nil},
+		{"far over the cap (bomb)", gzipB64(t, paddedDoc(8*limit)), nil},
 		{"empty", "", nil},
 		{"not base64", "%%%", nil},
 		{"base64url alphabet refused", urlSafe, nil},
@@ -89,10 +92,10 @@ func TestInflateInline(t *testing.T) {
 		{"invalid JSON", gzipB64(t, []byte(`{"a":`)), nil},
 		{"empty document", gzipB64(t, nil), nil},
 		{"incompressible document at the cap", gzipB64Stored(t, incompressible), incompressible},
-		{"compressed value larger than the cap", strings.Repeat("A", maxCompressedInlineBytes*4/3+8), nil},
+		{"compressed value larger than the cap", strings.Repeat("A", compressedBound(limit)*4/3+8), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := InflateInline(tc.encoded)
+			got, err := InflateInline(tc.encoded, limit)
 			if tc.want == nil {
 				if !errors.Is(err, ErrInlineGzip) {
 					t.Fatalf("err = %v, want ErrInlineGzip", err)
@@ -109,10 +112,28 @@ func TestInflateInline(t *testing.T) {
 	}
 }
 
-// The cap is today's effective plaintext size of a sealed inline request:
-// 4 MiB × 9/16. Senders mirror the number; a change here is a contract change.
+// The ceiling holds whatever limit a caller passes, and a document at the
+// ceiling inflates (the native player's 16 MiB).
+func TestInflateInlineCeiling(t *testing.T) {
+	atCeiling := paddedDoc(MaxInflatedInlineBytes)
+	got, err := InflateInline(gzipB64(t, atCeiling), MaxInflatedInlineBytes)
+	if err != nil || !bytes.Equal(got, atCeiling) {
+		t.Fatalf("a document at the ceiling: %d bytes, err %v", len(got), err)
+	}
+	if _, err := InflateInline(gzipB64(t, paddedDoc(MaxInflatedInlineBytes+1)), 1<<30); !errors.Is(err, ErrInlineGzip) {
+		t.Fatalf("a limit above the ceiling must be held to it: err = %v", err)
+	}
+	if _, err := InflateInline(gzipB64(t, []byte(`{"a":1}`)), 0); !errors.Is(err, ErrInlineGzip) {
+		t.Fatalf("a zero limit admits nothing: err = %v", err)
+	}
+}
+
+// The ceiling is the largest playlist any route carries: the native player's
+// cap, the URL fetch limit and the signature check's limit are one number.
+// Senders read the effective value from control.limits.inlineBytes.
 func TestMaxInflatedInlineBytes(t *testing.T) {
-	if MaxInflatedInlineBytes != 2359296 {
-		t.Fatalf("MaxInflatedInlineBytes = %d, want 2359296 (2.25 MiB)", MaxInflatedInlineBytes)
+	const want = 16 << 20
+	if got := []int{MaxInflatedInlineBytes, MaxPlaylistBodyBytes}; got[0] != want || got[1] != want {
+		t.Fatalf("MaxInflatedInlineBytes, MaxPlaylistBodyBytes = %v, want both 16 MiB", got)
 	}
 }

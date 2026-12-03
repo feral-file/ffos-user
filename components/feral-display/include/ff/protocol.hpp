@@ -50,6 +50,8 @@ class Protocol {
   // admit_frame(); its document is held before the command runs.
   Json receive(Connection& connection, const Json& request, const Admission* admission = nullptr);
   void set_cache_clear(std::function<void()> clear) { clear_cache_ = std::move(clear); }
+  // See Playback::set_document_disposer; the socket server owns the thread.
+  void set_document_disposer(std::function<void(std::vector<DocumentPtr>)> fn) { playback_.set_document_disposer(std::move(fn)); }
   std::optional<Json> event(Connection& connection);
   void disconnected(const Connection& connection);
  private:
