@@ -32,6 +32,15 @@ per pass, and stops reading, rather than disconnecting, once a whole frame is
 buffered. Receipts keep a digest of the request instead of its text. Both are
 the first part of step 3 (feral-file/feral-file#3597).
 
+A playlist document is now held once in memory, outside the playback state
+(`ff::Documents`, `include/ff/documents.hpp`). The state, the boot entry, the
+schedule, a pending refresh and the cohort plan hold a reference to it, and
+each occurrence shares it. Before, every state change copied, compared,
+serialized and rewrote the document: 0.31 s per change on an FF1 at 16 MiB,
+two thirds of it the save. The saved layout is unchanged (one row, documents
+inline), so a released player still reads it; a save splices in each document's
+text, serialized once when it was admitted.
+
 An isolated core test submitted a 143,419-byte request with 4,097 items and
 received `At most 4096 items are allowed`. A separate 1,124,024-byte request with
 1,000 items received `Playlist exceeds 1 MiB`. Both were below the socket frame

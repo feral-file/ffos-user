@@ -12,6 +12,9 @@ class Store {
   Store& operator=(const Store&) = delete;
   Json load();
   void save(const Json& state);
+  // Saves a state already serialized as compact JSON. Playback uses it so a
+  // playlist document is serialized once, when admitted, not on every save.
+  void save_text(const std::string& text);
   Json load_global_policy(Json& playback_state);
   // Throws before publication; false means rename succeeded but directory sync failed.
   [[nodiscard]] bool save_global_policy(const Json& policy);

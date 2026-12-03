@@ -105,8 +105,8 @@ Json Protocol::receive(Connection& connection, const Json& r) {
         auto document = playback_.playlist_for(digest);
         // The document a reference named can be replaced before the caller
         // asks for it. The caller reads a fresh snapshot and uses its digest.
-        require(!document.is_null(), "unknown_playlist", "No held playlist has this digest");
-        result = {{"digest", digest}, {"playlist", std::move(document)}};
+        require(static_cast<bool>(document), "unknown_playlist", "No held playlist has this digest");
+        result = {{"digest", digest}, {"playlist", document->json}};
       } else if (method == "artworkCache.clear") {
         fields(p, {});
         require(static_cast<bool>(clear_cache_), "unsupported", "This backend cannot clear artwork cache");

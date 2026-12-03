@@ -162,8 +162,8 @@ bool Store::save_global_policy(const Json& policy) {
   return sync_parent_directory(policy_path_);
 }
 
-void Store::save(const Json& state) {
-  std::string text = state.dump();
+void Store::save(const Json& state) { save_text(state.dump()); }
+void Store::save_text(const std::string& text) {
   require(text.size() <= max_frame, "storage_limit", "Persistent state exceeds 4 MiB");
   exec("BEGIN IMMEDIATE");
   try {

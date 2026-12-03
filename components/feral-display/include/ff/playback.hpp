@@ -1,4 +1,5 @@
 #pragma once
+#include "ff/documents.hpp"
 #include "ff/store.hpp"
 #include <functional>
 #include <optional>
@@ -17,8 +18,9 @@ struct Occurrence {
   Json defaults = Json::object();
   std::string context = "curated", playlist_title, curator;
   // Retain the admitted document for the lifetime of this occurrence. A new
-  // cast can load while this occurrence is still on screen.
-  Json playlist;
+  // cast can load while this occurrence is still on screen. Shared with the
+  // playback state, never copied: read it through playlist().
+  DocumentPtr document;
   std::string playlist_url;
   // Stable across source refreshes; changes for an explicit cast. Unlike the
   // command generation this identifies outgoing occurrences of this cast.
@@ -27,11 +29,11 @@ struct Occurrence {
   Json adjustment = Json::object();
   uint64_t display_revision = 1;
   bool autoplay_hold = false;
-  // Identity of `playlist` for reference-form snapshots: the SHA-256 of its
-  // compact JSON and that JSON's length. Set wherever `playlist` is assigned,
-  // so a snapshot never has to hash or serialize the document.
-  std::string playlist_digest = "";
-  size_t playlist_bytes = 0;
+  // The document, or null when the occurrence has none (a host decoration).
+  const Json& playlist() const {
+    static const Json none = nullptr;
+    return document ? document->json : none;
+  }
 };
 
 // Called only on the host event loop. The renderer consumes desired() and
@@ -46,7 +48,11 @@ class Playback {
   // (digest, id, item count, byte length); see protocol/README.md, version 2.
   Json snapshot(bool references = false) const;
   // The held document a reference-form snapshot named by `digest`, or null.
-  Json playlist_for(const std::string& digest) const;
+  DocumentPtr playlist_for(const std::string& digest) const;
+  // The document behind a state slot (state()["playlist"], or "playlist"
+  // inside "cohortPlan", "pendingUpdate", "boot" and "schedule"), which holds
+  // a reference in memory; null stays null.
+  const Json& document(const Json& slot) const { return documents_.resolve(slot); }
   void tick(int64_t monotonic_ms, int64_t wall_time_ms);
   // Bytes arrived for a work that has no frame yet; extends its load deadline.
   void progress(const std::string& occurrence);
@@ -61,6 +67,7 @@ class Playback {
   const std::optional<Occurrence>& visible() const { return presented_; }
   const Json& artwork_sources() const { return artwork_sources_; }
   const Json& global_policy() const { return global_policy_; }
+  // Playlist slots hold references, not documents: read one with document().
   const Json& state() const { return state_; }
   uint64_t generation() const { return generation_; }
   uint64_t revision() const { return revision_; }
@@ -101,6 +108,8 @@ class Playback {
   void defer_input_release(bool defer);
  private:
   void import_legacy_cast(const Json& cast);
+  // command() without its entry checks; params may carry a document reference.
+  Json dispatch(std::string_view method, const Json& params);
   Store& store_;
   Json state_;
   Json global_policy_;
@@ -147,12 +156,18 @@ class Playback {
   unsigned recovery_attempt_ = 0;
   int64_t recovery_at_ = 0;
   std::string recovery_error_, recovery_occurrence_;
-  // Digests of the documents inside state_, kept in step with it by persist()
-  // (the only place state_ changes after construction). Empty when the slot
-  // holds no document.
-  struct DocumentIdentity { std::string digest; size_t bytes = 0; };
-  DocumentIdentity playlist_identity_, plan_identity_, schedule_identity_;
-  void index_documents(const Json& next, const Json* previous);
+  // Every playlist document the state refers to, held once (documents.hpp).
+  // state_ and every `next` built from it hold references, so copying a state
+  // copies no document.
+  Documents documents_;
+  const Json& doc(const Json& slot) const { return documents_.resolve(slot); }
+  // Replaces each document a state holds inline with its reference.
+  void intern_documents(Json& state);
+  // Drops documents no state slot refers to. Called only between operations:
+  // code inside one may still hold references into a superseded document.
+  void sweep_documents();
+  // The state as it is saved: compact JSON with every document in place.
+  std::string serialized(const Json& state) const;
   int prepare_replace(Json& next,const Json& params);
   void clear_recovery();
   void persist(Json next);
@@ -165,8 +180,8 @@ class Playback {
   void replace(Json& next, const Json& params);
   bool held_slot_blocked(const Json& playlist, int index, const Json& state) const;
   bool refresh_blocks(const Occurrence& occurrence, const Json& items, const Json& policy) const;
-  static void refresh_boot(Json& next, const Json& old_playlist, const Json& refreshed,
-                           const std::string& context, const Json& plan);
+  void refresh_boot(Json& next, const Json& old_playlist, const Json& refreshed,
+                    const std::string& context, const Json& plan);
   Json update_playlist(const Json& params,const Json& plan = nullptr);
   bool apply_pending_update(std::optional<int> requested_slot = std::nullopt);
   void update_order(Json& next, int index) const;
