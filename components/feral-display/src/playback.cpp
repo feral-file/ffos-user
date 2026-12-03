@@ -1124,11 +1124,17 @@ void Playback::advance(bool skipping_failure, bool source_ended) {
     // A timer that lands on the work already on screen (Repeat one, or the
     // only playable item) starts its next slot without replacing the
     // renderer: a generative work must not restart every slot. A source that
-    // reached its end has nothing left to show and is reloaded instead.
-    if (!skipping_failure && !source_ended && order[pos] == selected_->index && presented_ &&
+    // reached its end is rewound in place when its renderer can seek: a new
+    // occurrence costs a worker launch, a reload and a crossfade from the
+    // last frame, about a second of dead air per play-through of a short
+    // clip. A renderer that cannot seek is reloaded, as on 3.1.0.
+    if (!skipping_failure && order[pos] == selected_->index && presented_ &&
         presented_->id == selected_->id && selected_->stage == "presented") {
-      offline_slot_started_at_ = now_;
-      return;
+      if (!source_ended) { offline_slot_started_at_ = now_; return; }
+      if (seek_) {
+        try { seek_(selected_->id, 0); offline_slot_started_at_ = now_; return; }
+        catch (const Error&) {}
+      }
     }
     next["index"] = order[pos]; persist(std::move(next)); select(false,skipping_failure); return;
   }

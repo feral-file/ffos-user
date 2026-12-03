@@ -65,7 +65,20 @@ int main(){
    p.command("playback.replace",{{"playlist",single}});
    auto only=show();
    p.tick(13500,13500);check(p.desired()->id==only,"A single work must not reload at the end of a slot");
-   p.ended(only);p.tick(13600,13600);check(p.desired()->id!=only,"A source that ended is reloaded");   // Re-sending the playlist, or jumping to the work on screen, keeps the renderer.
+   p.ended(only);p.tick(13600,13600);check(p.desired()->id!=only,"A source that ended is reloaded when no renderer can seek");
+   {
+     // A renderer that can seek is rewound in place: no new occurrence.
+     auto rewound=show();std::vector<std::pair<std::string,double>> seeks;bool seekable=true;
+     p.set_seek_handler([&](const std::string& id,double seconds){
+       if(!seekable)throw ff::Error("unsupported","not seekable");seeks.emplace_back(id,seconds);});
+     p.ended(rewound);p.tick(13700,13700);
+     check(p.desired()->id==rewound&&p.visible()->id==rewound,"A short clip that ended is rewound, not reloaded");
+     check(seeks.size()==1&&seeks[0].first==rewound&&seeks[0].second==0,"The rewind seeks the kept renderer to the start");
+     p.tick(14600,14600);check(p.desired()->id==rewound,"The rewind restarts the slot clock");
+     seekable=false;p.ended(rewound);p.tick(14700,14700);
+     check(p.desired()->id!=rewound,"A renderer that cannot seek is reloaded");
+     p.set_seek_handler(nullptr);
+   }   // Re-sending the playlist, or jumping to the work on screen, keeps the renderer.
    auto kept=show();auto generation=p.generation();
    single["title"]="Sent again";
    p.command("playback.replace",{{"playlist",single}});
