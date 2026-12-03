@@ -23,6 +23,9 @@ cmake -S . -B "$trial/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DFF_WITH_CEF=ON -DCEF_ROOT="$trial/sdk" -DCMAKE_INSTALL_PREFIX=/usr
 cmake --build "$trial/build" -j3
 ctest --test-dir "$trial/build" --output-on-failure
+# schema.json is generated: a hand edit that the generator does not match
+# drifts unnoticed (it did in feral-file#3597 step 3).
+python3 protocol/generate-schema.py --check
 stage=$(mktemp -d "$trial/stage.XXXXXX")
 DESTDIR="$stage" cmake --install "$trial/build" --strip
 # The SDK retains static symbols for debugging. Ship only the dynamic
