@@ -221,6 +221,30 @@ class Worker {
         raster_filter_=raster_header_.get();
         update_raster_filter();
       }
+      // Leaving direct output: hand the host the current frame first and hide
+      // the window only once the host has committed it. Hidden earlier, Cage
+      // shows the host's last commit, which has not changed since direct
+      // output began, so the screen jumps back to that frame for a moment
+      // (measured on FF1: one stale frame at every switch away from a video).
+      // The host swaps with interval 0, so it commits while covered. A host
+      // that never presents this work (a panel replaced it) is not waited for
+      // longer than the bound.
+      if(leaving_direct_ && want_direct_ && *want_direct_){
+        leaving_direct_=false;leave_sequence_=0;glBindFramebuffer(GL_FRAMEBUFFER,0);pending=true;
+      }
+      if(leaving_direct_ && !in_flight &&
+         ((leave_sequence_ && presented>=leave_sequence_) ||
+          std::chrono::steady_clock::now()-leave_started_>std::chrono::milliseconds(250))){
+        leaving_direct_=false;leave_sequence_=0;
+        feedback_.reset();SDL_HideWindow(window_);
+        // The hide is only queued on the Wayland connection, and this loop
+        // stops polling SDL once direct output is off. Unsent, the stale
+        // fullscreen surface stays above the host: the next work's loading
+        // cover, its fade, the pointer and failure panels are all hidden.
+        SDL_PumpEvents();
+        ff::send_media(channel,{{"event","property"},{"name","presentationPath"},{"value","composited"}});
+        pending=true;direct_reported_=false;
+      }
       if(want_direct_ && *want_direct_!=bool(feedback_) && !in_flight){
         if(*want_direct_){
           // Mesa keeps a back buffer it has already handed out through a
@@ -241,17 +265,11 @@ class Worker {
           SDL_GL_SetSwapInterval(0);
           feedback_=std::make_unique<ff::PresentationFeedback>(window_,false);
           glBindFramebuffer(GL_FRAMEBUFFER,0);
-        }else{
-          feedback_.reset();SDL_HideWindow(window_);
-          // The hide is only queued on the Wayland connection, and this loop
-          // stops polling SDL once direct output is off. Unsent, the stale
-          // fullscreen surface stays above the host: the next work's loading
-          // cover, its fade, the pointer and failure panels are all hidden.
-          SDL_PumpEvents();
-          glBindFramebuffer(GL_FRAMEBUFFER,fbo_);
-          ff::send_media(channel,{{"event","property"},{"name","presentationPath"},{"value","composited"}});
+          pending=true;direct_reported_=false;
+        }else if(!leaving_direct_){
+          leaving_direct_=true;leave_sequence_=0;leave_started_=std::chrono::steady_clock::now();
+          glBindFramebuffer(GL_FRAMEBUFFER,fbo_);pending=true;
         }
-        pending=true;direct_reported_=false;
       }
       if(feedback_){
         SDL_Event event;
@@ -281,14 +299,15 @@ class Worker {
         }
         int drawable_width=0,drawable_height=0;
         SDL_GL_GetDrawableSize(window_,&drawable_width,&drawable_height);
-        if(drawable_width>0 && drawable_height>0 && (width_!=drawable_width || height_!=drawable_height)){
+        // While leaving, frames go to the texture, sized by the host instead.
+        if(direct() && drawable_width>0 && drawable_height>0 && (width_!=drawable_width || height_!=drawable_height)){
           width_=drawable_width;height_=drawable_height;pending=true;
         }
       }
       // update() must keep servicing mpv's resource requests even while the
       // exported frame waits for the host. Only the texture write waits.
       if(render_ && render_update.exchange(false))pending |= bool(mpv_render_context_update(render_)&MPV_RENDER_UPDATE_FRAME);
-      if(!feedback_&&!in_flight&&pending_width_>0&&(pending_width_!=width_||pending_height_!=height_)){
+      if((!feedback_||leaving_direct_)&&!in_flight&&pending_width_>0&&(pending_width_!=width_||pending_height_!=height_)){
         // Never change storage while the host still owns an exported frame.
         width_=pending_width_;height_=pending_height_;glBindTexture(GL_TEXTURE_2D,texture_);
         glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,width_,height_,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);pending=true;
@@ -296,7 +315,8 @@ class Worker {
       // Set filtering before advertising a frame at the new display revision.
       // Paused videos also repaint when mpv acknowledges the last scaler change.
       if(player_ && (pending||configuration_dirty_))configure_scaler();
-      if(configuration_tags_.empty()&&(pending||configuration_dirty_)&&!in_flight){draw(++sequence);pending=false;configuration_dirty_=false;in_flight=!feedback_;}
+      if(configuration_tags_.empty()&&(pending||configuration_dirty_)&&!in_flight){draw(++sequence);pending=false;configuration_dirty_=false;in_flight=!direct();
+        if(leaving_direct_&&!leave_sequence_)leave_sequence_=sequence;}
     }
   }
  private:
@@ -346,10 +366,10 @@ class Worker {
   void draw(uint64_t sequence) {
     // Host composition samples the top row at v=0, matching CEF DMA-BUFs.
     // MPV's additional Y flip would invert video while leaving native UI upright.
-    mpv_opengl_fbo target{static_cast<int>(feedback_?0:fbo_),width_,height_,feedback_?0:GL_RGBA8};int flip=feedback_?1:0;
+    mpv_opengl_fbo target{static_cast<int>(direct()?0:fbo_),width_,height_,direct()?0:GL_RGBA8};int flip=direct()?1:0;
     mpv_render_param params[]={{MPV_RENDER_PARAM_OPENGL_FBO,&target},{MPV_RENDER_PARAM_FLIP_Y,&flip},{MPV_RENDER_PARAM_INVALID,nullptr}};
     check(mpv_render_context_render(render_,params),"render media frame");
-    if(feedback_){
+    if(direct()){
       // In direct mode mpv owns the visible window. There is no exported
       // texture to acknowledge and no native host between the worker and Cage.
       feedback_->before_swap(sequence,sequence);
@@ -389,6 +409,11 @@ class Worker {
   bool hard_edges_=false;
   std::optional<bool> want_direct_;
   bool direct_reported_=false;
+  // Direct output is being left: frames export to the host again while the
+  // window still covers it (see the run loop).
+  bool leaving_direct_=false;uint64_t leave_sequence_=0;
+  std::chrono::steady_clock::time_point leave_started_;
+  bool direct() const { return feedback_ && !leaving_direct_; }
   std::string last_error_;
   int cached_fd_=-1;
   int width_=0,height_=0;GLuint texture_=0,fbo_=0;
