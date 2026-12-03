@@ -253,12 +253,12 @@ func decodeHexBytes(s string) ([]byte, error) {
 func readWord(out []byte, i int) (int, error) {
 	start := i * wordBytes
 	if i < 0 || start < 0 || start+wordBytes > len(out) {
-		return 0, fmt.Errorf("%w: word %d is past the %d-byte answer", ErrUnsupported, i, len(out))
+		return 0, fmt.Errorf("%w: word %d is past the %d-byte answer", ErrMalformedAnswer, i, len(out))
 	}
 	w := out[start : start+wordBytes]
 	for _, b := range w[:wordBytes-8] {
 		if b != 0 {
-			return 0, fmt.Errorf("%w: word %d does not fit an offset or length", ErrUnsupported, i)
+			return 0, fmt.Errorf("%w: word %d does not fit an offset or length", ErrMalformedAnswer, i)
 		}
 	}
 	var n uint64
@@ -266,7 +266,7 @@ func readWord(out []byte, i int) (int, error) {
 		n = n<<8 | uint64(b)
 	}
 	if n > uint64(len(out)) {
-		return 0, fmt.Errorf("%w: word %d is %d, past the %d-byte answer", ErrUnsupported, i, n, len(out))
+		return 0, fmt.Errorf("%w: word %d is %d, past the %d-byte answer", ErrMalformedAnswer, i, n, len(out))
 	}
 	// Safe by the check above: n <= len(out), and len(out) is an int.
 	return int(n), nil
@@ -294,7 +294,7 @@ func abiDynamicView(out []byte, i int) ([]byte, error) {
 		return nil, err
 	}
 	if off%wordBytes != 0 {
-		return nil, fmt.Errorf("%w: value %d is at a %d-byte offset, not a word boundary", ErrUnsupported, i, off)
+		return nil, fmt.Errorf("%w: value %d is at a %d-byte offset, not a word boundary", ErrMalformedAnswer, i, off)
 	}
 	length, err := readWord(out, off/wordBytes)
 	if err != nil {
@@ -304,7 +304,7 @@ func abiDynamicView(out []byte, i int) ([]byte, error) {
 	// Checked by subtraction: start and length are both already bounded by
 	// len(out), so neither this sum nor the slice can overflow.
 	if start > len(out) || length > len(out)-start {
-		return nil, fmt.Errorf("%w: a %d-byte value at offset %d is past the %d-byte answer", ErrUnsupported, length, start, len(out))
+		return nil, fmt.Errorf("%w: a %d-byte value at offset %d is past the %d-byte answer", ErrMalformedAnswer, length, start, len(out))
 	}
 	if length > MaxWorkBytes {
 		return nil, fmt.Errorf("%w: %d bytes, over %d", ErrTooLarge, length, MaxWorkBytes)
@@ -372,7 +372,7 @@ func hexNumber(w []byte) string {
 func abiBool(w []byte) (bool, error) {
 	for _, c := range w[:wordBytes-1] {
 		if c != 0 {
-			return false, fmt.Errorf("%w: bool word is not 0 or 1", ErrUnsupported)
+			return false, fmt.Errorf("%w: bool word is not 0 or 1", ErrMalformedAnswer)
 		}
 	}
 	switch w[wordBytes-1] {
@@ -381,7 +381,7 @@ func abiBool(w []byte) (bool, error) {
 	case 1:
 		return true, nil
 	}
-	return false, fmt.Errorf("%w: bool word is not 0 or 1", ErrUnsupported)
+	return false, fmt.Errorf("%w: bool word is not 0 or 1", ErrMalformedAnswer)
 }
 
 // abiDecodeValues decodes out under an explicit `returns=` type list. The
@@ -427,7 +427,7 @@ func abiDecodeValues(out []byte, types []string) ([]any, error) {
 		case intType.MatchString(t) || t == "bool" || t == "address" || fixedBytesType.MatchString(t):
 			start := i * wordBytes
 			if start+wordBytes > len(out) {
-				return nil, fmt.Errorf("%w: value %d is past the %d-byte answer", ErrUnsupported, i, len(out))
+				return nil, fmt.Errorf("%w: value %d is past the %d-byte answer", ErrMalformedAnswer, i, len(out))
 			}
 			w := out[start : start+wordBytes]
 			if t == "bool" {

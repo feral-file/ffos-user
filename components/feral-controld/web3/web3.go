@@ -76,9 +76,19 @@ var (
 	// between them, so the read fails.
 	ErrDisagree = errors.New("web3: nodes disagree on the call's result")
 	// ErrUnsupported means the URL asks for something this reader does not
-	// do (an unknown resolve mode, an argument type outside auto mode's
-	// rules).
+	// do (an argument type outside auto mode's rules, a chain with no
+	// configured node). NewPlan also returns it for a mode it is handed and
+	// does not know; the resolver never hands it one (see ErrMalformedAnswer).
 	ErrUnsupported = errors.New("web3: unsupported web3:// URL")
+	// ErrMalformedAnswer means a node's answer does not decode: an ABI
+	// offset or length past the answer, a non-canonical bool, a resolve
+	// mode name this reader does not know. It is about the node, not the
+	// URL, so it is kept apart from ErrUnsupported: read() fails over to
+	// the next node and cools this one, where ErrUnsupported would end the
+	// read for every node (round 6 review, F21). A contract that really
+	// does answer this way fails on every node, which costs one cooldown
+	// per endpoint and ends as "every endpoint failed".
+	ErrMalformedAnswer = errors.New("web3: a node's answer does not decode")
 )
 
 // MaxWorkBytes bounds one work. The largest measured is Art Blocks' generator

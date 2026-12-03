@@ -247,8 +247,79 @@ func TestResolveRefusesAnUnknownResolveMode(t *testing.T) {
 	r := resolverOver(t, 1, n.serve(t))
 
 	_, err := r.Resolve(context.Background(), web3.Request{Contract: testContract, ChainID: 1, Path: "artpiece"})
-	if !errors.Is(err, web3.ErrUnsupported) {
-		t.Fatalf("Resolve err = %v, want ErrUnsupported", err)
+	if !errors.Is(err, web3.ErrMalformedAnswer) {
+		t.Fatalf("Resolve err = %v, want ErrMalformedAnswer", err)
+	}
+}
+
+// A node whose answer will not decode is a broken node, not an unsupported
+// URL: the read fails over to the next node and cools the broken one, so the
+// next read starts at the healthy node (round 6 review, F21). Covers every
+// shape the decoder refuses on the read path: a malformed ABI answer to the
+// work's call, a non-canonical bool under returns=(bool), and a resolveMode()
+// name this reader does not know.
+func TestResolveFailsOverANodeWhoseAnswerWillNotDecode(t *testing.T) {
+	const want = "<!DOCTYPE html><html>a work</html>"
+	odd := "0x" + hex.EncodeToString(append([]byte("something"), make([]byte, 23)...))
+	cases := map[string]struct {
+		path    string
+		broken  map[string]string
+		healthy map[string]string
+	}{
+		"malformed ABI offsets": {
+			path:    "artpiece",
+			broken:  map[string]string{artpieceSelector: "0x" + strings.Repeat("ff", 64)},
+			healthy: map[string]string{artpieceSelector: abiBytes(want)},
+		},
+		"unknown resolve mode": {
+			path:    "artpiece",
+			broken:  map[string]string{resolveModeSelector: odd, artpieceSelector: abiBytes(want)},
+			healthy: map[string]string{artpieceSelector: abiBytes(want)},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			broken := &node{chainID: 1, head: 100, answers: tc.broken}
+			healthy := &node{chainID: 1, head: 100, answers: tc.healthy}
+			r := resolverOver(t, 1, broken.serve(t), healthy.serve(t))
+			req := web3.Request{Contract: testContract, ChainID: 1, Path: tc.path}
+
+			work, err := r.Resolve(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Resolve err = %v, want the healthy node's work", err)
+			}
+			if string(work.Body) != want {
+				t.Fatalf("Body = %q, want %q", work.Body, want)
+			}
+			before := broken.calls.Load()
+			if _, err := r.Resolve(context.Background(), req); err != nil {
+				t.Fatalf("second Resolve err = %v", err)
+			}
+			// The broken node is cooled, so the second read starts at the
+			// healthy one; it may still be asked to confirm.
+			if healthy.calls.Load() == 0 {
+				t.Fatal("the healthy node was never asked")
+			}
+			if got := broken.calls.Load() - before; got > 2 {
+				t.Errorf("the cooled node was read first again (%d calls)", got)
+			}
+		})
+	}
+}
+
+// Every node answering malformed bytes is not an unsupported URL either: the
+// read ends as "every endpoint failed", wrapping ErrMalformedAnswer.
+func TestResolveReportsAMalformedAnswerFromEveryNode(t *testing.T) {
+	bad := map[string]string{artpieceSelector: "0x" + strings.Repeat("ff", 64)}
+	a := &node{chainID: 1, head: 100, answers: bad}
+	b := &node{chainID: 1, head: 100, answers: bad}
+	r := resolverOver(t, 1, a.serve(t), b.serve(t))
+	_, err := r.Resolve(context.Background(), web3.Request{Contract: testContract, ChainID: 1, Path: "artpiece"})
+	if !errors.Is(err, web3.ErrMalformedAnswer) || errors.Is(err, web3.ErrUnsupported) {
+		t.Fatalf("Resolve err = %v, want ErrMalformedAnswer and not ErrUnsupported", err)
+	}
+	if a.calls.Load() == 0 || b.calls.Load() == 0 {
+		t.Fatalf("both nodes should have been asked (a=%d b=%d)", a.calls.Load(), b.calls.Load())
 	}
 }
 

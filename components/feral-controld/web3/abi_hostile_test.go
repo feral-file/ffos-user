@@ -46,8 +46,8 @@ func TestDecodeRefusesAHostileAnswer(t *testing.T) {
 			}
 			if body, err := plan(t).Decode(answer); err == nil {
 				t.Fatalf("Decode accepted a hostile answer and returned %d bytes", len(body))
-			} else if !errors.Is(err, web3.ErrUnsupported) && !errors.Is(err, web3.ErrTooLarge) {
-				t.Fatalf("Decode err = %v, want ErrUnsupported or ErrTooLarge", err)
+			} else if !errors.Is(err, web3.ErrMalformedAnswer) && !errors.Is(err, web3.ErrTooLarge) {
+				t.Fatalf("Decode err = %v, want ErrMalformedAnswer or ErrTooLarge", err)
 			}
 		})
 	}

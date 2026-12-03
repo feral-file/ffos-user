@@ -60,7 +60,7 @@ import (
 // (canonicalWeb3Path), then refuses any URI whose source URL does not read
 // back as itself (roundTrips). The query and the fragment are written
 // verbatim, so the bytes net/url will not carry there are refused rather
-// than rewritten into a source nothing recognises. Nothing else may build or
+// than rewritten into a source nothing recognizes. Nothing else may build or
 // parse either form.
 
 // Web3HostSuffix ends every device-local web3 source host.
@@ -102,9 +102,12 @@ type Web3 struct {
 	// spellings produce the same calldata ("/" either way, by ERC-6860's
 	// empty-mPathQuery rule), so both are stored as HasPath — one work, one
 	// cache key, exactly as a URI that omitted the default chain id and one
-	// that wrote `:1` are one work. HasPath is therefore false only for the
-	// bare-authority-with-query form, the one shape where the separator
-	// changes what is sent.
+	// that wrote `:1` are one work. HasPath would therefore be false only for
+	// the bare-authority-with-query form, the one shape where the separator
+	// changes what is sent — and both parsers refuse that form (see
+	// web3HasPath), so on a parsed Web3 it is always true. The field stays so
+	// the distinction is still spelled exactly in URI, SourceURL and
+	// web3.Request, rather than assumed.
 	HasPath bool
 	// Query and Fragment are raw, without "?" or "#". HasQuery and
 	// HasFragment tell an empty one from an absent one, so the round trip is
@@ -122,14 +125,31 @@ type Web3 struct {
 //
 // See Web3.HasPath for why an absent separator with no query is stored as
 // present.
-func web3HasPath(separator, hasQuery bool) bool { return separator || !hasQuery }
+//
+// ok is false for the bare-authority-with-query form (`web3://0x…:1?seed=1`,
+// and `?` with an empty query alike). It is its own call under ERC-6860, but
+// it cannot be its own *work* on this device: a browser has no way to request
+// a URL without a path, so the kiosk asks for `/?seed=1` — exactly the entry
+// URL of `web3://0x…:1/?seed=1`, a different call — and replay's scope is one
+// flat method+URL map where the last record wins. Accepting both would serve
+// one work's document under the other's URL, silently, a device-local source
+// being exempt from every media-health verdict. Refused, the form stays an
+// unmapped `web3://` source the kiosk cannot load, which fails closed
+// (feralfile-bot F20). No measured work uses it.
+func web3HasPath(separator, hasQuery bool) (hasPath, ok bool) {
+	if !separator && hasQuery {
+		return false, false
+	}
+	return true, true
+}
 
 // ParseWeb3 parses a `web3://` (or `w3://`) URL. ok is false for anything the
 // device cannot turn into one eth_call: a contract that is not a literal
 // 0x-prefixed 40-hex address (a name-service lookup is a second trusted
 // system and is not implemented), a chain id that is not a positive decimal,
 // a userinfo prefix (`web3://anything@0x…` — a look-alike no standard form
-// needs), or a path that does not clean to itself.
+// needs), a path that does not clean to itself, or a query with no path
+// separator before it (see web3HasPath).
 func ParseWeb3(raw string) (Web3, bool) {
 	rest, ok := cutWeb3Scheme(raw)
 	if !ok {
@@ -163,7 +183,9 @@ func ParseWeb3(raw string) (Web3, bool) {
 		return Web3{}, false
 	}
 	w.Path = canonicalWeb3Path(after)
-	w.HasPath = web3HasPath(hasSeparator, w.HasQuery)
+	if w.HasPath, ok = web3HasPath(hasSeparator, w.HasQuery); !ok {
+		return Web3{}, false
+	}
 	if !roundTrips(w) {
 		return Web3{}, false
 	}
@@ -183,7 +205,7 @@ func ParseWeb3(raw string) (Web3, bool) {
 // Refusing such a URI is what keeps it failing closed. The alternative — and
 // what happened before this check — is worse than not playing: ParseWeb3
 // accepted the URI, so dp1 rewrote the item to a `.invalid` https source,
-// and then nothing recognised that source as device-local. The work was
+// and then nothing recognized that source as device-local. The work was
 // never resolved, the app's download command answered a classification
 // failure, and media health dialed and judged a host that cannot resolve,
 // which is both "a device-local source is never dialed" and "a device-held
@@ -298,8 +320,9 @@ func isHexDigit(c byte) bool {
 
 // URI is the canonical `web3://` form: lower-case contract, the chain id
 // always written, then path, query and fragment as parsed. The path separator
-// is written only when the URL carried one (Web3.HasPath), so the bare
-// authority form of a URL with a query keeps the mPath ERC-6860 gives it.
+// is written only when the URL carried one (Web3.HasPath). The parsers refuse
+// the one form where that would omit it (web3HasPath), so a parsed Web3
+// always writes it.
 func (w Web3) URI() string {
 	var b strings.Builder
 	b.WriteString("web3://0x")
@@ -385,7 +408,9 @@ func ParseWeb3SourceURL(raw string) (Web3, bool) {
 	// "/" is a present but empty one. The same canonicalisation as ParseWeb3
 	// applies, so a source with neither a path nor a query — a shape
 	// SourceURL never writes — reads back as the "/" it would be written as.
-	w.HasPath = web3HasPath(escaped != "", w.HasQuery)
+	if w.HasPath, ok = web3HasPath(escaped != "", w.HasQuery); !ok {
+		return Web3{}, false
+	}
 	// The fragment is taken from the raw string, not u.EscapedFragment, so it
 	// round-trips exactly as SourceURL wrote it.
 	_, w.Fragment, w.HasFragment = strings.Cut(raw, "#")

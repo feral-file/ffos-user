@@ -334,7 +334,7 @@ func TestManualModeCalldataIsTheWholePathAndQuery(t *testing.T) {
 
 // Manual mode's calldata carries the path in the spelling contentpath
 // canonicalised it to, because there are no segments to unescape as there are
-// in auto mode. This is the recorded behaviour, not an accident, and it is
+// in auto mode. This is the recorded behavior, not an accident, and it is
 // pinned so the next change to either side has to decide it again rather than
 // discover it (round 5 review, F3).
 //

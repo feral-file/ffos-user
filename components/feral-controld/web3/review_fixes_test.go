@@ -199,8 +199,8 @@ func TestBoolReturnsAreNativeJSONBooleans(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := q.Decode(mustHex(t, word)); !errors.Is(err, web3.ErrUnsupported) {
-			t.Errorf("word %s: err = %v, want ErrUnsupported", word, err)
+		if _, err := q.Decode(mustHex(t, word)); !errors.Is(err, web3.ErrMalformedAnswer) {
+			t.Errorf("word %s: err = %v, want ErrMalformedAnswer", word, err)
 		}
 	}
 }

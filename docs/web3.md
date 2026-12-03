@@ -42,10 +42,12 @@ The device does the two things that are available without a content address, and
   nothing to decide between them, and showing either would be showing bytes the device
   cannot stand behind.
 - **The resolve mode is part of the question.** The confirming node is asked `resolveMode()`
-  too, at the same block, and a different answer (or a mode this reader does not know) fails the
-  read with `ErrDisagree`: the calldata was built from the first node's mode, so matching bytes
-  from the same calldata say nothing about which entry point the contract wants (round 6
-  review, F11). A node that cannot answer `resolveMode()` is "no opinion".
+  too, at the same block, and a different mode fails the read with `ErrDisagree`: the calldata
+  was built from the first node's mode, so matching bytes from the same calldata say nothing
+  about which entry point the contract wants (round 6 review, F11). A node that cannot answer
+  `resolveMode()`, or answers a name that is no mode this reader knows, is "no opinion": such an
+  answer steers no read, and the read path treats it as that node's failure
+  (`ErrMalformedAnswer`), so the two paths agree on what it means (feralfile-bot F21).
 - **A revert, or an empty return, is a disagreement, not a silence.** A node that reverts the call (or returns nothing, `"0x"`) is not a node
   that could not answer: it is saying there is no work at that address, at the same block the
   first node returned bytes for. That is the strongest disagreement available, and reading it
@@ -118,15 +120,16 @@ The kiosk loads http(s) only, so every web3 item leaves `dp1` with a device-loca
   kiosk cannot load. Canonicalising those two components as well — a derived escape set each —
   is what would let such works play, and is left for the first measured work that needs one of
   those bytes.
-- **So is whether the path separator was there at all.** `web3://0x…:1?seed=1` has an empty
-  ERC-6860 `mPath` and becomes `https://<host>?seed=1`, with no `/`; `web3://0x…:1/?seed=1`
-  has `mPath` `/` and keeps it. Under manual mode those are two calldatas and so two works,
-  and `url.URL.EscapedPath` is what tells the two spellings apart on the way back. With no
-  query the separator changes nothing — the calldata is `/` either way — so both spellings
-  are stored with it: one work, one cache key, as with the default chain id. Chromium
-  requests a path-less URL as `/?seed=1`, so the stored entry URL is slashed
-  (`offlinecache/web3.go`); the request loses the distinction, the source, the call and the
-  cache key keep it.
+- **A query with no path separator before it is refused.** `web3://0x…:1?seed=1` has an empty
+  ERC-6860 `mPath`, so under manual mode it is a different call from `web3://0x…:1/?seed=1` —
+  but it cannot be a different *work* on this device: Chromium has no way to request a URL
+  without a path and asks for `/?seed=1`, the other call's entry URL, and replay's scope is one
+  flat method+URL map where the last record wins. Accepting both would serve one work's
+  document under the other's URL, silently. So `ParseWeb3` and `ParseWeb3SourceURL` both
+  refuse the form (an empty query, `…:1?`, included), and it stays an unmapped `web3://`
+  source the kiosk cannot load — it fails closed (feralfile-bot F20). No measured work uses
+  it. With no query the separator changes nothing — the calldata is `/` either way — so both
+  spellings are stored with it: one work, one cache key, as with the default chain id.
 
 **One origin per contract-and-chain, not per work.** Two editions of one contract — Art
 Blocks' `getTokenHtml/<core>/<tokenId>` — share an origin, and so share localStorage and
@@ -168,8 +171,8 @@ so a flatten that skips the mapping gives one work two identities.
 
 | step | what |
 |---|---|
-| `resolveMode()` | ERC-6860's mode. `"manual"` sends the path and query as raw calldata. `"auto"`, an empty answer, or a **revert** is auto mode — neither measured work implements `resolveMode`, so the revert case is the common one. Any other name is `ErrUnsupported`. |
-| manual-mode calldata | ERC-6860's `mPathQuery` verbatim: `mPath` (`/` then the path, or nothing when the URL carried no separator) then `?` and the query when there was one. `/` is sent only when the whole `mPathQuery` is empty — not when only the path is, so `…:1?seed=1` sends `?seed=1` and `…:1/?seed=1` sends `/?seed=1`. The contract parses that string itself, so a `/` added to the first of those is a different resource, and a node confirms the wrong bytes honestly. |
+| `resolveMode()` | ERC-6860's mode. `"manual"` sends the path and query as raw calldata. `"auto"`, an empty answer, or a **revert** is auto mode — neither measured work implements `resolveMode`, so the revert case is the common one. Any other name is `ErrMalformedAnswer`: the node is cooled and the next one asked. |
+| manual-mode calldata | ERC-6860's `mPathQuery` verbatim: `mPath` (`/` then the path, or nothing when the URL carried no separator) then `?` and the query when there was one. `/` is sent only when the whole `mPathQuery` is empty — not when only the path is, so `…:1?seed=1` would send `?seed=1` and `…:1/?seed=1` sends `/?seed=1`. The device refuses the first form (see above) rather than send it with an added `/`: the contract parses that string itself, so the added `/` would be a different resource, confirmed honestly by a node. |
 | auto-mode calldata | the first path segment is the method; the rest are arguments, typed by the standard's rules below. |
 | `eth_call` | one call, at the pinned block, to one node. |
 | decode | without `returns=`, the result is ABI-encoded bytes (a string encodes the same way); with `returns=(…)`, the decoded values are served as JSON (a `bool` as a JSON boolean, every other type as a string). An empty `returns=` or `returnTypes=` is the default decoding; `returns=()` is the raw result. |
@@ -213,6 +216,10 @@ Within a chain: nodes in order, a node that fails or answers for another chain i
 a minute and the next is tried. `eth_chainId` is checked first, because `rpc.feralfile.com`
 answers Base calls from Ethereum. `ErrNotFound` (a revert), `ErrTooLarge` and
 `ErrUnsupported` end the attempt — they are answers about the work, not failures of the node.
+An answer that will not decode (an ABI offset or length past the answer, a non-canonical bool,
+a resolve-mode name this reader does not know) is `ErrMalformedAnswer` and is the node's
+failure: that node is cooled and the next one asked, so one broken endpoint cannot keep a work
+dark while a healthy one is configured.
 
 **Privacy:** a node learns which contracts the device calls, as a gateway would learn which
 files it fetched.
@@ -242,8 +249,8 @@ for it:
 
 - the **source URL in Chromium's own spelling**, query included, as the entry
   (`browserEntryURL`) — replay matches method and URL exactly, and Chromium percent-encodes
-  what it is handed before it asks for it (`?seed=it's` goes out as `?seed=it%27s`) and sends
-  a `/` for a path-less URL, so the entry is respelled from the source rather than being the
+  what it is handed before it asks for it (`?seed=it's` goes out as `?seed=it%27s`), so the
+  entry is respelled from the source rather than being the
   source string itself. The respelling is the WHATWG path and special-query sets, and existing
   `%XX` escapes are kept as written;
 - the **origin root** (`https://<host>/`) as well, but *only* when the entry is itself the

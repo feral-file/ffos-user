@@ -353,9 +353,7 @@ func TestWeb3PathPresenceIsPartOfTheWork(t *testing.T) {
 		hasPath bool
 		source  string
 	}{
-		{"no separator, with a query", base + "?seed=1", false, "?seed=1"},
 		{"empty path, with a query", base + "/?seed=1", true, "/?seed=1"},
-		{"no separator, empty query", base + "?", false, "?"},
 		{"empty path, empty query", base + "/?", true, "/?"},
 		{"no separator, no query", base, true, "/"},
 		{"empty path, no query", base + "/", true, "/"},
@@ -387,8 +385,12 @@ func TestWeb3PathPresenceIsPartOfTheWork(t *testing.T) {
 	}
 }
 
-// The two shapes whose calldata differs must not share a cache key, and the
-// four whose calldata is "/" must share one.
+// The bare-authority-with-query form is its own call under ERC-6860 but
+// cannot be its own work here: a browser requests it as `/?seed=1`, the
+// entry URL of a different call, and replay's flat method+URL map would serve
+// one work's document under the other's URL (feralfile-bot F20). Both parsers
+// refuse it — the query empty or not — so it stays an unmapped web3:// source
+// that fails closed. The shapes whose calldata is "/" still share one key.
 func TestWeb3PathPresenceKeysTwoWorksAndOne(t *testing.T) {
 	const base = "web3://" + digitalSoulContract + ":1"
 	sourceOf := func(raw string) string {
@@ -398,8 +400,19 @@ func TestWeb3PathPresenceKeysTwoWorksAndOne(t *testing.T) {
 		}
 		return w.SourceURL()
 	}
-	if a, b := sourceOf(base+"?seed=1"), sourceOf(base+"/?seed=1"); a == b {
-		t.Fatalf("two calls, one source: %q", a)
+	for _, raw := range []string{base + "?seed=1", base + "?", base + "?#f", "w3://0x" + digitalSoulContract[2:] + ":1?seed=1"} {
+		if w, ok := contentpath.ParseWeb3(raw); ok {
+			t.Errorf("ParseWeb3(%q) accepted the path-less query form as %q", raw, w.SourceURL())
+		}
+	}
+	origin := func() string { w, _ := contentpath.ParseWeb3(base); return w.Origin() }()
+	for _, src := range []string{origin + "?seed=1", origin + "?"} {
+		if w, ok := contentpath.ParseWeb3SourceURL(src); ok {
+			t.Errorf("ParseWeb3SourceURL(%q) accepted the path-less query form as %+v", src, w)
+		}
+		if contentpath.IsDeviceLocalSource(src) {
+			t.Errorf("IsDeviceLocalSource(%q) = true for a refused form", src)
+		}
 	}
 	for _, raw := range []string{base + "/", base + "#f"} {
 		if a, b := sourceOf(base), sourceOf(raw); strings.TrimSuffix(a, "#f") != strings.TrimSuffix(b, "#f") {
@@ -412,7 +425,6 @@ func TestWeb3PathPresenceKeysTwoWorksAndOne(t *testing.T) {
 // that is mapped back to a URI for a log or a cast names the same call.
 func TestWeb3URIKeepsPathPresence(t *testing.T) {
 	for _, raw := range []string{
-		"web3://" + digitalSoulContract + ":1?seed=1",
 		"web3://" + digitalSoulContract + ":1/?seed=1",
 		"web3://" + digitalSoulContract + ":1/artpiece",
 	} {
@@ -429,14 +441,14 @@ func TestWeb3URIKeepsPathPresence(t *testing.T) {
 // The inverse property is swept over every byte in each of the three
 // components, not asserted for the shapes that happened to be reported: a
 // URI ParseWeb3 accepts must have a source URL that reads back as itself and
-// is recognised as device-local. canonicalWeb3Path makes that true of the
+// is recognized as device-local. canonicalWeb3Path makes that true of the
 // path; the query and the fragment are written verbatim, where net/url is
 // stricter than the path escaping suggests, so ParseWeb3 refuses what it
 // cannot carry.
 //
 // Refusal is what makes it fail closed. Accepted-and-unmappable is the
 // failure this pins against: dp1 would rewrite the item to a `.invalid`
-// source that nothing recognises as device-local, so the work is never
+// source that nothing recognizes as device-local, so the work is never
 // resolved and media health dials and judges a host that cannot resolve
 // (round 5 review, F1).
 func TestEveryByteEitherRoundTripsOrIsRefused(t *testing.T) {

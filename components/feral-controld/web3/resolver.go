@@ -133,7 +133,8 @@ func (r *Resolver) Chains() []uint64 {
 // ErrNotFound means the contract answered that there is no work there (the
 // call reverted or returned nothing); ErrUnsupported means the URL asks for
 // something this reader does not do, and no node will change that. Any other
-// error means the work could not be read now and may be readable later.
+// error — ErrMalformedAnswer included, which every node returned — means the
+// work could not be read now and may be readable later.
 func (r *Resolver) Resolve(ctx context.Context, req Request) (*Work, error) {
 	c, ok := r.chains[req.ChainID]
 	if !ok {
@@ -171,7 +172,9 @@ func (c *chainReader) read(ctx context.Context, req Request) (*Work, error) {
 			return nil, ctx.Err()
 		}
 		// An answer about the work, not about the node: another node would
-		// say the same thing, so stop.
+		// say the same thing, so stop. ErrMalformedAnswer is deliberately
+		// not here: an answer that will not decode is the node's, so the
+		// loop cools it and asks the next one (round 6 review, F21).
 		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrTooLarge) || errors.Is(err, ErrUnsupported) {
 			return nil, err
 		}
@@ -231,14 +234,19 @@ func (c *chainReader) confirm(ctx context.Context, rest []string, work *Work) er
 		// contract wants unless this node gives the same mode: a node that
 		// lied about the mode could steer the read to a fallback document and
 		// have an honest node "confirm" it (round 6 review, F11). A node that
-		// cannot answer resolveMode() at all is "no opinion", like any other
-		// transport failure; one that answers a mode this reader does not
-		// know, or a different one, is a disagreement.
+		// answers a *different* mode this reader knows is a disagreement. A
+		// node that cannot answer resolveMode() at all is "no opinion", like
+		// any other transport failure — and so is one whose answer names no
+		// mode this reader knows (ErrMalformedAnswer): that answer steers no
+		// read, and read() already treats it as the node's own failure, so
+		// calling it a disagreement here would make a work play when the
+		// broken node is tried first and refuse when it is asked second
+		// (round 6 review, F21).
 		mode, merr := resolveMode(ctx, caller, work.Contract, block)
-		if merr != nil && !errors.Is(merr, ErrUnsupported) {
+		if merr != nil {
 			continue
 		}
-		if merr != nil || mode != work.Mode {
+		if mode != work.Mode {
 			c.logger.Error("web3: nodes disagree on the resolve mode; the work is not shown",
 				zap.Uint64("chain", c.chain), zap.String("contract", work.Contract),
 				zap.String("first", work.ReadFrom), zap.String("second", ep),
@@ -405,7 +413,9 @@ func resolveMode(ctx context.Context, caller Caller, contract string, block *big
 	case ModeManual:
 		return ModeManual, nil
 	default:
-		return "", fmt.Errorf("%w: resolve mode %q", ErrUnsupported, name)
+		// A name the node returned, not one the URL asked for: the read
+		// fails over rather than ending (ErrMalformedAnswer).
+		return "", fmt.Errorf("%w: resolve mode %q", ErrMalformedAnswer, name)
 	}
 }
 

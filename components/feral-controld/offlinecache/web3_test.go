@@ -337,31 +337,34 @@ func TestWeb3EntryIsStoredInTheBrowsersSpelling(t *testing.T) {
 }
 
 // A manual-mode URL with a query and no path separator is its own call
-// (ERC-6860's mPath is empty, so the calldata is `?seed=1` and not
-// `/?seed=1`). Two things have to hold at once: the call the resolver is
-// asked carries that distinction, and the entry URL replay stores does not —
-// a browser cannot request a URL without a path and sends `/?seed=1`, so
-// that is the URL the kiosk's own request will carry (round 5 review, F18).
-func TestWeb3PathlessSourceCallsAndStoresTheRightURLs(t *testing.T) {
+// under ERC-6860 (mPath empty, calldata `?seed=1`), but a browser requests it
+// as `/?seed=1` — the entry URL of `…:1/?seed=1`, a different call — and
+// replay's flat method+URL map lets the last record win, so a playlist naming
+// both would serve one work's document under the other's URL (feralfile-bot
+// F20). The form is refused where it is parsed: neither the URI nor a
+// hand-built path-less source is device-local, so the materializer never
+// reads it and never stores a record that could claim the slashed URL.
+func TestWeb3PathlessQueryFormIsNeverMaterialized(t *testing.T) {
 	const pathless = "web3://0x4f32740cf412d647a622ba27c36fa4b76f71601f:1?seed=1"
-	store, _ := newTestStore(t)
-	source := web3Source(t, pathless)
-	w, _ := contentpath.ParseWeb3(pathless)
-	require.Equal(t, w.Origin()+"?seed=1", source, "the source keeps the absent path")
+	_, ok := contentpath.ParseWeb3(pathless)
+	require.False(t, ok, "the path-less query form is refused")
 
+	slashed := web3Source(t, "web3://0x4f32740cf412d647a622ba27c36fa4b76f71601f:1/?seed=1")
+	w, _ := contentpath.ParseWeb3SourceURL(slashed)
+	handBuilt := w.Origin() + "?seed=1"
+	require.False(t, contentpath.IsDeviceLocalSource(handBuilt))
+
+	store, _ := newTestStore(t)
 	resolver := &fakeWeb3Resolver{body: digitalSoulBody}
 	m := newWeb3Materializer(t, store, resolver)
-	require.Equal(t, 1, m.Ensure(context.Background(), []dp1playlist.PlaylistItem{{ID: "a", Source: source}}, 5*time.Second))
+	items := []dp1playlist.PlaylistItem{{ID: "a", Source: handBuilt}, {ID: "b", Source: pathless}}
+	assert.Equal(t, 0, m.Ensure(context.Background(), items, 5*time.Second))
+	assert.Equal(t, int32(0), resolver.calls.Load())
 
-	req, _ := resolver.lastReq.Load().(web3.Request)
-	assert.False(t, req.HasPath, "the resolver must see the absent path separator")
-	assert.Equal(t, "", req.Path)
-	assert.Equal(t, "seed=1", req.Query)
-	assert.True(t, req.HasQuery)
-
-	rec, err := store.LoadItem(offlinecache.SourceKey(source))
+	// The slashed spelling is still a work, stored under its own entry.
+	require.Equal(t, 1, m.Ensure(context.Background(), []dp1playlist.PlaylistItem{{ID: "c", Source: slashed}}, 5*time.Second))
+	rec, err := store.LoadItem(offlinecache.SourceKey(slashed))
 	require.NoError(t, err)
 	require.Len(t, rec.Resources, 1)
-	assert.Equal(t, w.Origin()+"/?seed=1", rec.Resources[0].URL,
-		"Chromium requests a path-less URL with its slash")
+	assert.Equal(t, w.Origin()+"/?seed=1", rec.Resources[0].URL)
 }
