@@ -1051,6 +1051,16 @@ Json Playback::overlay() const {
   return overlay_;
 }
 
+size_t Playback::inline_document_bytes() const {
+  const auto bytes_of = [&](const Json& slot) { const auto held = documents_.of(slot); return held ? held->text.size() : size_t(0); };
+  size_t total = bytes_of(state_["playlist"]);
+  if (presented_ && presented_->document) total += presented_->document->text.size();
+  const auto& stored_schedule = state_["schedule"];
+  if (stored_schedule.is_object() && stored_schedule.contains("playlist")) total += bytes_of(stored_schedule["playlist"]);
+  if (!selected_ && !presented_ && state_.contains("cohortPlan") && state_["cohortPlan"].is_object())
+    total += bytes_of(state_["cohortPlan"]["playlist"]);
+  return total;
+}
 Json Playback::snapshot(bool references) const {
   Json waiting_source = nullptr;
   if (!selected_ && !presented_ && state_.contains("cohortPlan") && !state_["cohortPlan"].is_null()) {

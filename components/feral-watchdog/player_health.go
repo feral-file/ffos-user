@@ -101,7 +101,13 @@ func nativePlayerRequest(ctx context.Context, path string, health map[string]boo
 		}
 		return reply.Result, nil
 	}
-	hello, err := exchange(map[string]any{"v": 1, "id": "watchdog", "method": "hello", "params": map[string]any{"client": "watchdog", "versions": []int{1}}})
+	// Version 2 first: its snapshots name playlists by reference, so a reply
+	// stays small whatever is playing. Over version 1 a snapshot carries every
+	// playlist inline and, with a large one playing, outgrew the 4 MiB this
+	// client reads: the health check failed and the player was restarted once
+	// a minute (feral-file/feral-file#3597, found on an FF1). This client
+	// reads no playlist, so both versions serve it the same.
+	hello, err := exchange(map[string]any{"v": 1, "id": "watchdog", "method": "hello", "params": map[string]any{"client": "watchdog", "versions": []int{2, 1}}})
 	if err != nil {
 		return err
 	}
@@ -112,7 +118,7 @@ func nativePlayerRequest(ctx context.Context, path string, health map[string]boo
 	if err = json.Unmarshal(hello, &negotiation); err != nil {
 		return err
 	}
-	if negotiation.Version != 1 || negotiation.Instance == "" {
+	if (negotiation.Version != 1 && negotiation.Version != 2) || negotiation.Instance == "" {
 		return errors.New("invalid player negotiation")
 	}
 	result, err := exchange(map[string]any{"v": 1, "id": "watchdog", "method": "health.get", "deadlineMs": deadline.UnixMilli(), "params": map[string]any{}})

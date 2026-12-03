@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,7 +100,8 @@ func TestNativeHealthSignalChecksReply(t *testing.T) {
 		{"apply hold", "health.set", `{"outcome":"applied"}`, ""},
 		{"declined hold", "health.set", `{"outcome":"accepted"}`, "did not apply"},
 		{"invalid receipt", "health.set", `[]`, "unmarshal"},
-		{"unsupported version", "hello", `{"version":2,"instance":"host"}`, "invalid player negotiation"},
+		{"unsupported version", "hello", `{"version":3,"instance":"host"}`, "invalid player negotiation"},
+		{"version 2 (references) is accepted", "health.set", `{"outcome":"applied"}`, ""},
 		{"missing instance", "hello", `{"version":1}`, "invalid player negotiation"},
 		{"wrong negotiation shape", "hello", `"invalid"`, "unmarshal"},
 		{"wrong health shape", "health.get", `"invalid"`, "unmarshal"},
@@ -117,6 +119,10 @@ func TestNativeHealthSignalChecksReply(t *testing.T) {
 				Method, Instance, Key string
 				Generation            uint64
 				Params                map[string]any
+			}
+			helloReply := `{"version":1,"instance":"host"}`
+			if strings.Contains(tc.name, "version 2") {
+				helloReply = `{"version":2,"instance":"host"}`
 			}
 			requests := make(chan request, 3)
 			done := make(chan struct{})
@@ -150,7 +156,12 @@ func TestNativeHealthSignalChecksReply(t *testing.T) {
 					if req.Method != tc.method {
 						switch req.Method {
 						case "hello":
-							reply = `{"version":1,"instance":"host"}`
+							reply = helloReply
+							var hello struct{ Params struct{ Versions []int } }
+							_ = json.Unmarshal(body, &hello)
+							if len(hello.Params.Versions) != 2 || hello.Params.Versions[0] != 2 || hello.Params.Versions[1] != 1 {
+								return
+							}
 						case "health.get":
 							reply = `{"host":"responsive","instance":"host","generation":7,"revision":2}`
 						default:
