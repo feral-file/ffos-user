@@ -390,9 +390,9 @@ int main(int argc,char** argv){
       close(peer);pass();
     }
     {
-      // A version 1 subscriber whose state event no longer fits a frame is
-      // closed; the host carries on (PR #546 review). The frame is the
-      // player's own, so two 13 MiB documents in one version 1 snapshot exceed it.
+      // A version 1 subscriber while two ~13.6 MiB documents are held (one
+      // presented, one current): inline, its event would exceed even the
+      // player's own frame (PR #546 review), and its released peer reads 4 MiB.
       ff::Store big_store((directory/"v1.sqlite").string());ff::Playback big(big_store);big.tick(1000,1000);ff::Protocol big_protocol(big);
       const auto big_path=(directory/"v1sock").string();
       ff::Server big_server(big_path,big_protocol,[&]{return now;});
@@ -410,9 +410,17 @@ int main(int argc,char** argv){
       big.command("playback.replace",{{"playlist",huge("first")}});
       auto id=big.desired()->id;big.committed(id);big.presented(id);
       big.command("playback.replace",{{"playlist",huge("second")}});
-      for(int i=0;i<50;++i)pass();
-      char probe[1];
-      check(recv(subscriber,probe,1,MSG_DONTWAIT)==0||read_frames(subscriber,1,pass).empty(),"the subscriber is closed, not sent an oversize event");
+      // The subscriber stays connected and receives the reference form: a
+      // released version 1 peer reads frames of at most 4 MiB.
+      bool referenced=false;
+      for(int round=0;round<20&&!referenced;++round){
+        for(const auto& event:read_frames(subscriber,1,pass)){
+          const auto& snapshot=event.contains("snapshot")?event["snapshot"]:event["result"]["snapshot"];
+          check(ff::frame(event).size()<4*1024*1024,"every frame a version 1 subscriber receives fits 4 MiB");
+          referenced|=snapshot.contains("playlistRef")&&!snapshot.contains("playlist")&&snapshot["playlistRef"]["id"]=="second";
+        }
+      }
+      check(referenced,"a version 1 subscriber receives large playlists as references");
       check(big.desired()&&big.document(big.state()["playlist"])["id"]=="second","the host carries on");
       close(subscriber);
     }

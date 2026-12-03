@@ -328,7 +328,10 @@ scheduling failure and controld carries the outcome in its additive runtime
 status. A new subscription always includes the latest outcome.
 
 The playlist admission limits are 16 MiB, 10,000 items and 64 KiB per item, as
-reported in hello. A version 1 connection, whose snapshots carry every
+reported in hello. A version 1 snapshot (hello, `state.get`, `health.get`,
+`state.subscribe` and its events) carries the playlists inline only while they
+fit the 4 MiB frame a released version 1 peer reads; past that it carries the
+version 2 references instead, since an inline one could not be read at all. A version 1 connection, whose snapshots carry every
 playlist whole in frames its released peer caps at 4 MiB, is held to the
 earlier 1 MiB and 4,096 items for what it casts. Sources are at most 16 KiB.
 History retains at most 100 entries and 1 MiB. Durable writes are

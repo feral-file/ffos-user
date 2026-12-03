@@ -215,6 +215,43 @@ int main() {
       present(p); p.tick(1200, 1200);
       check(disposed == std::vector<std::string>{ff::sha256_hex(first.dump())}, "a superseded document goes to the disposer once nothing shows it");
     }
+    {
+      // A version 1 reader (the released watchdog) gets documents inline while
+      // they fit its 4 MiB frame, and the reference form once they would not:
+      // never a reply it refuses (feral-file#3597, found on an FF1).
+      ff::Store store((directory / "v1-status.sqlite").string()); ff::Playback p(store); p.tick(1000, 1000);
+      ff::Protocol wire(p);
+      ff::Connection watchdog; hello(wire, watchdog, {1});
+      const auto ask = [&](const char* method) {
+        return wire.receive(watchdog, {{"v", 1}, {"id", "watchdog"}, {"method", method}, {"params", ff::Json::object()}, {"deadlineMs", ff::wall_ms() + 20000}});
+      };
+      p.command("playback.replace", {{"playlist", playlist("small", 3)}}); present(p);
+      check(ask("health.get")["result"]["playlist"]["id"] == "small", "a small playlist stays inline for version 1");
+      const auto large = playlist("large", 6000, 3 * 1024 * 1024);
+      p.command("playback.replace", {{"playlist", large}}); present(p);
+      for (const char* method : {"health.get", "state.get"}) {
+        const auto reply = ask(method);
+        check(reply.contains("result") && !reply["result"].contains("playlist") && reply["result"]["playlistRef"]["itemCount"] == 6000 &&
+                  ff::frame(reply).size() < 4 * 1024 * 1024 && reply["result"]["host"] == "responsive",
+              "a version 1 status over 4 MiB is sent with references and fits the released frame");
+      }
+      // Within the released caps the inline form is kept whenever the whole
+      // reply fits 4 MiB, even with documents in several places (PR #547
+      // review): a released version 1 controld refuses the reference form.
+      p.command("playback.replace", {{"playlist", playlist("near", 900, 900 * 1024)}}); present(p);
+      p.command("schedule.set", {{"playlist", playlist("later", 900, 900 * 1024)}, {"atMs", 9000000000000}});
+      const auto near = ask("state.get");
+      check(near["result"]["playlist"]["id"] == "near" && near["result"]["presentedPlaylist"]["id"] == "near" &&
+                near["result"]["schedule"]["playlist"]["id"] == "later" && !near["result"].contains("playlistRef") &&
+                ff::frame(near).size() > 2 * 1024 * 1024 && ff::frame(near).size() < 4 * 1024 * 1024,
+            "a version 1 snapshot that fits 4 MiB stays inline, documents in three places included");
+      p.command("schedule.set", {{"clear", true}});
+      p.command("playback.replace", {{"playlist", large}}); present(p);
+      ff::Connection again;
+      const auto greeting = hello(wire, again, {1});
+      check(ff::frame(greeting).size() < 4 * 1024 * 1024 && greeting["result"]["snapshot"].contains("playlistRef"),
+            "a version 1 hello stays readable too");
+    }
     std::filesystem::remove_all(directory);
     std::cout << "large playlist checks: " << checks << "\n";
     return 0;

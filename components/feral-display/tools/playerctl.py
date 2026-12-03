@@ -7,7 +7,9 @@ import struct
 import time
 import uuid
 
-MAX_FRAME = 4 * 1024 * 1024
+# The player frame (include/ff/json.hpp max_frame): a 16 MiB playlist plus the
+# request around it (feral-file#3597 step 3).
+MAX_FRAME = 24 * 1024 * 1024
 
 
 def exact(connection, size):

@@ -2117,7 +2117,7 @@
         "bytes": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 1048576
+          "maximum": 16777216
         }
       },
       "required": [
@@ -2293,7 +2293,6 @@
         },
         "limits": {
           "type": "object",
-          "description": "The largest playlist the host casts. A caller enforces and advertises these.",
           "properties": {
             "playlistItems": {
               "const": 10000
@@ -2306,7 +2305,8 @@
             "playlistItems",
             "playlistBytes"
           ],
-          "additionalProperties": false
+          "additionalProperties": false,
+          "description": "The largest playlist the host casts. A caller enforces and advertises these."
         },
         "receiptWindow": {
           "const": 1024
@@ -2346,16 +2346,6 @@
                 "required": [
                   "playlistRef",
                   "presentedPlaylistRef"
-                ]
-              }
-            }
-          },
-          "else": {
-            "properties": {
-              "snapshot": {
-                "required": [
-                  "playlist",
-                  "presentedPlaylist"
                 ]
               }
             }

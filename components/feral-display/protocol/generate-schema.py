@@ -23,6 +23,11 @@ def nullable(value):
     return {'anyOf':[value,{'type':'null'}]}
 
 identifier={**text(64),'minLength':1}
+# The playlist caps (include/ff/json.hpp, feral-file/feral-file#3597 step 3):
+# items per playlist, its compact JSON size, and the frame around it.
+max_items=10000
+max_playlist_bytes=16*1024*1024
+max_frame_bytes=24*1024*1024
 boolean={'type':'boolean'}
 uint={'type':'integer','minimum':0,'maximum':18446744073709551615}
 empty=obj()
@@ -43,7 +48,7 @@ item={'type':'object','required':['source'],'properties':{'source':{**text(16384
     'contentRating':{'type':'string'},'contentReasons':{'type':'array','items':{'type':'string'}},'display':ref('display'),
     'inlineManifest':{'type':'object'},'resolvedManifest':{'type':'object'},'override':{'type':'object'},'metadata':{'type':'object'}},
     'additionalProperties':True,'description':'DP-1 document with extensions preserved; admission limit 64 KiB per item.'}
-playlist={'type':'object','required':['items'],'properties':{'items':{'type':'array','maxItems':4096,'items':ref('item')},
+playlist={'type':'object','required':['items'],'properties':{'items':{'type':'array','maxItems':max_items,'items':ref('item')},
     **{key:text() for key in ('id','title','curator','dpVersion','slug','created')},'defaults':{'type':'object'}},'additionalProperties':True,'description':'DP-1 document, at most 1 MiB encoded.'}
 inputs=[]
 for kind,properties,required in [
@@ -61,9 +66,9 @@ methods={
     **{name:empty for name in ('state.get','health.get','state.subscribe','artworkPermissions.get','policy.get','history.list','playback.refresh','playback.stop','playback.cancel')},
     'history.resolve':obj({'recordId':identifier},('recordId',)),
     'playlist.get':obj({'digest':identifier},('digest',)),
-    'playback.replace':obj({'playlist':ref('playlist'),'index':number(0,4096,True),'context':context,'playlistUrl':text(16384),'boot':boolean,'onlyIfNoPlaylist':boolean,'activationTimes':{'type':'array','maxItems':4096,'items':nullable({'type':'integer'})}},('playlist',)),
-    'playback.update':obj({'items':{'type':'array','maxItems':4096,'items':ref('item')},'context':context,'retireBlockedCurrent':boolean,'activationTimes':{'type':'array','maxItems':4096,'items':nullable({'type':'integer'})}},('items',)),
-    'playback.select':obj({'index':number(0,4096,True)},('index',)),
+    'playback.replace':obj({'playlist':ref('playlist'),'index':number(0,max_items,True),'context':context,'playlistUrl':text(16384),'boot':boolean,'onlyIfNoPlaylist':boolean,'activationTimes':{'type':'array','maxItems':max_items,'items':nullable({'type':'integer'})}},('playlist',)),
+    'playback.update':obj({'items':{'type':'array','maxItems':max_items,'items':ref('item')},'context':context,'retireBlockedCurrent':boolean,'activationTimes':{'type':'array','maxItems':max_items,'items':nullable({'type':'integer'})}},('items',)),
+    'playback.select':obj({'index':number(0,max_items,True)},('index',)),
     'playback.pause':obj({'paused':boolean},('paused',)),
     'playback.sleep':obj({'sleeping':boolean},('sleeping',)),
     'playback.mode':obj({'loop':enum('none','playlist','one'),'shuffle':boolean}),
@@ -82,7 +87,7 @@ methods['overlay.set']['allOf']=[{'if':{'properties':{'owner':{'const':'setup'}}
  'state':enum('softap_qr','joining','join_failed','updating','claim_qr','ready','hidden','scanning','finalizing','factory_reset','connecting','setup_error'),'fields':setup_fields}}}]
 
 for name in ('schedule.set','boot.set'):
-    properties={'playlist':ref('playlist'),'context':context,'atMs':{'type':'integer','minimum':1},'clear':boolean,'index':number(0,4096,True),'playlistUrl':text(16384),'activationTimes':{'type':'array','maxItems':4096,'items':nullable({'type':'integer'})}}
+    properties={'playlist':ref('playlist'),'context':context,'atMs':{'type':'integer','minimum':1},'clear':boolean,'index':number(0,max_items,True),'playlistUrl':text(16384),'activationTimes':{'type':'array','maxItems':max_items,'items':nullable({'type':'integer'})}}
     value=obj(properties)
     value['allOf']=[{'if':{'properties':{'clear':{'const':True}},'required':['clear']},'else':{'required':['playlist']+(['atMs'] if name=='schedule.set' else [])}}]
     methods[name]=value
@@ -97,7 +102,7 @@ request['allOf']=[
 request['oneOf']=[{'properties':{'method':{'const':name},'params':params},
                   'required':['params'] if params.get('required') or name in ('input.dispatch','policy.set','schedule.set','boot.set') else []}
                  for name,params in methods.items()]
-occurrence=obj({'id':identifier,'castId':identifier,'generation':uint,'index':number(0,4095,True),'item':ref('item'),'display':ref('display'),'displayRevision':uint,
+occurrence=obj({'id':identifier,'castId':identifier,'generation':uint,'index':number(0,max_items-1,True),'item':ref('item'),'display':ref('display'),'displayRevision':uint,
     'stage':enum('loading','committed','presented','failed'),'error':{'type':'string'},'navigationCommitted':boolean,
     'context':context,'exhibition':text(),'curator':text()},('id','generation','index','item','display','stage','navigationCommitted'))
 snapshot=obj({'instance':identifier,'generation':uint,'revision':uint,'host':enum('responsive'),
@@ -106,10 +111,10 @@ snapshot=obj({'instance':identifier,'generation':uint,'revision':uint,'host':enu
     'composition':nullable(obj({'occurrence':identifier,'revision':uint,'displayRevision':uint,'display':ref('display')},('occurrence','revision','displayRevision','display'))),
     'playlist':nullable(ref('playlist')),'playlistUrl':{'type':'string'},'presentedPlaylist':nullable(ref('playlist')),'presentedPlaylistUrl':{'type':'string'},
     'playlistRef':nullable(ref('playlistRef')),'presentedPlaylistRef':nullable(ref('playlistRef')),
-    'stopped':boolean,'sleeping':boolean,'paused':boolean,'mediaPaused':boolean,'loop':enum('none','playlist','one'),'shuffle':boolean,'order':{'type':'array','maxItems':4096,'items':{'type':'integer','minimum':0}},
+    'stopped':boolean,'sleeping':boolean,'paused':boolean,'mediaPaused':boolean,'loop':enum('none','playlist','one'),'shuffle':boolean,'order':{'type':'array','maxItems':max_items,'items':{'type':'integer','minimum':0}},
     'artworkPermissions':ref('artworkPermissions'),'online':boolean,'context':context,'settings':ref('settings'),'overlay':nullable({'type':'object'}),'media':nullable({'type':'object'}),
     'schedule':nullable({'type':'object'}),'scheduleOutcome':nullable(ref('scheduleOutcome')),'recovery':ref('recovery'),
-    'pendingUpdate':nullable(obj({'id':identifier,'itemCount':number(0,4096,True)},('id','itemCount'))),
+    'pendingUpdate':nullable(obj({'id':identifier,'itemCount':number(0,max_items,True)},('id','itemCount'))),
     'updateOutcome':nullable(obj({'id':identifier,'outcome':enum('deferred','applied','failed'),'contentBlocked':boolean},('id','outcome','contentBlocked'))),
     'presentationFailure':nullable(obj({'occurrence':identifier,'generation':uint,'error':{'type':'string'}},('occurrence','generation','error'))),
     'storage':obj({'health':enum('available','write_failed'),'error':{'type':'string'}},('health','error'))},
@@ -126,16 +131,19 @@ response=obj({'v':{'const':1},'id':nullable(identifier),'result':{},'error':obj(
 response['oneOf']=[{'required':['result'],'not':{'required':['error']}},{'required':['error'],'not':{'required':['result']}}]
 event=obj({'v':{'const':1},'event':{'const':'state'},'previous':uint,'cursor':uint,'snapshot':ref('snapshot')},('v','event','previous','cursor','snapshot'))
 receipt=obj({'outcome':enum('accepted','applied'),'generation':uint,'revision':uint,'occurrence':nullable(identifier),'updateId':identifier,'acceptedCompositionRevision':uint},('outcome',))
-hello=obj({'version':enum(1,2),'instance':identifier,'maxFrameBytes':{'const':4194304},'receiptWindow':{'const':1024},
-    'capabilities':{'type':'array','items':{'type':'string'}},'snapshot':ref('snapshot')},
-    ('version','instance','maxFrameBytes','receiptWindow','capabilities','snapshot'))
-# The snapshot in a hello has the form of the version it selected.
-hello['allOf']=[{'if':{'properties':{'version':{'const':2}}},'then':{'properties':{'snapshot':{'required':list(references)}}},
-    'else':{'properties':{'snapshot':{'required':list(documents)}}}}]
-playlist_ref=obj({'digest':{'type':'string','pattern':'^[0-9a-f]{64}$'},'id':text(),'itemCount':number(0,4096,True),'bytes':number(1,1<<20,True)},('digest','id','itemCount','bytes'))
+hello=obj({'version':enum(1,2),'instance':identifier,'maxFrameBytes':{'const':max_frame_bytes},
+    'limits':{**obj({'playlistItems':{'const':max_items},'playlistBytes':{'const':max_playlist_bytes}},('playlistItems','playlistBytes')),
+              'description':'The largest playlist the host casts. A caller enforces and advertises these.'},
+    'receiptWindow':{'const':1024},'capabilities':{'type':'array','items':{'type':'string'}},'snapshot':ref('snapshot')},
+    ('version','instance','maxFrameBytes','limits','receiptWindow','capabilities','snapshot'))
+# A version 2 hello names its playlists. A version 1 hello carries them while
+# the reply fits the 4 MiB frame a released version 1 peer reads, and names
+# them past that (README.md, "playlist admission limits"): either form.
+hello['allOf']=[{'if':{'properties':{'version':{'const':2}}},'then':{'properties':{'snapshot':{'required':list(references)}}}}]
+playlist_ref=obj({'digest':{'type':'string','pattern':'^[0-9a-f]{64}$'},'id':text(),'itemCount':number(0,max_items,True),'bytes':number(1,max_playlist_bytes,True)},('digest','id','itemCount','bytes'))
 playlist_document=obj({'digest':{'type':'string','pattern':'^[0-9a-f]{64}$'},'playlist':ref('playlist')},('digest','playlist'))
 subscription=obj({'snapshot':ref('snapshot'),'cursor':uint},('snapshot','cursor'))
-record={'type':'object','properties':{'recordId':identifier,'castId':identifier,'index':number(0,4095,True),'playedAtMs':{'type':'integer'},'item':ref('item'),'context':context,'defaults':{'type':'object'}},
+record={'type':'object','properties':{'recordId':identifier,'castId':identifier,'index':number(0,max_items-1,True),'playedAtMs':{'type':'integer'},'item':ref('item'),'context':context,'defaults':{'type':'object'}},
     'required':['recordId','playedAtMs','item','context'],'additionalProperties':True}
 history=obj({'records':{'type':'array','maxItems':100,'items':ref('record')},'incomplete':boolean,'activeOccurrence':nullable(identifier)},
     ('records','incomplete','activeOccurrence'))

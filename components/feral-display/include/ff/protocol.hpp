@@ -64,6 +64,10 @@ class Protocol {
   std::deque<std::string> receipt_order_;
   size_t receipt_bytes_ = 0;
   std::string input_connection_;
+  // The snapshot this connection receives: references on version 2; on
+  // version 1, documents inline while they fit the frame its released peer
+  // reads, references once they would not.
+  Json snapshot_for(const Connection& connection) const;
 };
 std::string frame(const Json& value);
 }

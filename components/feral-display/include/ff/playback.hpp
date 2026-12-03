@@ -63,6 +63,10 @@ class Playback {
   // With `references`, each playlist document is replaced by a reference
   // (digest, id, item count, byte length); see protocol/README.md, version 2.
   Json snapshot(bool references = false) const;
+  // The bytes the playlist documents add to a snapshot with references off:
+  // what a version 1 reader receives inline. Measured from each document's
+  // stored text, so nothing is serialized to find out.
+  size_t inline_document_bytes() const;
   // The held document a reference-form snapshot named by `digest`, or null.
   DocumentPtr playlist_for(const std::string& digest) const;
   // The document behind a state slot (state()["playlist"], or "playlist"

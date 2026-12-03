@@ -38,6 +38,33 @@ std::string frame(const Json& value) {
   for (int i = 0; i < 4; ++i) output[i] = static_cast<char>(n >> ((3 - i) * 8));
   return output + body;
 }
+// A version 1 reader takes every playlist inline, in frames its released peer
+// caps at 4 MiB (feral-controld and feral-watchdog before
+// feral-file/feral-file#3597 step 3). A snapshot that would exceed that frame
+// is sent in the reference form instead: the alternative is a reply that
+// reader refuses as an invalid frame length, every time. That is what the
+// released watchdog did on an FF1 playing a 14 MB playlist: its health check
+// failed and it restarted the player once a minute. A reader that ignores the
+// playlists (the watchdog) is served correctly by the reference form; one that
+// needs them could not have read them anyway.
+//
+// The size is the reply as that reader would get it: the reference-form
+// snapshot, which is small and already in hand, plus the stored length of
+// every document the inline form carries instead (counted once per place it
+// appears), plus the envelope around the snapshot. The reference objects the
+// inline form leaves out are counted too, so the estimate errs high by a few
+// hundred bytes, never low. Anything that still fits 4 MiB stays inline, as a
+// released version 1 reader requires: it refuses the reference form.
+constexpr size_t released_frame_bytes = 4 * 1024 * 1024;
+// The largest envelope around a snapshot: a hello result (capabilities,
+// limits) or an event header, with room to spare.
+constexpr size_t envelope_bytes = 16 * 1024;
+Json Protocol::snapshot_for(const Connection& connection) const {
+  auto references = playback_.snapshot(true);
+  if (connection.version >= 2) return references;
+  const size_t inline_size = references.dump().size() + playback_.inline_document_bytes() + envelope_bytes;
+  return inline_size > released_frame_bytes ? references : playback_.snapshot(false);
+}
 Admission admit_frame(std::string_view body) {
   Admission admission;
   try { admission.request = parse(body); }
@@ -99,7 +126,7 @@ Json Protocol::receive(Connection& connection, const Json& r, const Admission* a
                 // (feral-file/feral-file#3597, step 3). A caller that does not
                 // know the member ignores it.
                 {"limits", {{"playlistItems", max_playlist_items}, {"playlistBytes", max_playlist_bytes}}},
-                {"capabilities", {"playback", "playback.update.v1", "presentation.v1", "settings", "overlays", "overlay.setup.v1", "history", "schedule", "input", "snapshots"}}, {"snapshot", playback_.snapshot(connection.version >= 2)}};
+                {"capabilities", {"playback", "playback.update.v1", "presentation.v1", "settings", "overlays", "overlay.setup.v1", "history", "schedule", "input", "snapshots"}}, {"snapshot", snapshot_for(connection)}};
       if (artwork_permissions_) result["capabilities"].push_back("artworkPermissions.v1");
       if (offline_capsules_) result["capabilities"].push_back("offlineCapsule.v1");
       if (clear_cache_) result["capabilities"].push_back("artworkCache.clear.v1");
@@ -130,12 +157,12 @@ Json Protocol::receive(Connection& connection, const Json& r, const Admission* a
       }
       if (method == "state.subscribe") {
         fields(p, {}); connection.subscribed = true; connection.last_event = playback_.revision();
-        result = {{"snapshot", playback_.snapshot(connection.version >= 2)}, {"cursor", connection.last_event}};
+        result = {{"snapshot", snapshot_for(connection)}, {"cursor", connection.last_event}};
       } else if (method == "state.get" || method == "health.get") {
         // Answered here, not in Playback::command, because the form of a
         // snapshot belongs to the connection that asked for it.
         fields(p, {});
-        result = playback_.snapshot(connection.version >= 2);
+        result = snapshot_for(connection);
       } else if (method == "playlist.get") {
         require(connection.version >= 2, "unsupported", "playlist.get requires protocol version 2");
         fields(p, {"digest"});
@@ -201,6 +228,6 @@ std::optional<Json> Protocol::event(Connection& connection) {
   auto prior = connection.last_event; connection.last_event = playback_.revision();
   // Every event is a complete snapshot. Coalescing can skip revisions without
   // losing state; consumers detect that via previous and never apply a delta.
-  return Json{{"v", 1}, {"event", "state"}, {"previous", prior}, {"cursor", connection.last_event}, {"snapshot", playback_.snapshot(connection.version >= 2)}};
+  return Json{{"v", 1}, {"event", "state"}, {"previous", prior}, {"cursor", connection.last_event}, {"snapshot", snapshot_for(connection)}};
 }
 }
