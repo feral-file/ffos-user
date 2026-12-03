@@ -329,7 +329,7 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
     card_clock_.select("",ticks);
   } else if (card_cast_!=selected->cast_id) {
     card_cast_=selected->cast_id;
-    const auto& playlist=selected->playlist;
+    const auto& playlist=selected->playlist();
     std::string identity=playlist.contains("id") && playlist["id"].is_string() ? playlist["id"].get<std::string>() : "";
     if (identity.empty()) {
       Json works=Json::array();

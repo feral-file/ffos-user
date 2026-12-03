@@ -148,15 +148,15 @@ std::string_view trim_label_text(const std::string& text) {
 std::string exhibition_name(const Occurrence& o, const std::string& work_title) {
   const std::string title(trim_label_text(o.playlist_title));
   if (title.empty()) return {};
-  const auto items = o.playlist.find("items");
-  const auto note = o.playlist.find("note");
+  const auto items = o.playlist().find("items");
+  const auto note = o.playlist().find("note");
   // The daily scheduler can narrow a full exhibition to today's work.
-  if ((items != o.playlist.end() && items->size() > 1) ||
+  if ((items != o.playlist().end() && items->size() > 1) ||
       (text_field(o.item, "displayAt") && title != trim_label_text(work_title)) ||
-      !o.curator.empty() || (note != o.playlist.end() && note->is_object()) || text_field(o.playlist, "note"))
+      !o.curator.empty() || (note != o.playlist().end() && note->is_object()) || text_field(o.playlist(), "note"))
     return title;
-  const auto curators = o.playlist.find("curators");
-  if (curators != o.playlist.end() && curators->is_array()) {
+  const auto curators = o.playlist().find("curators");
+  if (curators != o.playlist().end() && curators->is_array()) {
     for (const auto& curator : *curators) {
       const auto name = text_field(curator, "name");
       const auto role = text_field(curator, "role");
@@ -361,7 +361,7 @@ UIRaster render_title_card(const Occurrence& o,int width,int height) {
   cairo_set_source_rgb(canvas.cr,0,0,0);
   cairo_paint(canvas.cr);
   const int available=std::max(1,int(width-2*padding));
-  const auto link = title_card_link(o.playlist);
+  const auto link = title_card_link(o.playlist());
   std::unique_ptr<QRcode, decltype(&QRcode_free)> code(
       link.empty() ? nullptr : QRcode_encodeString(link.c_str(),0,QR_ECLEVEL_L,QR_MODE_8,1), QRcode_free);
   const double qr_size = 120*unit;

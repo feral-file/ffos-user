@@ -35,8 +35,10 @@ func CheckInlineCast(logger *zap.Logger, source string, raw []byte) error {
 	if err := refuseRepeatedMembers(logger, source, raw); err != nil {
 		return err
 	}
+	// relaxed is raw itself, or a re-encoding of raw's own members through a
+	// map, which cannot introduce a repeat: the check above covers it.
 	relaxed, used := relaxFFAppShapes(raw)
-	if err := CheckPlayable(logger, source, relaxed); err != nil {
+	if err := checkPlayableUnrepeated(logger, source, relaxed); err != nil {
 		return err
 	}
 	if used && logger != nil {

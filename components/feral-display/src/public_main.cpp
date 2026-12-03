@@ -52,7 +52,7 @@ extern "C" int ff_host(int argc, char** argv) {
       playback.import_legacy(records);
       ff::Json expected = nullptr;
       if (playback.desired())
-        expected = {{"playlist", playback.state()["playlist"]}, {"index", playback.desired()->index}};
+        expected = {{"playlist", playback.document(playback.state()["playlist"])}, {"index", playback.desired()->index}};
       std::cout << expected.dump() << '\n';
       return 0;
     }

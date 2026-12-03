@@ -71,7 +71,8 @@ func resolveInlineGz(ctx context.Context, command commands.Command) (commands.Co
 	if !ok {
 		return command, fmt.Errorf("%w: must be a string", dp1.ErrInlineGzip)
 	}
-	doc, err := dp1.InflateInline(encoded)
+	// Up to what the connected player takes, as advertised to senders.
+	doc, err := dp1.InflateInline(encoded, control.CurrentLimits().InlineBytes)
 	if err != nil {
 		return command, err
 	}

@@ -1,4 +1,5 @@
 #include "ff/store.hpp"
+#include "ff/sha256.hpp"
 #include <sqlite3.h>
 #include <memory>
 #include <cstdio>
@@ -43,6 +44,9 @@ Store::Store(const std::string& path) {
     sqlite3_busy_timeout(db_, 1000);
     exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
     exec("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL);");
+    // The reference layout (store.hpp). A released player ignores both tables.
+    exec("CREATE TABLE IF NOT EXISTS state_refs (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL, released TEXT NOT NULL);");
+    exec("CREATE TABLE IF NOT EXISTS documents (digest TEXT PRIMARY KEY, body TEXT NOT NULL);");
   } catch (...) { sqlite3_close(db_); db_ = nullptr; close(lock_);lock_=-1;throw; }
 }
 Store::~Store() { if (db_) sqlite3_close(db_); if(lock_>=0)close(lock_); }
@@ -50,17 +54,58 @@ void Store::exec(const char* sql) {
   if (sqlite3_exec(db_, sql, nullptr, nullptr, nullptr) != SQLITE_OK)
     throw Error("storage_unavailable", sqlite3_errmsg(db_));
 }
-Json Store::load() {
+namespace {
+// The single text column of a one-row query, or nullopt when there is no row.
+std::optional<std::string> one_text(sqlite3* db, const char* sql, const std::string* key = nullptr) {
   sqlite3_stmt* raw = nullptr;
-  require(sqlite3_prepare_v2(db_, "SELECT document FROM state WHERE id=1", -1, &raw, nullptr) == SQLITE_OK,
-          "storage_unavailable", sqlite3_errmsg(db_));
+  require(sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) == SQLITE_OK, "storage_unavailable", sqlite3_errmsg(db));
   Statement stmt(raw, sqlite3_finalize);
-  int rc = sqlite3_step(raw);
-  if (rc == SQLITE_DONE) return initial_state();
-  require(rc == SQLITE_ROW, "storage_unavailable", sqlite3_errmsg(db_));
-  auto result = parse(reinterpret_cast<const char*>(sqlite3_column_text(raw, 0)));
+  if (key) require(sqlite3_bind_text(raw, 1, key->c_str(), static_cast<int>(key->size()), SQLITE_TRANSIENT) == SQLITE_OK,
+                   "storage_unavailable", sqlite3_errmsg(db));
+  const int rc = sqlite3_step(raw);
+  if (rc == SQLITE_DONE) return std::nullopt;
+  require(rc == SQLITE_ROW, "storage_unavailable", sqlite3_errmsg(db));
+  const auto* text = sqlite3_column_text(raw, 0);
+  return std::string(reinterpret_cast<const char*>(text), static_cast<size_t>(sqlite3_column_bytes(raw, 0)));
+}
+Json parse_state(const std::string& text) {
+  auto result = parse(text);
   require(result.is_object() && result.value("version", 0) == 1, "storage_version", "Unsupported persistent-state version; preserve database for rollback");
   return result;
+}
+}
+std::string Store::released_row_digest() {
+  if (!released_row_digest_) {
+    const auto row = one_text(db_, "SELECT document FROM state WHERE id=1");
+    released_row_digest_ = row ? sha256_hex(*row) : std::string();
+  }
+  return *released_row_digest_;
+}
+Json Store::load() {
+  const auto released = one_text(db_, "SELECT document FROM state WHERE id=1");
+  released_row_digest_ = released ? sha256_hex(*released) : std::string();
+  const auto references = one_text(db_, "SELECT document FROM state_refs WHERE id=1");
+  if (references) {
+    const auto beside = one_text(db_, "SELECT released FROM state_refs WHERE id=1");
+    if (beside && *beside == *released_row_digest_) {
+      references_ = true;
+      stored_.clear();
+      sqlite3_stmt* raw = nullptr;
+      require(sqlite3_prepare_v2(db_, "SELECT digest FROM documents", -1, &raw, nullptr) == SQLITE_OK, "storage_unavailable", sqlite3_errmsg(db_));
+      Statement stmt(raw, sqlite3_finalize);
+      while (sqlite3_step(raw) == SQLITE_ROW) stored_.insert(reinterpret_cast<const char*>(sqlite3_column_text(raw, 0)));
+      return parse_state(*references);
+    }
+    // A released player ran since and rewrote its row: that row is newer.
+    exec("BEGIN IMMEDIATE; DELETE FROM state_refs; DELETE FROM documents; COMMIT;");
+  }
+  references_ = false;
+  stored_.clear();
+  if (!released) return initial_state();
+  return parse_state(*released);
+}
+std::string Store::load_document(const std::string& digest) {
+  return one_text(db_, "SELECT body FROM documents WHERE digest=?", &digest).value_or(std::string());
 }
 namespace {
 bool sync_parent_directory(const std::string& path) {
@@ -95,7 +140,8 @@ void validate_global_policy(const Json& policy) {
   }
 }
 
-Json Store::load_global_policy(Json& playback_state) {
+Json Store::load_global_policy(Json& playback_state, bool& state_changed) {
+  state_changed = false;
   auto policy = default_global_policy();
   int fd = open(policy_path_.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0 && errno == ENOENT) {
@@ -131,7 +177,8 @@ Json Store::load_global_policy(Json& playback_state) {
   // and repeat only the SQLite cleanup.
   if (playback_state.erase("artworkPermissions")) {
     require(sync_parent_directory(policy_path_), "storage_unavailable", "Cannot sync migrated global policy");
-    save(playback_state);
+    // The caller saves: only it knows which layout this state belongs in.
+    state_changed = true;
   }
   return policy;
 }
@@ -162,19 +209,50 @@ bool Store::save_global_policy(const Json& policy) {
   return sync_parent_directory(policy_path_);
 }
 
-void Store::save(const Json& state) {
-  std::string text = state.dump();
-  require(text.size() <= max_frame, "storage_limit", "Persistent state exceeds 4 MiB");
+void Store::save(const Json& state) { save_text(state.dump()); }
+namespace {
+void run(sqlite3* db, const char* sql, std::initializer_list<const std::string*> values) {
+  sqlite3_stmt* raw = nullptr;
+  require(sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) == SQLITE_OK, "storage_unavailable", sqlite3_errmsg(db));
+  Statement stmt(raw, sqlite3_finalize);
+  int index = 0;
+  for (const auto* value : values)
+    require(sqlite3_bind_text(raw, ++index, value->c_str(), static_cast<int>(value->size()), SQLITE_STATIC) == SQLITE_OK,
+            "storage_unavailable", sqlite3_errmsg(db));
+  require(sqlite3_step(raw) == SQLITE_DONE, "storage_unavailable", sqlite3_errmsg(db));
+}
+}
+void Store::save_text(const std::string& text) {
+  require(text.size() <= max_state_bytes, "storage_limit", "Persistent state exceeds 4 MiB");
   exec("BEGIN IMMEDIATE");
   try {
-    sqlite3_stmt* raw = nullptr;
-    require(sqlite3_prepare_v2(db_, "INSERT INTO state(id,document) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET document=excluded.document", -1, &raw, nullptr) == SQLITE_OK,
-            "storage_unavailable", sqlite3_errmsg(db_));
-    Statement stmt(raw, sqlite3_finalize);
-    require(sqlite3_bind_text(raw, 1, text.c_str(), static_cast<int>(text.size()), SQLITE_TRANSIENT) == SQLITE_OK,
-            "storage_unavailable", sqlite3_errmsg(db_));
-    require(sqlite3_step(raw) == SQLITE_DONE, "storage_unavailable", sqlite3_errmsg(db_));
+    run(db_, "INSERT INTO state(id,document) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET document=excluded.document", {&text});
+    // Back in the released layout: the reference layout's rows are stale.
+    if (references_) { exec("DELETE FROM state_refs"); exec("DELETE FROM documents"); }
     exec("COMMIT");
   } catch (...) { sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr); throw; }
+  references_ = false;
+  stored_.clear();
+  // Not hashed here: a state change would pay for it. Recomputed from the row
+  // if the reference layout is entered.
+  released_row_digest_.reset();
+}
+void Store::save_references(const std::string& text, const std::vector<DocumentPtr>& documents) {
+  require(text.size() <= max_state_bytes, "storage_limit", "Persistent state exceeds 4 MiB");
+  const auto beside = released_row_digest();
+  std::set<std::string> live;
+  exec("BEGIN IMMEDIATE");
+  try {
+    run(db_, "INSERT INTO state_refs(id,document,released) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET document=excluded.document, released=excluded.released", {&text, &beside});
+    for (const auto& document : documents) {
+      if (!live.insert(document->digest).second || stored_.contains(document->digest)) continue;
+      run(db_, "INSERT OR REPLACE INTO documents(digest,body) VALUES(?,?)", {&document->digest, &document->text});
+    }
+    for (const auto& digest : stored_)
+      if (!live.contains(digest)) run(db_, "DELETE FROM documents WHERE digest=?", {&digest});
+    exec("COMMIT");
+  } catch (...) { sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr); throw; }
+  references_ = true;
+  stored_ = std::move(live);
 }
 }

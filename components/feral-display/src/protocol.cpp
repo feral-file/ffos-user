@@ -38,7 +38,38 @@ std::string frame(const Json& value) {
   for (int i = 0; i < 4; ++i) output[i] = static_cast<char>(n >> ((3 - i) * 8));
   return output + body;
 }
-Json Protocol::receive(Connection& connection, const Json& r) {
+Admission admit_frame(std::string_view body) {
+  Admission admission;
+  try { admission.request = parse(body); }
+  catch (const Error& e) {
+    admission.reply = Json{{"v", 1}, {"id", nullptr}, {"error", {{"code", e.code}, {"message", e.what()}}}};
+    return admission;
+  }
+  auto& request = admission.request;
+  if (!request.is_object() || !request.contains("method") || !request["method"].is_string()) return admission;
+  const auto& method = request["method"].get_ref<const std::string&>();
+  // The methods whose params carry a whole playlist. playback.update carries
+  // items only; its document is built from the current one on the host loop.
+  if (method != "playback.replace" && method != "schedule.set" && method != "boot.set") return admission;
+  if (!request.contains("params") || !request["params"].is_object()) return admission;
+  auto& params = request["params"];
+  if (!params.contains("playlist") || !params["playlist"].is_object() || Documents::is_reference(params["playlist"])) return admission;
+  // boot.set and schedule.set ignore the playlist of a clear; leave it alone.
+  if (params.contains("clear") && params["clear"].is_boolean() && params["clear"].get<bool>()) return admission;
+  auto document = build_document(std::move(params["playlist"]));
+  params["playlist"] = {{"ref", document->digest}};
+  try {
+    validate_playlist_document(document->json, false, document->text.size());
+    document->validated = true;
+  } catch (const Error&) {
+  } catch (const Json::exception&) {
+    // Left unmarked either way: the command validates it again and reports
+    // the same failure, in its usual place among its other checks.
+  }
+  admission.document = std::move(document);
+  return admission;
+}
+Json Protocol::receive(Connection& connection, const Json& r, const Admission* admission) {
   Json id = nullptr;
   try {
     fields(r, {"v", "id", "method", "params", "instance", "generation", "ifRevision", "deadlineMs", "key"});
@@ -64,6 +95,10 @@ Json Protocol::receive(Connection& connection, const Json& r) {
       connection.negotiated = true;
       connection.version = selected;
       result = {{"version", selected}, {"instance", playback_.instance()}, {"maxFrameBytes", max_frame}, {"receiptWindow", 1024},
+                // The playlist caps, for the caller to enforce and advertise
+                // (feral-file/feral-file#3597, step 3). A caller that does not
+                // know the member ignores it.
+                {"limits", {{"playlistItems", max_playlist_items}, {"playlistBytes", max_playlist_bytes}}},
                 {"capabilities", {"playback", "playback.update.v1", "presentation.v1", "settings", "overlays", "overlay.setup.v1", "history", "schedule", "input", "snapshots"}}, {"snapshot", playback_.snapshot(connection.version >= 2)}};
       if (artwork_permissions_) result["capabilities"].push_back("artworkPermissions.v1");
       if (offline_capsules_) result["capabilities"].push_back("offlineCapsule.v1");
@@ -81,7 +116,10 @@ Json Protocol::receive(Connection& connection, const Json& r) {
         require(r.value("instance", "") == playback_.instance(), "stale_instance", "Runtime restarted; negotiate and reconcile before retrying");
         auto key = string_field(r, "key", 64);
         receipt_key = Json::array({connection.client,key}).dump();
-        fingerprint = request_fingerprint(r);
+        // An admitted request names its playlist by reference. Mark it, so a
+        // caller's frame that spells out the same reference is a different
+        // operation and cannot collect this request's receipt.
+        fingerprint = request_fingerprint(r) + (admission && admission->document ? ":document" : "");
         auto prior = receipts_.find(receipt_key);
         if (prior != receipts_.end()) {
           require(prior->second.fingerprint == fingerprint, "idempotency_conflict", "Key reused with a different operation");
@@ -105,8 +143,8 @@ Json Protocol::receive(Connection& connection, const Json& r) {
         auto document = playback_.playlist_for(digest);
         // The document a reference named can be replaced before the caller
         // asks for it. The caller reads a fresh snapshot and uses its digest.
-        require(!document.is_null(), "unknown_playlist", "No held playlist has this digest");
-        result = {{"digest", digest}, {"playlist", std::move(document)}};
+        require(static_cast<bool>(document), "unknown_playlist", "No held playlist has this digest");
+        result = {{"digest", digest}, {"playlist", document->json}};
       } else if (method == "artworkCache.clear") {
         fields(p, {});
         require(static_cast<bool>(clear_cache_), "unsupported", "This backend cannot clear artwork cache");
@@ -114,13 +152,31 @@ Json Protocol::receive(Connection& connection, const Json& r) {
         result = {{"outcome", "applied"}, {"generation", playback_.generation()}, {"revision", playback_.revision()}};
       } else {
         if (method == "input.dispatch") require(input_connection_.empty() || input_connection_ == connection.token, "input_busy", "Another connection owns input");
-        result = playback_.command(method, p);
+        // An admitted request names its playlist by reference: hold the
+        // document before the command resolves it.
+        const bool admitted = admission && admission->document;
+        // A version 1 connection receives every playlist whole in each
+        // snapshot, in frames its released peer caps at 4 MiB. Hold it to the
+        // caps that peer was built for, so a cast it makes can never produce
+        // a snapshot it cannot read.
+        if (admitted && connection.version < 2)
+          require(admission->document->text.size() <= released_playlist_bytes &&
+                      (!admission->document->validated || admission->document->json["items"].size() <= released_playlist_items),
+                  "playlist_invalid", "Playlist exceeds what protocol version 1 carries (4096 items, 1 MiB)");
+        // A refresh carries items, not a document, and the document it makes
+        // keeps the current one's other members: hold the items to the same
+        // caps, with the rest bounded by the 1 MiB the current one already met.
+        if (connection.version < 2 && method == "playback.update" && p.contains("items") && p["items"].is_array())
+          require(p["items"].size() <= released_playlist_items && p["items"].dump().size() <= released_playlist_bytes,
+                  "playlist_invalid", "Playlist exceeds what protocol version 1 carries (4096 items, 1 MiB)");
+        if (admitted) playback_.admit(admission->document);
+        result = playback_.command(method, p, admitted);
         if (method == "input.dispatch") input_connection_ = p.value("kind", "") == "releaseAll" ? "" : connection.token;
       }
       Json response = {{"v", 1}, {"id", id}, {"result", result}};
       if (!query) {
         const auto bytes = fingerprint.size() + response.dump().size();
-        while (!receipt_order_.empty() && (receipts_.size() >= 1024 || receipt_bytes_ + bytes > 8 * max_frame)) {
+        while (!receipt_order_.empty() && (receipts_.size() >= 1024 || receipt_bytes_ + bytes > 8 * max_state_bytes)) {
           const auto& oldest = receipts_.at(receipt_order_.front());
           receipt_bytes_ -= oldest.fingerprint.size() + oldest.response.dump().size();
           receipts_.erase(receipt_order_.front()); receipt_order_.pop_front();

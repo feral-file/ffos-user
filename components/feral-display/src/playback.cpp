@@ -87,40 +87,53 @@ void validate_settings(const Json& p) {
   }
   if (p.contains("framing")) require(p["framing"]=="artwork"||p["framing"]=="fit"||p["framing"]=="fill", "invalid_params", "Framing must be artwork, fit or fill");
 }
-void validate_plan(const Json& plan) {
+// `playlist` is the plan's document, resolved by the caller: a plan holds a
+// reference to it once interned (documents.hpp).
+void validate_plan(const Json& plan, const Json& playlist) {
  fields(plan,{"playlist","context","playlistUrl","activationTimes","activeAt","started"});
- require(plan.contains("playlist")&&plan["playlist"].is_object()&&plan["playlist"].contains("items"),"invalid_params","Missing schedule playlist");
+ require(plan.contains("playlist")&&playlist.is_object()&&playlist.contains("items"),"invalid_params","Missing schedule playlist");
  const auto& times=plan.at("activationTimes");
- require(times.is_array()&&times.size()==plan["playlist"]["items"].size(),"invalid_params","activationTimes must match items");
+ require(times.is_array()&&times.size()==playlist["items"].size(),"invalid_params","activationTimes must match items");
  for(const auto& t:times)require(t.is_null()||t.is_number_integer(),"invalid_params","Invalid activation time");
  require(plan.value("context","curated")=="curated"||plan.value("context","curated")=="personal","invalid_params","Invalid schedule context");
  optional_text(plan,"playlistUrl",16384);
  if(plan.contains("started"))boolean(plan,"started");
  if(plan.contains("activeAt"))require(plan["activeAt"].is_null()||plan["activeAt"].is_number_integer(),"invalid_params","Invalid active cohort");
 }
-Json cohort(const Json& plan,int64_t wall,Json& active) {
- active=nullptr;
+// The latest activation time at or before `wall`, or null before the first.
+Json active_cohort(const Json& plan,int64_t wall) {
+ Json active=nullptr;
  for(const auto& t:plan["activationTimes"])if(!t.is_null()&&t.get<int64_t>()<=wall&&(active.is_null()||t.get<int64_t>()>active.get<int64_t>()))active=t;
- auto playlist=plan["playlist"];playlist["items"]=Json::array();
- for(size_t i=0;i<plan["activationTimes"].size();++i){const auto& t=plan["activationTimes"][i];if(t.is_null()||(!active.is_null()&&t==active))playlist["items"].push_back(plan["playlist"]["items"][i]);}
+ return active;
+}
+// The plan's document narrowed to the items eligible at `wall`. `source` is
+// that document, resolved by the caller. Built member by member so the full
+// item list is never copied only to be replaced.
+Json cohort(const Json& plan,const Json& source,int64_t wall,Json& active) {
+ active=active_cohort(plan,wall);
+ Json playlist=Json::object();
+ for(auto it=source.begin();it!=source.end();++it)if(it.key()!="items")playlist[it.key()]=it.value();
+ playlist["items"]=Json::array();
+ for(size_t i=0;i<plan["activationTimes"].size();++i){const auto& t=plan["activationTimes"][i];if(t.is_null()||(!active.is_null()&&t==active))playlist["items"].push_back(source["items"][i]);}
  return playlist;
 }
 
 }
 Playback::Playback(Store& store) : store_(store), state_(store.load()) {
+  load_documents(state_);
   // Validate before exposing a socket. Corruption must not start an empty cast.
   auto expected = initial_state();
   for (auto it = expected.begin(); it != expected.end(); ++it)
     require(state_.contains(it.key()) && (it.value().is_null() || (it.value().is_number_integer() && state_[it.key()].is_number_integer()) || state_[it.key()].type() == it.value().type()), "storage_corrupt", "Invalid persistent state field: " + it.key());
-  if (!state_["playlist"].is_null()) validate_playlist(state_["playlist"], true);
+  if (!state_["playlist"].is_null()) validate_playlist(doc(state_["playlist"]), true);
   validate_settings(state_["settings"]);
   validate_state();
-  if(state_.contains("cohortPlan")&&!state_["cohortPlan"].is_null()) { validate_plan(state_["cohortPlan"]);validate_playlist(state_["cohortPlan"]["playlist"], true); }
+  if(state_.contains("cohortPlan")&&!state_["cohortPlan"].is_null()) { const auto& planned=doc(state_["cohortPlan"]["playlist"]);validate_plan(state_["cohortPlan"],planned);validate_playlist(planned, true); }
   if(state_.contains("pendingUpdate")&&!state_["pendingUpdate"].is_null()){
     const auto& pending=state_["pendingUpdate"];
     fields(pending,{"id","playlist","context"});string_field(pending,"id",64);
     require(pending.contains("playlist"),"storage_corrupt","Pending refresh has no playlist");
-    validate_playlist(pending["playlist"], true);
+    validate_playlist(doc(pending["playlist"]), true);
     require(pending.value("context","")=="curated"||pending.value("context","")=="personal","storage_corrupt","Invalid pending refresh context");
   }
   if(state_.contains("updateOutcome")&&!state_["updateOutcome"].is_null()){
@@ -132,16 +145,21 @@ Playback::Playback(Store& store) : store_(store), state_(store.load()) {
   // Schema-v1 settings are optional overrides. Materialize known defaults in
   // snapshots without resetting any saved value or requiring an eager write.
   auto settings = expected["settings"]; settings.update(state_["settings"]); state_["settings"] = std::move(settings);
-  global_policy_ = store_.load_global_policy(state_);
-  // Before select(): a restored occurrence copies the playlist's identity.
-  index_documents(state_, nullptr);
+  bool policy_moved = false;
+  global_policy_ = store_.load_global_policy(state_, policy_moved);
+  // A state saved in the released layout carries its documents inline. Intern
+  // them before select(): a restored occurrence shares the playlist's
+  // document.
+  intern_documents(state_);
+  // The policy migration took a member out of the state; save it without it.
+  if (policy_moved) write(state_);
   if (!state_["stopped"].get<bool>() && !state_["sleeping"].get<bool>()) select();
 }
 void Playback::validate_state() const {
   require(state_["context"]=="curated"||state_["context"]=="personal","storage_corrupt","Invalid stored content context");
   require(state_["loop"]=="none"||state_["loop"]=="one"||state_["loop"]=="playlist","storage_corrupt","Invalid stored loop mode");
-  require(state_["index"].is_number_integer()&&state_["index"]>=0&&state_["index"]<=4095,"storage_corrupt","Invalid stored index");
-  const size_t count=state_["playlist"].is_null()?0:state_["playlist"]["items"].size();
+  require(state_["index"].is_number_integer()&&state_["index"]>=0&&state_["index"]<static_cast<int64_t>(max_playlist_items),"storage_corrupt","Invalid stored index");
+  const size_t count=state_["playlist"].is_null()?0:doc(state_["playlist"])["items"].size();
   require(count?state_["index"].get<size_t>()<count:state_["index"]==0,"storage_corrupt","Stored index is outside the playlist");
   require(state_["order"].size()==count,"storage_corrupt","Stored shuffle order does not match playlist");
   std::vector<bool> seen(count,false);
@@ -169,7 +187,7 @@ void Playback::validate_state() const {
     const auto& entry=state_[key];if(entry.is_null())continue;
     fields(entry,{"playlist","context","atMs","clear","id","activationTimes","playlistUrl","index"});
     if(entry.contains("id"))string_field(entry,"id",64);
-    require(entry.contains("playlist"),"storage_corrupt","Stored boot/schedule playlist is missing");validate_playlist(entry["playlist"], true);
+    require(entry.contains("playlist"),"storage_corrupt","Stored boot/schedule playlist is missing");validate_playlist(doc(entry["playlist"]), true);
     require(entry.value("context","curated")=="curated"||entry.value("context","curated")=="personal","storage_corrupt","Invalid boot/schedule context");
     if(std::string_view(key)=="schedule")require(entry.contains("atMs")&&entry["atMs"].is_number_integer()&&entry["atMs"]>0,"storage_corrupt","Invalid stored schedule time");
   }
@@ -185,90 +203,121 @@ void Playback::validate_state() const {
     }
   }
 }
+namespace {
+// The state slots that hold a playlist document. One list, so interning,
+// sweeping and saving can never disagree about where documents live.
+constexpr const char* nested_document_slots[] = {"cohortPlan", "pendingUpdate", "boot", "schedule"};
+template <typename State, typename Visit>
+void each_document_slot(State& state, Visit visit) {
+  if (state.contains("playlist")) visit(state["playlist"]);
+  for (auto key : nested_document_slots)
+    if (state.contains(key) && state[key].is_object() && state[key].contains("playlist")) visit(state[key]["playlist"]);
+}
+Json playlist_reference(const DocumentPtr& document) {
+  if (!document) return nullptr;
+  const auto& json = document->json;
+  const auto id = json.contains("id") && json["id"].is_string() ? json["id"].get<std::string>() : std::string();
+  const size_t items = json.contains("items") && json["items"].is_array() ? json["items"].size() : 0;
+  return {{"digest", document->digest}, {"id", id}, {"itemCount", items}, {"bytes", document->text.size()}};
+}
+}
 void Playback::persist(Json next) {
-  try { store_.save(next); }
+  // Code may leave a derived document inline in a slot; the state itself
+  // holds references only.
+  intern_documents(next);
+  try { write(next); }
   catch(const Error& error) {
     storage_error_=error.what();storage_retry_at_=now_+5000;++revision_;
     throw;
   }
-  index_documents(next, &state_);
   state_=std::move(next);storage_error_.clear();storage_retry_at_=0;++revision_;
 }
-namespace {
-// The three places state holds a whole playlist that a snapshot reports.
-const Json* state_playlist(const Json& state) {
-  return state.contains("playlist") && state["playlist"].is_object() ? &state["playlist"] : nullptr;
-}
-const Json* plan_playlist(const Json& state) {
-  if (!state.contains("cohortPlan") || !state["cohortPlan"].is_object()) return nullptr;
-  const auto& plan = state["cohortPlan"];
-  return plan.contains("playlist") && plan["playlist"].is_object() ? &plan["playlist"] : nullptr;
-}
-const Json* schedule_playlist(const Json& state) {
-  if (!state.contains("schedule") || !state["schedule"].is_object()) return nullptr;
-  const auto& schedule = state["schedule"];
-  return schedule.contains("playlist") && schedule["playlist"].is_object() ? &schedule["playlist"] : nullptr;
-}
-Json playlist_reference(const Json& document, const std::string& digest, size_t bytes) {
-  if (!document.is_object()) return nullptr;
-  const auto id = document.contains("id") && document["id"].is_string() ? document["id"].get<std::string>() : std::string();
-  const size_t items = document.contains("items") && document["items"].is_array() ? document["items"].size() : 0;
-  return {{"digest", digest}, {"id", id}, {"itemCount", items}, {"bytes", bytes}};
-}
-}
-// Equal JSON values with equal serialization. nlohmann's operator== is not
-// that: it equates 60 with 60.0 and 0.0 with -0.0, whose dump() differs, so a
-// cast that changed only a number's form would keep the old digest while
-// playlist.get returned new bytes (feral-file/feral-file#3597 review). This
-// requires the same value type at every node and compares floats by their
-// sign as well. Integer kinds count as different too: a needless rehash is
-// harmless, a missed one is not.
-static bool same_serialization(const Json& a, const Json& b) {
-  if (a.type() != b.type()) return false;
-  switch (a.type()) {
-    case Json::value_t::object: {
-      if (a.size() != b.size()) return false;
-      for (auto it = a.begin(), jt = b.begin(); it != a.end(); ++it, ++jt)
-        if (it.key() != jt.key() || !same_serialization(*it, *jt)) return false;
-      return true;
-    }
-    case Json::value_t::array: {
-      if (a.size() != b.size()) return false;
-      for (size_t i = 0; i < a.size(); ++i)
-        if (!same_serialization(a[i], b[i])) return false;
-      return true;
-    }
-    case Json::value_t::number_float: {
-      const auto x = a.get<double>(), y = b.get<double>();
-      return x == y && std::signbit(x) == std::signbit(y);
-    }
-    default:
-      return a == b;
+void Playback::write(const Json& state) {
+  // The released layout while a released player could read every document;
+  // the reference layout once one is larger than it accepts, or the state
+  // with its documents inline would not fit one row (store.hpp).
+  std::vector<DocumentPtr> documents;
+  bool released = true;
+  each_document_slot(state, [&](const Json& slot) {
+    const auto document = documents_.of(slot);
+    if (!document) return;
+    documents.push_back(document);
+    const auto& items = document->json["items"];
+    if (document->text.size() > released_playlist_bytes || items.size() > released_playlist_items) released = false;
+  });
+  if (released) {
+    auto text = serialized(state);
+    if (text.size() <= max_state_bytes) { store_.save_text(text); return; }
   }
+  store_.save_references(state.dump(), documents);
 }
-// Recompute a slot's digest only when its document changed. The comparison
-// walks the document once; hashing would serialize it as well, and most state
-// changes (index, pause, modes) leave every document untouched.
-void Playback::index_documents(const Json& next, const Json* previous) {
-  const auto index = [&](const Json* (*slot)(const Json&), DocumentIdentity& identity) {
-    const Json* document = slot(next);
-    if (!document) { identity = {}; return; }
-    const Json* before = previous ? slot(*previous) : nullptr;
-    if (before && !identity.digest.empty() && same_serialization(*before, *document)) return;
-    const auto text = document->dump();
-    identity = {sha256_hex(text), text.size()};
+void Playback::load_documents(const Json& state) {
+  each_document_slot(state, [&](const Json& slot) {
+    if (!Documents::is_reference(slot)) return;
+    const auto& digest = slot["ref"].get_ref<const std::string&>();
+    if (documents_.find(digest)) return;
+    const auto body = store_.load_document(digest);
+    require(!body.empty(), "storage_corrupt", "A saved playlist reference names no stored document");
+    const auto document = build_document(parse(body));
+    require(document->digest == digest, "storage_corrupt", "A stored playlist does not match its digest");
+    documents_.hold(document);
+  });
+}
+void Playback::intern_documents(Json& state) {
+  each_document_slot(state, [&](Json& slot) {
+    if (slot.is_object() && !Documents::is_reference(slot)) slot = documents_.intern(std::move(slot));
+  });
+}
+void Playback::sweep_documents() {
+  std::vector<std::string> live;
+  each_document_slot(state_, [&](const Json& slot) {
+    if (Documents::is_reference(slot)) live.push_back(slot["ref"].get<std::string>());
+  });
+  // Always, not only when the table looks larger than the slot count: two
+  // slots can name one document, so the counts say nothing about orphans.
+  documents_.retain(live);
+  // Freed off the host loop when the host gave somewhere to do it.
+  auto unshared = documents_.take_unshared();
+  if (!unshared.empty() && dispose_) dispose_(std::move(unshared));
+}
+// Byte-identical to dump() of the state with every document inline, which is
+// the saved layout a released player reads. Each document's text was
+// serialized when it was admitted, so a save serializes only the small state
+// around it: at 16 MiB that serialization was two thirds of a state change
+// (feral-file/feral-file#3597, step 3).
+std::string Playback::serialized(const Json& state) const {
+  std::string text = "{";
+  // Appended in place: the text of a large document is never copied twice.
+  const auto append_slot = [&](const Json& slot) {
+    if (const auto document = documents_.of(slot)) text += document->text;
+    else text += slot.dump();
   };
-  index(state_playlist, playlist_identity_);
-  index(plan_playlist, plan_identity_);
-  index(schedule_playlist, schedule_identity_);
+  for (auto it = state.begin(); it != state.end(); ++it) {
+    if (text.size() > 1) text += ',';
+    text += Json(it.key()).dump(); text += ':';
+    const bool nested = std::find_if(std::begin(nested_document_slots), std::end(nested_document_slots),
+                                     [&](const char* key) { return it.key() == key; }) != std::end(nested_document_slots);
+    if (it.key() == "playlist") append_slot(it.value());
+    else if (nested && it.value().is_object()) {
+      text += '{';
+      bool first = true;
+      for (auto member = it.value().begin(); member != it.value().end(); ++member) {
+        if (!first) text += ',';
+        first = false;
+        text += Json(member.key()).dump(); text += ':';
+        if (member.key() == "playlist") append_slot(member.value());
+        else text += member.value().dump();
+      }
+      text += '}';
+    } else text += it.value().dump();
+  }
+  return text + '}';
 }
-Json Playback::playlist_for(const std::string& digest) const {
+DocumentPtr Playback::playlist_for(const std::string& digest) const {
   if (digest.empty()) return nullptr;
-  if (digest == playlist_identity_.digest) return *state_playlist(state_);
-  if (presented_ && digest == presented_->playlist_digest) return presented_->playlist;
-  if (selected_ && digest == selected_->playlist_digest) return selected_->playlist;
-  if (digest == plan_identity_.digest) return *plan_playlist(state_);
-  if (digest == schedule_identity_.digest) return *schedule_playlist(state_);
+  if (auto held = documents_.find(digest)) return held;
+  if (presented_ && presented_->document && digest == presented_->document->digest) return presented_->document;
+  if (selected_ && selected_->document && digest == selected_->document->digest) return selected_->document;
   return nullptr;
 }
 bool Playback::allowed(const Json& item, const Json& s) const {
@@ -279,16 +328,29 @@ bool Playback::allowed(const Json& item, const Json& s) const {
 }
 void Playback::validate_playlist(const Json& playlist, bool restoring) const {
   require(playlist.is_object() && playlist.contains("items") && playlist["items"].is_array(), "playlist_invalid", "Playlist must contain items");
-  // These two caps are advertised to senders by feral-controld as constants
-  // (control.CurrentLimits, feral-file#3597 step 3): change them together.
-  require(playlist["items"].size() <= 4096, "playlist_invalid", "At most 4096 items are allowed");
-  // Leave room for occurrence snapshots and durable history within 4 MiB.
-  require(playlist.dump().size()<=1024*1024,"playlist_invalid","Playlist exceeds 1 MiB");
+  validate_playlist_document(playlist, restoring, playlist.dump().size());
+}
+void Playback::validate_cast(const Json& slot) const {
+  const auto held = documents_.of(slot);
+  if (!held) { validate_playlist(doc(slot)); return; }
+  if (held->validated || held->digest == admitted_valid_) return;
+  // Its text is already serialized: measure that, do not dump again.
+  validate_playlist_document(held->json, false, held->text.size());
+}
+void validate_playlist_document(const Json& playlist, bool restoring, size_t serialized_bytes) {
+  require(playlist.is_object() && playlist.contains("items") && playlist["items"].is_array(), "playlist_invalid", "Playlist must contain items");
+  // The caps (json.hpp). hello reports them as `limits`, and feral-controld
+  // advertises what it reads there, so there is no second copy to keep in step.
+  require(playlist["items"].size() <= max_playlist_items, "playlist_invalid", "At most 10000 items are allowed");
+  require(serialized_bytes<=max_playlist_bytes,"playlist_invalid","Playlist exceeds 16 MiB");
+  // An item cannot be larger than the document that holds it, so a small
+  // document needs no per-item serialization.
+  const bool measure_items = serialized_bytes > 65536;
   for(auto key:{"id","title","curator","dpVersion","slug","created"})optional_text(playlist,key);
   if(playlist.contains("defaults"))validate_layer(playlist["defaults"], restoring);
   for (const auto& item : playlist["items"]) {
     require(item.is_object(), "playlist_invalid", "Every item must be an object");
-    require(item.dump().size()<=65536,"playlist_invalid","Artwork item exceeds 64 KiB");
+    require(!measure_items || item.dump().size()<=65536,"playlist_invalid","Artwork item exceeds 64 KiB");
     optional_text(item,"mimeType",256);
     for(auto key:{"id","title","slug","license","ref","refHash"})optional_text(item,key);
     if (item.contains("ffCapsuleId")) {
@@ -342,24 +404,26 @@ void Playback::select(bool recovering,bool skipping_failure) {
   engine_status_ = packaged_engine_;
   ++revision_;
   if (thermal_hold_ || state_["playlist"].is_null() || state_["stopped"] == true || state_["sleeping"] == true) { presented_.reset(); return; }
-  const auto& items = state_["playlist"]["items"];
+  // The document outlives every state change below: selected_ shares it.
+  const auto document = documents_.of(state_["playlist"]);
+  require(static_cast<bool>(document), "storage_corrupt", "The current playlist is not held");
+  const auto& playlist = document->json;
+  const auto& items = playlist["items"];
   if (items.empty()) { presented_.reset(); return; }
   int index = state_["index"].get<int>();
   require(index >= 0 && index < static_cast<int>(items.size()), "storage_corrupt", "Selection is outside playlist");
-  if (!allowed(items[index], state_) || held_slot_blocked(state_["playlist"], index, state_)) {
+  if (!allowed(items[index], state_) || held_slot_blocked(playlist, index, state_)) {
     offline_slot_started_at_.reset();
     if (waiting_for_refresh_activation()) { presented_.reset(); return; }
     auto found = std::find_if(items.begin(), items.end(), [&](const Json& item) { return allowed(item, state_); });
     if (found == items.end()) { presented_.reset(); return; }
     auto next = state_; next["index"] = index = static_cast<int>(found - items.begin()); persist(std::move(next));
   }
-  auto defaults=state_["playlist"].value("defaults",Json::object());
-  const auto& item = state_["playlist"]["items"][index];
+  auto defaults=playlist.value("defaults",Json::object());
+  const auto& item = items[index];
   selected_ = Occurrence{uuid(), item, resolve_display(state_["settings"], defaults, item), index, generation_, "loading", "", false,
-    defaults,state_["context"].get<std::string>(),state_["playlist"].value("title",""),state_["playlist"].value("curator",""),
-    state_["playlist"],state_.value("playlistUrl", ""),cast_id_};
-  selected_->playlist_digest = playlist_identity_.digest;
-  selected_->playlist_bytes = playlist_identity_.bytes;
+    defaults,state_["context"].get<std::string>(),playlist.value("title",""),playlist.value("curator",""),
+    document,state_.value("playlistUrl", ""),cast_id_};
   // Only the device-wide permission holds a work. An authored
   // `display.autoplay: false` is read nowhere on purpose: the FF1 always
   // plays, and no controller can release a per-work hold (ff-player 3.1.0).
@@ -378,23 +442,25 @@ bool Playback::showing(int index) const {
 // differently.
 bool Playback::adopt_presented() {
   if (state_["playlist"].is_null() || state_["stopped"] == true || state_["sleeping"] == true || thermal_hold_) return false;
-  const auto& items = state_["playlist"]["items"];
+  const auto document = documents_.of(state_["playlist"]);
+  require(static_cast<bool>(document), "storage_corrupt", "The current playlist is not held");
+  const auto& playlist = document->json;
+  const auto& items = playlist["items"];
   const int index = state_["index"].get<int>();
   if (!showing(index) || index >= static_cast<int>(items.size())) return false;
   const auto& item = items[index];
   // The whole item must match: a renderer is built from more than its source
   // (loop, autoplay, manifest), and only an identical item is surely the same.
   if (item != selected_->item) return false;
-  if (!allowed(item, state_) || held_slot_blocked(state_["playlist"], index, state_)) return false;
+  if (!allowed(item, state_) || held_slot_blocked(playlist, index, state_)) return false;
   // eos_pending_ is kept: a kept renderer that already ended must still advance.
   exhausted_items_.clear(); clear_recovery(); presentation_failure_ = nullptr;
   auto& kept = *selected_;
   kept.item = item; kept.generation = generation_; kept.cast_id = cast_id_;
-  kept.defaults = state_["playlist"].value("defaults", Json::object());
+  kept.defaults = playlist.value("defaults", Json::object());
   kept.context = state_["context"].get<std::string>();
-  kept.playlist_title = state_["playlist"].value("title", ""); kept.curator = state_["playlist"].value("curator", "");
-  kept.playlist = state_["playlist"]; kept.playlist_url = state_.value("playlistUrl", "");
-  kept.playlist_digest = playlist_identity_.digest; kept.playlist_bytes = playlist_identity_.bytes;
+  kept.playlist_title = playlist.value("title", ""); kept.curator = playlist.value("curator", "");
+  kept.document = document; kept.playlist_url = state_.value("playlistUrl", "");
   kept.adjustment = Json::object();
   refresh_display(kept);
   presented_ = selected_;
@@ -415,14 +481,16 @@ void Playback::replace(Json& next, const Json& p) {
   fields(p, {"playlist", "index", "context", "playlistUrl", "boot", "onlyIfNoPlaylist", "activationTimes"});
   for(auto key:{"boot","onlyIfNoPlaylist"})if(p.contains(key))boolean(p,key);
   require(p.contains("playlist"), "invalid_params", "Missing playlist");
-  validate_playlist(p["playlist"]);
+  validate_cast(p["playlist"]);
   optional_text(p,"playlistUrl",16384);
   next["cohortPlan"] = nullptr;
-  next["playlist"] = p["playlist"];
+  // One document, shared: a reference when the caller passed one, and
+  // interned here when it passed the document itself.
+  next["playlist"] = Documents::is_reference(p["playlist"]) ? p["playlist"] : documents_.intern(p["playlist"]);
   next["context"] = p.value("context", "curated");
   require(next["context"] == "curated" || next["context"] == "personal", "invalid_params", "Invalid content context");
-  const auto& items = next["playlist"]["items"];
-  if(p.contains("index")) require(p["index"].is_number_integer() && p["index"] >= 0 && p["index"] <= 4096, "invalid_params", "Invalid playlist index");
+  const auto& items = doc(next["playlist"])["items"];
+  if(p.contains("index")) require(p["index"].is_number_integer() && p["index"] >= 0 && p["index"] <= max_playlist_items, "invalid_params", "Invalid playlist index");
   int index = p.value("index", 0);
   require(index >= 0 && (items.empty() ? index == 0 : index < static_cast<int>(items.size())), "invalid_params", "Index out of bounds");
   bool any = items.empty();
@@ -433,7 +501,7 @@ void Playback::replace(Json& next, const Json& p) {
   }
   next["index"] = index;
   next["playlistUrl"] = p.value("playlistUrl", "");
-  if(p.value("boot",false)){auto boot=p;boot.erase("boot");boot.erase("onlyIfNoPlaylist");next["boot"]=boot;}
+  if(p.value("boot",false)){auto boot=p;boot.erase("boot");boot.erase("onlyIfNoPlaylist");boot["playlist"]=next["playlist"];next["boot"]=boot;}
   next["stopped"] = items.empty(); next["paused"] = false; next["schedule"] = nullptr;
   next["scheduleOutcome"] = nullptr;
   next["pendingUpdate"] = nullptr; next["updateOutcome"] = nullptr;
@@ -451,14 +519,18 @@ int Playback::prepare_replace(Json& next,const Json& p){
     // before controld performs a network fetch that can race a newer cast.
     // A stopped playlist is retained but plays nothing, so the fallback may
     // replace it (ff-player cleared the cast on Disconnect).
-    if(p.value("onlyIfNoPlaylist",false)&&!state_["playlist"].is_null()&&!state_["playlist"]["items"].empty()&&state_["stopped"]==false)
+    if(p.value("onlyIfNoPlaylist",false)&&!state_["playlist"].is_null()&&!doc(state_["playlist"])["items"].empty()&&state_["stopped"]==false)
       return 0;
     bool reselection = true;
     if(p.contains("activationTimes")){
-      Json plan={{"playlist",p["playlist"]},{"context",p.value("context","curated")},{"playlistUrl",p.value("playlistUrl","")},{"activationTimes",p["activationTimes"]},{"started",true}};
-      validate_plan(plan);Json active;
+      // replace() above interned the whole document; the plan and the boot
+      // entry below share it.
+      const Json whole=next["playlist"];
+      const auto& source=doc(whole);
+      Json plan={{"playlist",whole},{"context",p.value("context","curated")},{"playlistUrl",p.value("playlistUrl","")},{"activationTimes",p["activationTimes"]},{"started",true}};
+      validate_plan(plan,source);Json active;
       auto wall=clock_started_?wall_now_:std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-      auto list=cohort(plan,wall,active);plan["activeAt"]=active;
+      auto list=cohort(plan,source,wall,active);plan["activeAt"]=active;
       if(list["items"].empty()){
         next=state_;reselection=false;
         // Keep the current artwork until activation, but retire superseded
@@ -470,13 +542,13 @@ int Playback::prepare_replace(Json& next,const Json& p){
         // Preserve an eligible requested occurrence after cohort filtering.
         // A future start item cannot bypass its displayAt boundary.
         if(p.contains("index")) {
-          const auto& requested=p["playlist"]["items"][p["index"].get<size_t>()];
+          const auto& requested=source["items"][p["index"].get<size_t>()];
           for(size_t i=0;i<list["items"].size();++i)if(list["items"][i]==requested){index=i;break;}
         }
         replace(next,{{"playlist",list},{"index",index},{"context",plan["context"]},{"playlistUrl",plan["playlistUrl"]}});
       }
       next["cohortPlan"]=plan;
-      if(p.value("boot",false)) { next["boot"]={{"playlist",p["playlist"]},{"context",plan["context"]},{"activationTimes",plan["activationTimes"]},{"playlistUrl",plan["playlistUrl"]}}; if(p.contains("index"))next["boot"]["index"]=p["index"]; }
+      if(p.value("boot",false)) { next["boot"]={{"playlist",whole},{"context",plan["context"]},{"activationTimes",plan["activationTimes"]},{"playlistUrl",plan["playlistUrl"]}}; if(p.contains("index"))next["boot"]["index"]=p["index"]; }
     }
  return reselection?2:1;
 }
@@ -530,7 +602,8 @@ void Playback::import_legacy(const Json& records) {
   }
   if (!cast_imported && !state_["boot"].is_null()) {
     try {
-      command("playback.replace", state_["boot"]);
+      // The saved entry holds a reference, which command() refuses.
+      dispatch("playback.replace", state_["boot"]);
     } catch (const std::exception& error) {
       std::cerr << "Legacy boot playback not started: " << error.what() << '\n';
     }
@@ -582,7 +655,7 @@ void Playback::import_legacy_cast(const Json& cast) {
     if (cast.value("shuffle", false)) {
       auto next = state_;
       next["shuffle"] = true;
-      if (!order.is_null() && order.size() == next["playlist"]["items"].size()) next["order"] = order;
+      if (!order.is_null() && order.size() == doc(next["playlist"])["items"].size()) next["order"] = order;
       persist(std::move(next));
     }
     if (cast.value("isPaused", false)) command("playback.pause", {{"paused", true}});
@@ -601,7 +674,7 @@ void Playback::system_boot(const std::string& id){
     auto params=state_["boot"];params.erase("clear");params.erase("id");params.erase("atMs");
     // Older refreshes could leave the saved index beyond the new playlist.
     const bool stale_index = params.contains("index") && params["index"] > 0 &&
-                             params["index"] >= params["playlist"]["items"].size();
+                             params["index"] >= doc(params["playlist"])["items"].size();
     if (stale_index) params["index"] = 0;
     try{action=prepare_replace(next,params);}
     catch(const Error& error){
@@ -622,8 +695,19 @@ void Playback::system_boot(const std::string& id){
   if(action){++generation_;if(!same_hold)cast_id_=uuid();if(action==2)select();}
 }
 
-Json Playback::command(std::string_view method, const Json& p) {
+Json Playback::command(std::string_view method, const Json& p, bool admitted) {
   require(p.is_object(), "invalid_params", "params must be an object");
+  // A reference names a document this runtime already holds. Only internal
+  // callers (a saved boot or schedule entry, through dispatch()) and the
+  // protocol layer after admit() may pass one. To any other caller it is what
+  // it always was: an object without items.
+  require(admitted || !p.contains("playlist") || !Documents::is_reference(p["playlist"]), "playlist_invalid", "Playlist must contain items");
+  // Superseded documents go once the operation is over, whether it succeeded
+  // or threw: a caller that asks for one afterwards must not be served it.
+  struct Sweep { Playback& self; ~Sweep() { self.admitted_valid_.clear(); self.sweep_documents(); } } sweep{*this};
+  return dispatch(method, p);
+}
+Json Playback::dispatch(std::string_view method, const Json& p) {
   // On the socket Protocol answers these itself, in the connection's form
   // (protocol version 1 or 2). This path serves in-process callers only.
   if (method == "state.get" || method == "health.get") { fields(p, {}); return snapshot(); }
@@ -677,23 +761,32 @@ Json Playback::command(std::string_view method, const Json& p) {
     require(timed || (!state_["playlist"].is_null() && state_["stopped"] == false),
             "stale_generation", "Timed source no longer owns playback");
     const auto& previous = timed ? state_["cohortPlan"] : state_;
-    Json plan = {{"playlist", previous["playlist"]}, {"context", previous["context"]},
+    Json plan = {{"playlist", nullptr}, {"context", previous["context"]},
                  {"playlistUrl", previous["playlistUrl"]}, {"started", true}};
     require(p.contains("items"),"invalid_params","Missing items");
-    if (plan["playlist"]["items"] != p["items"]) {
-      plan["playlist"].erase("signature");
-      plan["playlist"].erase("signatures");
-    }
+    // The refreshed document: the previous one with the new items. Built
+    // member by member, so the old item list is never copied.
+    const auto& before = doc(previous["playlist"]);
+    const bool items_changed = before["items"] != p["items"];
+    Json refreshed = Json::object();
+    for (auto it = before.begin(); it != before.end(); ++it)
+      if (it.key() != "items" && !(items_changed && (it.key() == "signature" || it.key() == "signatures")))
+        refreshed[it.key()] = it.value();
     if (p.contains("retireBlockedCurrent")) boolean(p,"retireBlockedCurrent");
     require(previous["context"]!="curated" || p.value("context","curated")!="personal",
             "invalid_params","Refresh cannot reclassify curated playback as personal");
-    plan["playlist"]["items"]=p["items"];plan["activationTimes"]=p["activationTimes"];
-    plan["context"]=p.value("context",plan["context"].get<std::string>());validate_plan(plan);validate_playlist(plan["playlist"]);
-    Json active;auto list=cohort(plan,clock_started_?wall_now_:wall_ms(),active);plan["activeAt"]=active;
+    refreshed["items"]=p["items"];plan["activationTimes"]=p["activationTimes"];
+    plan["context"]=p.value("context",plan["context"].get<std::string>());
+    plan["playlist"]=Json::object();validate_plan(plan,refreshed);validate_playlist(refreshed);
+    // Interned once it is valid; the plan, and anything compared with it,
+    // holds the reference.
+    plan["playlist"]=documents_.intern(std::move(refreshed));
+    const auto& planned=doc(plan["playlist"]);
+    Json active;auto list=cohort(plan,planned,clock_started_?wall_now_:wall_ms(),active);plan["activeAt"]=active;
     if(list["items"].empty()){
       plan["started"] = false;
       auto next=state_;
-      const auto& items = plan["playlist"]["items"];
+      const auto& items = planned["items"];
       auto policy = state_;
       policy["context"] = plan["context"];
       const bool retain_frame = presented_ && presented_->cast_id == cast_id_;
@@ -713,7 +806,7 @@ Json Playback::command(std::string_view method, const Json& p) {
       } else if (restore_frame) {
         // A refresh can arrive after the next slot starts loading but before it
         // reaches the screen. Only the frame already on screen may finish.
-        next["playlist"] = presented_->playlist;
+        next["playlist"] = documents_.intern(presented_->document);
         next["context"] = presented_->context;
         next["playlistUrl"] = presented_->playlist_url;
         update_order(next, presented_->index);
@@ -838,15 +931,15 @@ Json Playback::command(std::string_view method, const Json& p) {
   }
   else if (method == "playback.select") {
     fields(p, {"index"}); require(!next["playlist"].is_null() && p.contains("index") && p["index"].is_number_integer(), "invalid_params", "Missing playlist or index");
-    require(p["index"] >= 0 && p["index"] <= 4096, "invalid_params", "Invalid playlist index");
+    require(p["index"] >= 0 && p["index"] <= max_playlist_items, "invalid_params", "Invalid playlist index");
     int index = p["index"].get<int>();
-    require(index >= 0 && index < static_cast<int>(next["playlist"]["items"].size()), "invalid_params", "Index out of bounds");
+    require(index >= 0 && index < static_cast<int>(doc(next["playlist"])["items"].size()), "invalid_params", "Index out of bounds");
     if (waiting_for_refresh_activation() && index != next["index"]) {
       require(apply_pending_update(index), "invalid_params", "Selected work is outside the eligible cohort");
       return {{"outcome",selected_ ? "accepted" : "applied"},{"generation",generation_},{"revision",revision_},
               {"occurrence",selected_ ? Json(selected_->id) : Json(nullptr)}};
     }
-    require(allowed(next["playlist"]["items"][index], next) && !held_slot_blocked(next["playlist"], index, next),
+    require(allowed(doc(next["playlist"])["items"][index], next) && !held_slot_blocked(doc(next["playlist"]), index, next),
             "content_blocked", "Selected work is blocked");
     // Jumping to the work already on screen starts its slot again and leaves
     // the renderer alone, as the 3.1.0 timeline did.
@@ -862,8 +955,8 @@ Json Playback::command(std::string_view method, const Json& p) {
     if (p.contains("loop")) { require(p["loop"] == "none" || p["loop"] == "playlist" || p["loop"] == "one", "invalid_params", "Invalid loop mode"); next["loop"] = p["loop"]; }
     if (p.contains("shuffle")) {
       next["shuffle"] = boolean(p, "shuffle");
-      require(!next["playlist"].is_null() && !next["playlist"]["items"].empty(), "invalid_params", "No playlist to shuffle");
-      std::vector<int> order(next["playlist"]["items"].size());
+      require(!next["playlist"].is_null() && !doc(next["playlist"])["items"].empty(), "invalid_params", "No playlist to shuffle");
+      std::vector<int> order(doc(next["playlist"])["items"].size());
       std::iota(order.begin(),order.end(),0);
       if (next["shuffle"] == true) {
         // Anchor the current slot, not its URL: adjacent equal-URL works are
@@ -881,18 +974,18 @@ Json Playback::command(std::string_view method, const Json& p) {
     require(p.contains("version")&&p["version"].is_number_integer()&&p["version"] == 1, "invalid_params", "Unsupported content policy version");
     next["policy"] = {{"version", 1}, {"showMatureContent", boolean(p, "showMatureContent")}, {"strictPersonal", boolean(p, "strictPersonal")}, {"blockUnratedCurated", boolean(p, "blockUnratedCurated")}};
     reselection = !selected_ || !allowed(selected_->item, next) ||
-                  (selected_->cast_id == cast_id_ && held_slot_blocked(selected_->playlist, selected_->index, next));
+                  (selected_->cast_id == cast_id_ && held_slot_blocked(selected_->playlist(), selected_->index, next));
   } else if (method == "schedule.set" || method == "boot.set") {
     fields(p, {"playlist", "context", "atMs", "clear", "index", "playlistUrl", "activationTimes"});
     auto key = method == "boot.set" ? "boot" : "schedule";
     if (p.value("clear", false)) next[key] = nullptr;
     else {
-      require(p.contains("playlist"), "invalid_params", "Missing playlist"); validate_playlist(p["playlist"]);
+      require(p.contains("playlist"), "invalid_params", "Missing playlist"); validate_cast(p["playlist"]);
       require(p.value("context","curated")=="curated"||p.value("context","curated")=="personal","invalid_params","Invalid content context");
       if (method == "schedule.set") require(p.contains("atMs") && p["atMs"].is_number_integer() && p["atMs"].get<int64_t>() > 0, "invalid_params", "Invalid schedule timestamp");
       optional_text(p,"playlistUrl",16384);
-      if(p.contains("index"))require(p["index"].is_number_integer()&&p["index"]>=0&&(p["playlist"]["items"].empty()?p["index"]==0:p["index"]<p["playlist"]["items"].size()),"invalid_params","Invalid scheduled index");
-      if(p.contains("activationTimes")){auto plan=p;plan.erase("atMs");plan.erase("clear");plan.erase("index");validate_plan(plan);}
+      if(p.contains("index"))require(p["index"].is_number_integer()&&p["index"]>=0&&(doc(p["playlist"])["items"].empty()?p["index"]==0:p["index"]<doc(p["playlist"])["items"].size()),"invalid_params","Invalid scheduled index");
+      if(p.contains("activationTimes")){Json plan=Json::object();for(auto it=p.begin();it!=p.end();++it)if(it.key()!="atMs"&&it.key()!="clear"&&it.key()!="index"&&it.key()!="playlist")plan[it.key()]=it.value();plan["playlist"]=Json::object();validate_plan(plan,doc(p["playlist"]));}
       next[key] = p;
       if(method=="schedule.set")next[key]["id"]=uuid();
     }
@@ -906,7 +999,7 @@ Json Playback::command(std::string_view method, const Json& p) {
     // not borrow the incoming cast's potentially more permissive context.
     auto presented_policy=state_;presented_policy["context"]=presented_->context;
     if(!allowed(presented_->item,presented_policy) ||
-       (presented_->cast_id == cast_id_ && held_slot_blocked(presented_->playlist, presented_->index, state_))){release_input();presented_.reset();}
+       (presented_->cast_id == cast_id_ && held_slot_blocked(presented_->playlist(), presented_->index, state_))){release_input();presented_.reset();}
   }
   if (method == "playback.pause") {
     if (selected_) selected_->autoplay_hold = false;
@@ -963,18 +1056,19 @@ Json Playback::snapshot(bool references) const {
   if (!selected_ && !presented_ && state_.contains("cohortPlan") && !state_["cohortPlan"].is_null()) {
     const auto& plan = state_["cohortPlan"];
     waiting_source = {{"playlistUrl",plan["playlistUrl"]},{"context",plan["context"]}};
-    if (references) waiting_source["playlistRef"] = playlist_reference(plan["playlist"], plan_identity_.digest, plan_identity_.bytes);
-    else waiting_source["playlist"] = plan["playlist"];
+    if (references) waiting_source["playlistRef"] = playlist_reference(documents_.of(plan["playlist"]));
+    else waiting_source["playlist"] = doc(plan["playlist"]);
   }
   // The documents are added last, in one form or the other, so the reference
   // form never copies a document only to discard it.
   const auto& stored_schedule = state_["schedule"];
   Json schedule = nullptr;
-  if (references && stored_schedule.is_object() && stored_schedule.contains("playlist")) {
+  if (stored_schedule.is_object() && stored_schedule.contains("playlist")) {
     schedule = Json::object();
     for (auto it = stored_schedule.begin(); it != stored_schedule.end(); ++it)
       if (it.key() != "playlist") schedule[it.key()] = it.value();
-    schedule["playlistRef"] = playlist_reference(stored_schedule["playlist"], schedule_identity_.digest, schedule_identity_.bytes);
+    if (references) schedule["playlistRef"] = playlist_reference(documents_.of(stored_schedule["playlist"]));
+    else schedule["playlist"] = doc(stored_schedule["playlist"]);
   } else {
     schedule = stored_schedule;
   }
@@ -1001,15 +1095,14 @@ Json Playback::snapshot(bool references) const {
           {"context", state_["context"]}, {"overlay", overlay()}, {"online", online_}, {"connectivityKnown",connectivity_known_}, {"media",media_status_}, {"mediaPaused",media_paused()},
           {"schedule",std::move(schedule)},{"scheduleOutcome",state_.value("scheduleOutcome",Json(nullptr))},
           {"pendingUpdate",state_.value("pendingUpdate",Json(nullptr)).is_null()?Json(nullptr):Json{
-            {"id",state_["pendingUpdate"]["id"]},{"itemCount",state_["pendingUpdate"]["playlist"]["items"].size()}}},
+            {"id",state_["pendingUpdate"]["id"]},{"itemCount",doc(state_["pendingUpdate"]["playlist"])["items"].size()}}},
           {"updateOutcome",state_.value("updateOutcome",Json(nullptr))}};
   if (references) {
-    snapshot["playlistRef"] = playlist_reference(state_["playlist"], playlist_identity_.digest, playlist_identity_.bytes);
-    snapshot["presentedPlaylistRef"] = presented_
-        ? playlist_reference(presented_->playlist, presented_->playlist_digest, presented_->playlist_bytes) : Json(nullptr);
+    snapshot["playlistRef"] = playlist_reference(documents_.of(state_["playlist"]));
+    snapshot["presentedPlaylistRef"] = presented_ ? playlist_reference(presented_->document) : Json(nullptr);
   } else {
-    snapshot["playlist"] = state_["playlist"];
-    snapshot["presentedPlaylist"] = presented_ ? presented_->playlist : Json(nullptr);
+    snapshot["playlist"] = doc(state_["playlist"]);
+    snapshot["presentedPlaylist"] = presented_ ? presented_->playlist() : Json(nullptr);
   }
   return snapshot;
 }
@@ -1108,7 +1201,7 @@ void Playback::advance(bool skipping_failure, bool source_ended) {
   // be a work the refreshed source has scheduled for later.
   if (!selected_ || state_["paused"] == true) return;
   if(apply_pending_update() || waiting_for_refresh_activation())return;
-  auto next = state_; const auto& items = next["playlist"]["items"];
+  auto next = state_; const auto& items = doc(next["playlist"])["items"];
   auto order = next["order"].get<std::vector<int>>();
   if (order.size() != items.size()) { order.resize(items.size()); std::iota(order.begin(), order.end(), 0); }
   if (state_["shuffle"] == false) std::iota(order.begin(), order.end(), 0);
@@ -1165,6 +1258,7 @@ void Playback::execute_schedule(int64_t wall_time_ms){
 }
 void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
   wall_now_=wall_time_ms;
+  sweep_documents();
   if (!clock_started_) { selected_at_ = presented_at_ = pause_at_ = started_at_ = monotonic_ms; clock_started_ = true; }
   now_ = monotonic_ms;
   // controld normally reports connectivity within seconds of start. If it
@@ -1195,8 +1289,10 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
   if(now_<storage_retry_at_)return;
   try {
     if(state_.contains("cohortPlan")&&!state_["cohortPlan"].is_null()){
-      auto plan=state_["cohortPlan"];Json active;auto list=cohort(plan,wall_time_ms,active);
-      if(active!=plan["activeAt"]){
+      // Checked every tick, so only the activation time is computed here; the
+      // cohort's item list is built when the boundary is actually crossed.
+      if(active_cohort(state_["cohortPlan"],wall_time_ms)!=state_["cohortPlan"].value("activeAt",Json(nullptr))){
+        auto plan=state_["cohortPlan"];Json active;auto list=cohort(plan,doc(plan["playlist"]),wall_time_ms,active);
         auto next=state_;plan["activeAt"]=active;
         Json outcome={{"id",uuid()},{"atMs",active.is_null()?Json(0):active},{"executedAtMs",wall_time_ms},{"instance",instance_},{"generation",generation_+1},{"outcome","applied"}};
         bool applied=false;

@@ -4,6 +4,7 @@
 #include "ff/sha256.hpp"
 #include <filesystem>
 #include <iostream>
+#include <sqlite3.h>
 #include <vector>
 
 namespace {
@@ -125,9 +126,9 @@ int main() {
       auto refreshed = second; refreshed["items"] = ff::Json::array({item("x"), item("y"), item("z")});
       p.command("playback.update", {{"items", refreshed["items"]}});
       auto after_refresh = query(wire, v2, "state.get")["result"];
-      check(after_refresh["playlistRef"]["digest"] == digest(p.state()["playlist"]) &&
+      check(after_refresh["playlistRef"]["digest"] == digest(p.document(p.state()["playlist"])) &&
                 after_refresh["playlistRef"]["itemCount"] == 3 &&
-                after_refresh["presentedPlaylistRef"]["digest"] == digest(p.visible()->playlist),
+                after_refresh["presentedPlaylistRef"]["digest"] == digest(p.visible()->playlist()),
             "A refresh updates the references to the document now held");
 
       // Events: complete snapshots in the connection's form.
@@ -137,9 +138,9 @@ int main() {
       ff::Connection old_watcher; hello(wire, old_watcher, {1}); query(wire, old_watcher, "state.subscribe");
       p.command("playback.mode", {{"loop", "playlist"}});
       auto event = wire.event(watcher); auto old_event = wire.event(old_watcher);
-      check(event && !carries_documents((*event)["snapshot"]) && (*event)["snapshot"]["playlistRef"]["digest"] == digest(p.state()["playlist"]),
+      check(event && !carries_documents((*event)["snapshot"]) && (*event)["snapshot"]["playlistRef"]["digest"] == digest(p.document(p.state()["playlist"])),
             "A version 2 event carries references");
-      check(old_event && (*old_event)["snapshot"]["playlist"] == p.state()["playlist"], "A version 1 event still carries documents");
+      check(old_event && (*old_event)["snapshot"]["playlist"] == p.document(p.state()["playlist"]), "A version 1 event still carries documents");
 
       // A scheduled cast holds a third document.
       const auto later = playlist("later", {"s"});
@@ -154,9 +155,9 @@ int main() {
       // Restart: identities are rebuilt from the stored state, unchanged.
       ff::Store store(path); ff::Playback p(store); p.tick(1000, 1000);
       ff::Protocol wire(p); ff::Connection c; auto restarted = hello(wire, c, {2, 1})["result"]["snapshot"];
-      check(restarted["playlistRef"]["digest"] == digest(p.state()["playlist"]) && restarted["playlistRef"]["itemCount"] == 3,
+      check(restarted["playlistRef"]["digest"] == digest(p.document(p.state()["playlist"])) && restarted["playlistRef"]["itemCount"] == 3,
             "A restart reports the same digest for the same document");
-      check(query(wire, c, "playlist.get", {{"digest", restarted["playlistRef"]["digest"]}})["result"]["playlist"] == p.state()["playlist"],
+      check(query(wire, c, "playlist.get", {{"digest", restarted["playlistRef"]["digest"]}})["result"]["playlist"] == p.document(p.state()["playlist"]),
             "A restarted player serves its restored document");
     }
     {
@@ -217,7 +218,7 @@ int main() {
             "Until the boundary both references name the document on screen");
       p.tick(70000, 70000);
       auto applied = query(wire, c, "state.get")["result"];
-      check(applied["playlistRef"]["itemCount"] == 1 && applied["playlistRef"]["digest"] == digest(p.state()["playlist"]),
+      check(applied["playlistRef"]["itemCount"] == 1 && applied["playlistRef"]["digest"] == digest(p.document(p.state()["playlist"])),
             "At the boundary the selected reference names the refreshed document");
       check(applied["presentedPlaylistRef"]["digest"] == digest(original),
             "The outgoing occurrence still names its own document until the new one presents");
@@ -243,6 +244,94 @@ int main() {
       ff::Connection old; hello(wire, old, {1});
       check(query(wire, old, "state.get")["result"]["waitingSource"]["playlist"]["items"][0]["id"] == "later",
             "A version 1 waiting source still carries its document");
+    }
+    {
+      // Documents are held once, outside the state (feral-file#3597, step 3).
+      // A state change shares the document; it never copies or rewrites it.
+      const auto file = (directory / "shared.sqlite").string();
+      const auto list = playlist("shared", {"a", "b", "c"});
+      const auto saved_row = [&] {
+        sqlite3* db = nullptr; sqlite3_open(file.c_str(), &db);
+        sqlite3_stmt* row = nullptr; sqlite3_prepare_v2(db, "SELECT document FROM state WHERE id=1", -1, &row, nullptr);
+        std::string text; if (sqlite3_step(row) == SQLITE_ROW) text = reinterpret_cast<const char*>(sqlite3_column_text(row, 0));
+        sqlite3_finalize(row); sqlite3_close(db); return text;
+      };
+      {
+        ff::Store store(file); ff::Playback p(store); p.tick(1000, 1000);
+        p.command("playback.replace", {{"playlist", list}, {"boot", true}}); present(p);
+        check(ff::Documents::is_reference(p.state()["playlist"]) && p.state()["boot"]["playlist"] == p.state()["playlist"],
+              "The state and the boot entry hold one reference, not two documents");
+        check(p.document(p.state()["playlist"]) == list, "The reference resolves to the document");
+        const auto held = p.playlist_for(digest(list));
+        check(held && p.desired()->document.get() == held.get() && p.visible()->document.get() == held.get(),
+              "The occurrences share the state's document");
+        p.command("playback.select", {{"index", 2}}); present(p);
+        p.command("playback.pause", {{"paused", true}});
+        check(p.playlist_for(digest(list)).get() == held.get() && p.desired()->document.get() == held.get(),
+              "A state change keeps the same document object");
+        p.command("playback.update", {{"items", list["items"]}});
+        check(p.desired()->document.get() == held.get() && p.visible()->document.get() == held.get() &&
+                  p.playlist_for(digest(list)).get() == held.get(),
+              "An identical refresh keeps the one held document");
+        // The saved layout is unchanged: compact JSON with documents inline,
+        // which a released player reads.
+        const auto row = saved_row();
+        const auto parsed = ff::Json::parse(row);
+        check(parsed.dump() == row, "The saved state is canonical compact JSON");
+        check(parsed["playlist"] == list && parsed["boot"]["playlist"] == list && parsed["index"] == 2 && parsed["paused"] == true,
+              "The saved state carries its documents inline");
+        bool refused = false;
+        try { p.command("playback.replace", {{"playlist", {{"ref", digest(list)}}}}); }
+        catch (const ff::Error& error) { refused = error.code == "playlist_invalid"; }
+        check(refused, "A caller cannot cast a reference in place of a document");
+        const auto other = playlist("other", {"x"});
+        p.command("playback.replace", {{"playlist", other}});
+        check(p.visible() && p.visible()->document.get() == held.get() && p.playlist_for(digest(list)),
+              "The work still on screen keeps its document after a new cast");
+        check(ff::Json::parse(saved_row())["boot"]["playlist"] == list, "The boot entry keeps its own document across a cast");
+      }
+      {
+        // A state saved by a released player (documents inline) loads as is.
+        ff::Store store(file); ff::Playback p(store); p.tick(1000, 1000);
+        check(ff::Documents::is_reference(p.state()["playlist"]) && p.document(p.state()["playlist"])["id"] == "other" &&
+                  p.document(p.state()["boot"]["playlist"]) == list,
+              "A saved state's documents are interned on load");
+        check(p.desired() && p.desired()->document.get() == p.playlist_for(p.desired()->document->digest).get(),
+              "A restored occurrence shares the loaded document");
+      }
+    }
+    {
+      // A superseded document is dropped even when two slots shared it: the
+      // boot entry follows the refresh, so nothing names the old one.
+      ff::Store store((directory / "superseded.sqlite").string()); ff::Playback p(store); p.tick(1000, 1000);
+      const auto before = playlist("boot-cast", {"a", "b"});
+      p.command("playback.replace", {{"playlist", before}, {"boot", true}}); present(p);
+      p.command("playback.update", {{"items", {item("a"), item("c")}}});
+      check(p.state()["boot"]["playlist"] == p.state()["playlist"], "The boot entry follows the refresh");
+      p.tick(1100, 1100);
+      check(!p.playlist_for(digest(before)), "A superseded document shared by two slots is dropped");
+    }
+    {
+      // The saved row is the state with every document inline, in every slot
+      // at once: current playlist, boot, schedule, timed plan and a pending
+      // refresh.
+      const auto file = (directory / "slots.sqlite").string();
+      ff::Store store(file); ff::Playback p(store); p.tick(1000, 1000);
+      p.command("playback.replace", {{"playlist", playlist("timed", {"a", "b"})}, {"activationTimes", {nullptr, 900}}, {"boot", true}}); present(p);
+      p.command("schedule.set", {{"playlist", playlist("later", {"s"})}, {"atMs", 9000000}});
+      p.command("playback.update", {{"items", {item("n")}}, {"activationTimes", {nullptr}}});
+      ff::Json inline_state = p.state();
+      size_t documents = 0;
+      const auto inline_slot = [&](ff::Json& slot) { if (ff::Documents::is_reference(slot)) { slot = p.document(slot); ++documents; } };
+      inline_slot(inline_state["playlist"]);
+      for (auto key : {"cohortPlan", "pendingUpdate", "boot", "schedule"})
+        if (inline_state[key].is_object() && inline_state[key].contains("playlist")) inline_slot(inline_state[key]["playlist"]);
+      sqlite3* db = nullptr; sqlite3_open(file.c_str(), &db);
+      sqlite3_stmt* row = nullptr; sqlite3_prepare_v2(db, "SELECT document FROM state WHERE id=1", -1, &row, nullptr);
+      std::string saved; if (sqlite3_step(row) == SQLITE_ROW) saved = reinterpret_cast<const char*>(sqlite3_column_text(row, 0));
+      sqlite3_finalize(row); sqlite3_close(db);
+      check(documents >= 4, "The state holds documents in at least four slots");
+      check(saved == inline_state.dump(), "The saved row equals the state serialized with every document inline");
     }
     std::filesystem::remove_all(directory);
     std::cout << "playlist reference checks: " << checks << "\n";
