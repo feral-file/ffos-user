@@ -103,6 +103,16 @@ type PlayerStatus struct {
 	// `suspect`, or `unknown`). Set only from the item-health source wired by
 	// main; omitted when none is wired or the lookup fails.
 	MediaHealth []mediahealth.ItemHealth `json:"mediaHealth,omitempty"`
+
+	// PlaylistSummary, CurrentItem and CurrentItemHealth are controld-owned
+	// (set by Summarize, whatever the reply carried is dropped) and appear in
+	// BOTH status forms (feral-file/feral-file#3597, step 2): released apps
+	// ignore them, and the summary form (SummaryForm) is this body without
+	// Items, MediaHealth and Playlist. PlaylistSummary has no omitempty on
+	// purpose: `null` is the documented "nothing is playing".
+	PlaylistSummary   *PlaylistSummary          `json:"playlistSummary"`
+	CurrentItem       *dp1playlist.PlaylistItem `json:"currentItem,omitempty"`
+	CurrentItemHealth *mediahealth.ItemHealth   `json:"currentItemHealth,omitempty"`
 }
 
 // PlayerDeviceSettings is PlayerStatus.DeviceSettings' shape: a mix of
@@ -363,6 +373,11 @@ type poller struct {
 	// current device-level series-playback override. Same single-writer
 	// contract as overlaySource.
 	seriesPlaybackSource func() *dp1.SeriesPlaybackMode
+
+	// healthRevision backs PlaylistSummary.HealthRevision: observed once per
+	// round on the poll goroutine, read by the command router through
+	// HealthRevision. It has its own lock.
+	healthRevision healthRevision
 }
 
 func NewPoller(
@@ -390,9 +405,10 @@ func NewPoller(
 	}
 }
 
-// computeStatusHash computes a fast MD5 hash of the status data for comparison
+// computeStatusHash computes a fast MD5 hash of the status data for comparison.
+// It hashes hashView(data), not the payload itself: see hashView.
 func (s *poller) computeStatusHash(data interface{}) (string, error) {
-	jsonData, err := json.Marshal(data)
+	jsonData, err := json.Marshal(hashView(data))
 	if err != nil {
 		return "", err
 	}
@@ -597,10 +613,33 @@ func (s *poller) pollPlayerStatus(ctx context.Context) {
 	s.annotateOverlay(playerStatus)
 	s.annotateMediaHealth(playerStatus)
 	s.annotateSeriesPlayback(playerStatus)
+	// After annotateMediaHealth (it reads the health) and before
+	// lightweightPlayerStatus (the digest covers the real sources).
+	s.annotatePlaylistSummary(playerStatus)
 
 	lightweightPlayerStatus := s.lightweightPlayerStatus(playerStatus)
 
+	// Always the full form. Which form each controller's sealed copy carries
+	// (its opt-in, or a full body too large for its carrier) is decided per
+	// copy in controlgate; plaintext copies carry this body as is
+	// (statusform, spec §9.1).
 	s.sendNotification(ctx, relayer.NOTIFICATION_TYPE_PLAYER_STATUS, lightweightPlayerStatus)
+}
+
+// annotatePlaylistSummary fills the members both status forms carry
+// (Summarize) and advances the page revision from this round's list (every
+// member of every item) and health.
+func (s *poller) annotatePlaylistSummary(playerStatus *PlayerStatus) {
+	if playerStatus.Items == nil {
+		Summarize(playerStatus, nil, s.healthRevision.current())
+		return
+	}
+	revision := s.healthRevision.observe(*playerStatus.Items, playerStatus.MediaHealth)
+	var current *mediahealth.ItemHealth
+	if i := playerStatus.Index; i != nil && *i >= 0 && *i < len(playerStatus.MediaHealth) {
+		current = &playerStatus.MediaHealth[*i]
+	}
+	Summarize(playerStatus, current, revision)
 }
 
 // annotateSignatureStatus fills PlayerStatus.SignatureStatus from the
@@ -919,4 +958,32 @@ func ddcStatusNoDisplay() *ddc.DdcPanelStatus {
 
 func ddcStatusUnsupported() *ddc.DdcPanelStatus {
 	return &ddc.DdcPanelStatus{Errors: map[string]string{"panel": "display does not support DDC/CI"}}
+}
+
+// hashView is what the send-on-change hash compares for one notification
+// payload. A player status leaves out runtime.media, which the payload still
+// carries.
+//
+// Why (feral-file#3597 part E): the native host's media block holds sample
+// times and frame counters, so it differs on every 5 s poll and defeated the
+// hash, turning a send-on-change push into one full status (every item) per
+// poll. Each push occupies the relay v2 per-peer send slot that a command
+// reply also needs, which is what delayed the phone's replies. No controller
+// reads runtime (ff-app, ff-cli and the Play SDK ignore it), so a status
+// whose only change is media need not go out; the next real change carries
+// the current media with it. Anything that must still reach a controller on
+// its own must not live in runtime.media.
+//
+// LOCKSTEP: controlgate.RelayV2.Publish's snapshot dedupe compares the same
+// view (controlgate.playerStatusChangeView); change both together.
+func hashView(data interface{}) interface{} {
+	ps, ok := data.(*PlayerStatus)
+	if !ok || ps == nil || ps.Runtime == nil || ps.Runtime.Media == nil {
+		return data
+	}
+	runtime := *ps.Runtime
+	runtime.Media = nil
+	view := *ps
+	view.Runtime = &runtime
+	return &view
 }

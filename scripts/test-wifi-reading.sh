@@ -37,7 +37,7 @@ cat > "$fake_bin/wpa_cli" <<'EOF'
 #!/usr/bin/env bash
 shift 2 # -i IFACE
 case "$1" in
-  scan) echo FAIL-BUSY ;;
+  scan) echo "${FF_TEST_SCAN_REPLY:-FAIL-BUSY}" ;;
   bss)
     start=${2#RANGE=}; start=${start%-}
     gawk -F'\t' -v s="$start" -v last="$(tail -n 1 "$FF_TEST_BSS" | cut -f 1)" '$1 >= s && n < 2 {
@@ -64,5 +64,14 @@ $expected"
 
 gawk -F'\t' 'BEGIN { OFS = "\t" } { $5 = 120; print }' "$tmp_dir/bss" > "$tmp_dir/bss.stale"
 [ -z "$(scan "$tmp_dir/bss.stale")" ] || fail "a scan that saw nothing new reported cached access points"
+
+# The request the card took is counted apart from what the scan saw.
+taken() {
+  FF_TEST_BSS="$tmp_dir/bss.stale" FF_TEST_SCAN_REPLY="$1" \
+    bash -c 'source "$1"; SUDO=""; IFACE=wlan0; SCAN_TIMEOUT=1; scan_once 1 >/dev/null; scan_once 2 >/dev/null; echo "$SCANS_TAKEN"' _ "$wifi_reading"
+}
+[ "$(taken OK)" = 2 ] || fail "accepted scans were not counted"
+[ "$(taken FAIL-BUSY)" = 2 ] || fail "a scan already running must count as taken"
+[ "$(taken FAIL)" = 0 ] || fail "a refused scan was counted as taken"
 
 echo "test-wifi-reading: OK"

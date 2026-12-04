@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
       auto a = p.desired()->id; check(!p.visible(), "No frame has been presented");
       p.presented(a); check(!p.visible(), "Cannot present before commit");
       p.committed(a);
-      check(!p.overlay().is_null(), "Reconnect advisory stays until a frame is ready");
+      check(p.overlay().is_null(), "Narration that paints nothing never holds the wall");
       p.frame_ready(a);
       check(p.overlay().is_null(), "Offline artwork can reach first presentation");
       auto wifi=ff::Json{{"owner","setup"},{"state","softap_qr"},{"fields",{{"ssid","FF1-test"},{"passive",true}}}};
@@ -113,6 +113,17 @@ int main(int argc, char** argv) {
       ff::Protocol wire(p); ff::Connection c;
       auto hello = wire.receive(c, ff::parse(R"({"v":1,"id":"h","method":"hello","params":{"client":"test","versions":[1]}})"));
       check(hello.contains("result"), "Negotiate");
+      ff::Json clear = {{"v",1},{"id","clear"},{"method","artworkCache.clear"},
+                        {"params",ff::Json::object()},{"instance",p.instance()},
+                        {"generation",p.generation()},{"key","clear-once"},{"deadlineMs",ff::wall_ms()+1000}};
+      check(wire.receive(c, clear)["error"]["code"] == "unsupported", "Core backend has no artwork cache");
+      int clears = 0;
+      wire.set_cache_clear([&] { ++clears; });
+      auto invalid_clear = clear;
+      invalid_clear["params"] = {{"path", "/"}};
+      check(wire.receive(c, invalid_clear)["error"]["code"] == "invalid_params", "Cache clear accepts no arguments");
+      check(wire.receive(c, clear)["result"]["outcome"] == "applied", "Cache clear reports completion");
+      check(wire.receive(c, clear)["result"]["outcome"] == "applied" && clears == 1, "Cache clear retry returns its original receipt");
       for(const auto& fixture:fixtures["requests"]){
         ff::Json request={{"v",1},{"id","fixture"},{"method","state.get"},{"params",ff::Json::object()},
           {"instance",p.instance()},{"generation",p.generation()},{"key",ff::uuid()},{"deadlineMs",ff::wall_ms()+1000}};
@@ -130,6 +141,12 @@ int main(int argc, char** argv) {
       auto reply = wire.receive(c, request); auto id = p.desired()->id;
       check(reply.contains("result"), "Mutation accepted");
       request["id"] = "again"; check(wire.receive(c, request)["result"] == reply["result"] && p.desired()->id == id, "Duplicate returns receipt without replay");
+      // The receipt fingerprint is a digest of the request without id and
+      // deadlineMs (feral-file#3597 step 3): a retry may change both, and any
+      // other difference is still a different operation.
+      request["deadlineMs"] = ff::wall_ms() + 2000; check(wire.receive(c, request)["result"] == reply["result"] && p.desired()->id == id, "Retry with a new deadline returns the receipt");
+      { auto changed = request; changed["params"] = {{"extra", true}}; check(wire.receive(c, changed)["error"]["code"] == "idempotency_conflict", "Changed params under a reused key conflict"); }
+      { auto changed = request; changed["ifRevision"] = p.revision(); check(wire.receive(c, changed)["error"]["code"] == "idempotency_conflict", "An added member under a reused key conflicts"); }
       request["method"] = "playback.stop"; check(wire.receive(c, request)["error"]["code"] == "idempotency_conflict", "Conflicting retry fails");
       request["key"] = "new"; request["generation"] = uint64_t(0); check(wire.receive(c, request)["error"]["code"] == "stale_generation", "Stale operation fails");
       sqlite3* db; sqlite3_open(path.c_str(), &db); sqlite3_exec(db, "BEGIN EXCLUSIVE", nullptr, nullptr, nullptr);
@@ -139,12 +156,13 @@ int main(int argc, char** argv) {
       sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr); sqlite3_close(db);
       auto manual = playlist(); manual["items"][0]["display"] = {{"autoplay",false}};
       p.command("playback.replace",{{"playlist",manual}});
-      check(p.media_paused(),"An autoplay false item remains paused despite periodic controls");
+      check(!p.media_paused(),"An authored autoplay false is ignored: the FF1 always plays");
       p.command("settings.set",{{"volume",0.5}});
       check(p.storage_error().empty(),"Successful durable write clears storage failure");
-      check(p.media_paused(),"Volume does not override autoplay false");
+      p.command("playback.pause",{{"paused",true}});
+      check(p.media_paused(),"A device pause still holds the work");
       p.command("playback.pause",{{"paused",false}});
-      check(!p.media_paused(),"Explicit resume releases the autoplay hold");
+      check(!p.media_paused(),"Explicit resume releases the pause");
       auto active=p.desired()->id;p.committed(active);p.presented(active);
       p.committed(active);
       int input_count=0;p.set_input_handler([&](const ff::Json&){++input_count;});
@@ -154,7 +172,7 @@ int main(int argc, char** argv) {
       fails([&]{p.command("input.dispatch",{{"kind","move"},{"occurrence",active},{"x",10},{"referenceWidth",1920}});},"invalid_params");
       check(input_count==1,"Invalid coordinate units dispatch no input");
       check(p.desired()->stage=="presented","Seek restart does not demote a presented occurrence");
-      auto incoming=playlist();incoming["title"]="Incoming exhibition";
+      auto incoming=playlist();incoming["title"]="Incoming exhibition";incoming["items"][0]["id"]="incoming-work";
       p.command("playback.replace",{{"playlist",incoming}});
       check(p.visible()->playlist_title=="Two occurrences"&&p.desired()->playlist_title=="Incoming exhibition",
         "Outgoing label keeps its exhibition while another playlist loads");

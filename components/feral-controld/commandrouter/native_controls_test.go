@@ -13,6 +13,7 @@ import (
 
 	"github.com/feral-file/ffos-user/components/feral-controld/commandrouter"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
+	"github.com/feral-file/ffos-user/components/feral-controld/control"
 	"github.com/feral-file/ffos-user/components/feral-controld/playerlink"
 )
 
@@ -22,10 +23,14 @@ type controlPlayer struct {
 	snapshotErr error
 	call        func(string, any, *playerlink.Preconditions)
 	calls       int
+	applied     bool
 }
 
 func (p *controlPlayer) Snapshot(context.Context) (playerlink.Snapshot, error) {
 	return p.state, p.snapshotErr
+}
+func (p *controlPlayer) SnapshotWithPlaylists(ctx context.Context) (playerlink.Snapshot, error) {
+	return p.Snapshot(ctx)
 }
 func (p *controlPlayer) Call(_ context.Context, method string, params, result any, expected *playerlink.Preconditions) error {
 	p.calls++
@@ -38,6 +43,9 @@ func (p *controlPlayer) Call(_ context.Context, method string, params, result an
 	occurrence := "showing-one"
 	floor := uint64(7)
 	*result.(*playerlink.Receipt) = playerlink.Receipt{Outcome: "accepted", Generation: 2, Revision: 8, Occurrence: &occurrence, AcceptedCompositionRevision: &floor}
+	if p.applied {
+		*result.(*playerlink.Receipt) = playerlink.Receipt{Outcome: "applied", Generation: 2, Revision: 7}
+	}
 	return nil
 }
 func controlSnapshot() playerlink.Snapshot {
@@ -46,6 +54,47 @@ func controlSnapshot() playerlink.Snapshot {
 	presented := *selected
 	return playerlink.Snapshot{Instance: "host-one", Generation: 2, Revision: 7, Host: "responsive", Selected: selected, Presented: &presented, PresentedPlaylist: json.RawMessage(`{"items":[{"source":"https://example.org/same"}]}`)}
 }
+func TestClearDisplayCacheRequiresOwnerAndAppliedReceipt(t *testing.T) {
+	ts := setup(t)
+	command := commands.Command{Type: commands.CMD_CLEAR_DISPLAY_CACHE}
+	p := &controlPlayer{state: controlSnapshot()}
+	commandrouter.SetNativeControls(ts.handler, p)
+
+	_, err := ts.handler.Process(ts.ctx, command)
+	require.ErrorIs(t, err, commandrouter.ErrPermissionDenied)
+	for _, role := range []control.Role{control.RoleDisplay, control.RoleController} {
+		ctx := control.WithPrincipal(ts.ctx, control.Principal{Role: role})
+		_, err = ts.handler.Process(ctx, command)
+		require.ErrorIs(t, err, commandrouter.ErrPermissionDenied)
+	}
+	require.Zero(t, p.calls)
+
+	owner := control.WithPrincipal(ts.ctx, control.Principal{Role: control.RoleOwner})
+	invalid := command
+	invalid.Arguments = map[string]any{"path": "/"}
+	got, err := ts.handler.Process(owner, invalid)
+	require.NoError(t, err)
+	require.Equal(t, "invalid_params", got.(map[string]any)["message"].(map[string]any)["code"])
+	require.Zero(t, p.calls)
+
+	p.call = func(method string, params any, expected *playerlink.Preconditions) {
+		require.Equal(t, "artworkCache.clear", method)
+		require.Empty(t, params)
+		require.Equal(t, &playerlink.Preconditions{Instance: "host-one", Generation: 2, RequiredCapability: "artworkCache.clear.v1"}, expected)
+	}
+	got, err = ts.handler.Process(owner, command)
+	require.NoError(t, err)
+	require.Equal(t, "outcome_unknown", got.(map[string]any)["message"].(map[string]any)["code"])
+	require.Equal(t, 1, p.calls)
+	p.applied = true
+	ts.mockStatusPoller.EXPECT().ForceRefresh().Times(1)
+	got, err = ts.handler.Process(owner, command)
+	require.NoError(t, err)
+	reply := got.(map[string]any)["message"].(map[string]any)
+	require.Equal(t, true, reply["ok"])
+	require.Equal(t, "applied", reply["outcome"])
+}
+
 func TestNativeControlTranslation(t *testing.T) {
 	cases := []struct {
 		name, method string

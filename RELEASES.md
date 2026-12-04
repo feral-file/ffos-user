@@ -19,6 +19,73 @@ manual component/player package builds, pacman repo push) and may dispatch a
 explicit user confirmation (AGENTS.md "Release guardrail: ISO image builds",
 enforced by `scripts/agent-iso-build-guard.sh`).
 
+Once the update is available on its release channel, follow the
+[post-release device health check](docs/post-release-health-check.md) and record
+the results in the private issue tracker.
+
+## 3.2.1 — full-image Production release request
+
+The Production run of the Staging build below, after `staging` is promoted to
+`release` in both repositories (ffos-user #552, ffos #200). The release
+operator dispatches `feral-file/ffos` workflow `build-image-to-cf.yml` on
+`release`. No agent dispatches it.
+
+| Input | Value |
+| --- | --- |
+| version | 3.2.1, or the version of the last benched Staging image if fixes required a rebuild |
+| environment | Production |
+| ffos_user_ref | the `release` SHA after promotion, recorded here once known (not the `develop` default) |
+| pacman_snapshot | 2026/07/13 |
+| dev_iso | false |
+| update_min_version | false |
+| update_required_version | false |
+| update_recovery_version | false |
+
+- **Why full-image.** The diff against `release` touches both rails:
+  `components/**` (feral-controld, feral-display, feral-watchdog) and
+  `users/feralfile/**` (factory burn-in page and server, `ff1-burnin.sh`,
+  `unit-checks.sh`, `wifi-reading.sh`), paired with the ffos factory boot
+  entry (`ff1-burnin.service`/`.target`, `ff1-boot-options.sh`).
+- **Contents.** Everything merged since `release` `968471ba`
+  (`git log 968471ba..` on `staging`): fast bounded casts, authenticated
+  display cache clearing, player protocol version 2 with playlist references,
+  status summary and `itemIdsDigest`, and the step 3 limits and socket
+  receipts (#519–#525, #527); 3.1.0-player parity for the native display
+  (#534–#537, #541–#545); phone-pointer input (#539, #540); playlists up to
+  10,000 items and 16 MiB with readable version 1 status (#546, #547, #551);
+  the OTA legacy-settings import fix (#528); and the factory test menu and
+  radio checks (#549, #550).
+- **First image with the idle default-playlist fix.** The 3.2.0 Production
+  image was built from `331dcf92`. The #531 fix (`98094dc2`) reached
+  `release` after that run, so 3.2.1 is the first image that carries it.
+- **Update flags.** The Staging builds below ran with the form default
+  `update_min_version: true`. Production keeps all three `false`, as 3.2.0
+  did: raising `min_runtime_version` sends every unclaimed device below 3.2.1
+  through the pre-claim OTA gate at once. Raise one only in a separate,
+  deliberate run.
+- **Before dispatch.** Bench the Staging image with a 3.2.0 → 3.2.1 OTA and a
+  3.1.0 → 3.2.1 OTA, with a cast over 1 MiB saved. `feral-updater.sh` only
+  OTAs to a different version, so a device already on a 3.2.1 Staging image
+  needs a reflash or a new version.
+
+## 3.2.1 — full-image Staging build
+
+Dispatched by the release operator on `feral-file/ffos` `staging`
+(`build-image-to-cf.yml`). The latest run is the candidate.
+
+| Input | Value |
+| --- | --- |
+| version | 3.2.1 |
+| environment | Staging |
+| ffos_user_ref | staging (resolved `87a0b614c693a8529bebac24ff36fa3157648b76`) |
+| pacman_snapshot | 2026/07/13 |
+| dev_iso | false |
+| update_min_version | true |
+| update_required_version | false |
+| update_recovery_version | false |
+
+[Staging build, December 4](https://github.com/feral-file/ffos/actions/runs/47312416665).
+
 ## 3.2.0 — full-image Production release request
 
 The Production run of the release above, after `staging` is promoted to

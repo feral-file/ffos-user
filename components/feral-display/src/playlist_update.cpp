@@ -32,19 +32,24 @@ const Json& refreshed_slot(const Json& old, int index, const Json& items) {
 bool Playback::held_slot_blocked(const Json& playlist, int index, const Json& state) const {
   if (!waiting_for_refresh_activation()) return false;
   const auto& plan = state["cohortPlan"];
-  return !allowed(refreshed_slot(playlist["items"], index, plan["playlist"]["items"]),
+  return !allowed(refreshed_slot(playlist["items"], index, doc(plan["playlist"])["items"]),
                   {{"policy", state["policy"]}, {"context", plan["context"]}});
 }
 
 bool Playback::refresh_blocks(const Occurrence& occurrence, const Json& items, const Json& policy) const {
-  return !allowed(refreshed_slot(occurrence.playlist["items"], occurrence.index, items), policy);
+  return !allowed(refreshed_slot(occurrence.playlist()["items"], occurrence.index, items), policy);
 }
 
-void Playback::refresh_boot(Json& next, const Json& old_playlist, const Json& refreshed,
+// `old_slot` and `refreshed_slot_value` are slot values: a reference or a
+// document. The boot entry takes the refreshed slot as given, so it shares the
+// document with whichever slot the caller stores it in.
+void Playback::refresh_boot(Json& next, const Json& old_slot, const Json& refreshed_slot_value,
                             const std::string& context, const Json& plan) {
   auto& saved = next["boot"];
   if (saved.is_null()) return;
-  const auto& previous = saved["playlist"];
+  const auto& previous = doc(saved["playlist"]);
+  const auto& old_playlist = doc(old_slot);
+  const auto& refreshed = doc(refreshed_slot_value);
   if (previous != old_playlist && (old_playlist.value("id","").empty() ||
       old_playlist["id"] != previous.value("id",""))) return;
   if (saved.contains("index")) {
@@ -53,14 +58,14 @@ void Playback::refresh_boot(Json& next, const Json& old_playlist, const Json& re
     if (mapped < 0) mapped = match_slot(previous["items"], index, refreshed["items"], false);
     saved["index"] = std::max(mapped, 0);
   }
-  saved["playlist"] = refreshed;
+  saved["playlist"] = refreshed_slot_value;
   saved["context"] = context;
   if (plan.is_null()) saved.erase("activationTimes");
   else saved["activationTimes"] = plan["activationTimes"];
 }
 
 void Playback::update_order(Json& next,int index) const {
-  std::vector<int> order(next["playlist"]["items"].size());
+  std::vector<int> order(doc(next["playlist"])["items"].size());
   std::iota(order.begin(),order.end(),0);
   if(next["shuffle"]==true&&!order.empty()){
     std::iter_swap(order.begin(),order.begin()+index);
@@ -78,24 +83,35 @@ Json Playback::update_playlist(const Json& p,const Json& plan) {
   require(timed_owner||!state_["playlist"].is_null(),"invalid_params","No playlist to update");
   require(p.contains("items"),"invalid_params","Missing items");
   if(p.contains("retireBlockedCurrent"))require(p["retireBlockedCurrent"].is_boolean(),"invalid_params","Expected retirement flag");
-  const auto& source=timed_owner?previous_plan["playlist"]:state_["playlist"];
-  auto playlist=source;playlist["items"]=p["items"];
-  validate_playlist(playlist);
+  const auto& source=doc(timed_owner?previous_plan["playlist"]:state_["playlist"]);
+  const Json empty=Json::array();
+  const auto& old_items=state_["playlist"].is_null()?empty:doc(state_["playlist"])["items"];
   const auto& source_context=timed_owner?previous_plan["context"]:state_["context"];
   auto context=p.value("context",source_context.get<std::string>());
+  const bool unchanged=old_items==p["items"]&&state_["context"]==context;
+  // The refreshed document: the source with the new items, and without its
+  // signatures when the items changed. Built member by member, so the old
+  // item list is never copied.
+  const bool unsigned_now=!unchanged || source["items"]!=p["items"];
+  Json refreshed=Json::object();
+  for(auto it=source.begin();it!=source.end();++it)
+    if(it.key()!="items"&&!(unsigned_now&&(it.key()=="signature"||it.key()=="signatures")))refreshed[it.key()]=it.value();
+  refreshed["items"]=p["items"];
+  validate_playlist(refreshed);
   require(context=="curated"||context=="personal","invalid_params","Invalid content context");
   // A source refresh cannot widen a curated cast's trust domain.
   require(source_context!="curated"||context!="personal","invalid_params","Refresh cannot reclassify curated playback as personal");
-  const Json empty=Json::array();
-  const auto& old_items=state_["playlist"].is_null()?empty:state_["playlist"]["items"];
-  const auto& items=playlist["items"];
-  const bool unchanged=old_items==items&&state_["context"]==context;
-  if(!unchanged || source["items"]!=items){playlist.erase("signature");playlist.erase("signatures");}
+  // Held from here on; every slot that takes it shares this one document.
+  // hold() returns the copy already held when the refresh changed nothing,
+  // so the occurrences amended below never keep a second one.
+  const auto document=documents_.hold(make_document(std::move(refreshed)));
+  const Json playlist=documents_.intern(document);
+  const auto& items=document->json["items"];
   auto next=state_;next["context"]=context;
   if(timed_owner)next["playlistUrl"]=previous_plan["playlistUrl"];
  const bool plan_changed=state_.value("cohortPlan",Json(nullptr))!=plan;
  next["cohortPlan"]=plan;
-  const auto& labels = plan.is_null() ? items : plan["playlist"]["items"];
+  const auto& labels = plan.is_null() ? items : doc(plan["playlist"])["items"];
   const bool retire_selected=selected_&&refresh_blocks(*selected_,labels,next);
   // An outgoing occurrence from a different cast keeps its own context and
   // labels; this refresh has no authority to relabel that other document.
@@ -114,7 +130,7 @@ Json Playback::update_playlist(const Json& p,const Json& plan) {
   auto id=uuid();
   next["pendingUpdate"]=nullptr;
   next["updateOutcome"]={{"id",id},{"outcome",defer?"deferred":"applied"},{"contentBlocked",!any}};
-  refresh_boot(next, source,
+  refresh_boot(next, timed_owner?previous_plan["playlist"]:state_["playlist"],
                plan.is_null() ? playlist : plan["playlist"], context, plan);
   if(defer){
     if (!plan.is_null()) next["cohortPlan"]["started"] = false;
@@ -143,9 +159,10 @@ Json Playback::update_playlist(const Json& p,const Json& plan) {
   }
   if(retire_presented||p.value("retireBlockedCurrent",false)){release_input();presented_.reset();}
   auto amend=[&](Occurrence& o){
-    int mapped=match_slot(o.playlist["items"],o.index,items);
+    int mapped=match_slot(o.playlist()["items"],o.index,items);
     if(mapped<0)return;
-    o.index=mapped;o.item=items[mapped];o.playlist=playlist;o.generation=generation_;o.context=context;
+    // The occurrence now shares the refreshed document.
+    o.index=mapped;o.item=items[mapped];o.document=document;o.generation=generation_;o.context=context;
     refresh_display(o);
   };
   if(!defer){
@@ -162,12 +179,12 @@ bool Playback::apply_pending_update(std::optional<int> requested_slot){
   auto next=state_;next["playlist"]=pending["playlist"];next["context"]=pending["context"];
   next["pendingUpdate"]=nullptr;
   next["updateOutcome"]={{"id",pending["id"]},{"outcome","applied"},{"contentBlocked",false}};
-  const auto& items=next["playlist"]["items"];
+  const auto& items=doc(next["playlist"])["items"];
   bool any=items.empty();int index=0;
   if (requested_slot) {
     // Controller indices refer to the visible cast; resolve its slot in the eligible projection.
     const auto& plan = state_["cohortPlan"];
-    const int full_index = match_slot(state_["playlist"]["items"], *requested_slot, plan["playlist"]["items"]);
+    const int full_index = match_slot(doc(state_["playlist"])["items"], *requested_slot, doc(plan["playlist"])["items"]);
     const auto& times = plan["activationTimes"];
     const auto eligible = [&](const Json& time) { return time.is_null() || time == plan["activeAt"]; };
     require(full_index >= 0 && eligible(times[full_index]), "invalid_params", "Selected work is outside the eligible cohort");

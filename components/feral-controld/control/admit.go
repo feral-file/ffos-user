@@ -430,6 +430,14 @@ type Status struct {
 	Profile *Profile `json:"profile,omitempty"`
 	// Transports are the routes this daemon carries envelopes on (§11).
 	Transports []string `json:"transports,omitempty"`
+	// Features are optional request forms this firmware accepts (§11),
+	// Features() on every build that has them. A sender reads them from an
+	// unauthenticated status, so a forged one must only ever cost a verified
+	// refusal and a plain retry (feral-file#3597).
+	Features []string `json:"features,omitempty"`
+	// Limits are the playlist sizes this device accepts (§11). Absent on
+	// older firmware, where a sender applies no local playlist check.
+	Limits *Limits `json:"limits,omitempty"`
 	// LAN is the owner's switch, LANOpen or LANClosed, present only while
 	// the device has an owner (§11). Absent means closed or unknown to a
 	// client.
@@ -442,6 +450,81 @@ const (
 	TransportRelayer = "relayer"
 	TransportRelayV2 = "relayV2"
 )
+
+// FeatureDP1CallGz: displayPlaylist, downloadPlaylist and
+// downloadPlaylistItem accept `dp1_call_gz` (base64 of the gzip of the
+// document) in place of `dp1_call` in a sealed request, and a display grant
+// may send it in the Play shape (§5.7, feral-file#3597).
+const FeatureDP1CallGz = "dp1_call_gz"
+
+// FeaturePlayerStatusSummary: a controller may opt in with `setStatusForm`
+// to the summary form of `player_status` and `checkStatus` (a playlist
+// reference and the current item, no item list), and read the list with
+// `getPlaylistItems` (§9, §11, feral-file#3597 step 2).
+const FeaturePlayerStatusSummary = "player_status_summary"
+
+// Features lists the optional request forms this build accepts, for the §11
+// status block. A fresh slice each call.
+func Features() []string { return []string{FeatureDP1CallGz, FeaturePlayerStatusSummary} }
+
+// DisplayFeatures is the subset of Features a display grant (§5.7) can use,
+// for its getDeviceStatus reply: dp1_call_gz only. A display grant receives
+// no notifications and may not send setStatusForm or getPlaylistItems, so
+// advertising player_status_summary to it would name a form it cannot use.
+// A fresh slice each call.
+func DisplayFeatures() []string { return []string{FeatureDP1CallGz} }
+
+// Limits are the playlist sizes this device accepts, for the §11 status
+// block and a display grant's getDeviceStatus reply (feral-file#3597 step 3).
+// A sender refuses a larger document locally, with a "too large" message,
+// and compresses only up to InlineBytes. Like Features, it is read from an
+// unauthenticated status: a wrong value costs a refused cast, nothing more.
+type Limits struct {
+	// PlaylistItems and PlaylistBytes are the player's caps on one playlist:
+	// its item count and its size as compact JSON.
+	PlaylistItems int `json:"playlistItems"`
+	PlaylistBytes int `json:"playlistBytes"`
+	// InlineBytes is the largest document a sender should send as
+	// `dp1_call_gz`: the smaller of the player's byte cap and the inflate cap.
+	InlineBytes int `json:"inlineBytes"`
+}
+
+// The caps of a player that reports none (feral-display before
+// feral-file#3597 step 3: 4,096 items, 1 MiB), and what is advertised until a
+// player has been heard from: nothing larger may be promised to a sender.
+const (
+	ReleasedPlaylistItems = 4096
+	ReleasedPlaylistBytes = 1 << 20
+)
+
+// MaxInlineBytes is the most a `dp1_call_gz` may inflate to on any player:
+// the largest playlist the native player takes, and the limit of the URL
+// fetch and the signature check (dp1.MaxPlaylistBodyBytes,
+// sigverify.MaxDocumentBytes). dp1.MaxInflatedInlineBytes is the same number;
+// a test pins them together.
+const MaxInlineBytes = 16 << 20
+
+// playerLimits reads the caps the native player reported in its hello. Set
+// once at wiring (SetPlayerLimits); nil in tests and before wiring.
+var playerLimits atomic.Pointer[func() (items, bytes int)]
+
+// SetPlayerLimits names where the player's caps are read from. The player
+// owns them: it reports them in hello, and this daemon advertises what it
+// read there, so there is no second copy to keep in step.
+func SetPlayerLimits(source func() (items, bytes int)) { playerLimits.Store(&source) }
+
+// CurrentLimits returns the limits this device advertises: the player's
+// caps, and as InlineBytes the smaller of its byte cap and MaxInlineBytes. A
+// document the player refuses is no use inflating.
+func CurrentLimits() Limits {
+	items, bytes := ReleasedPlaylistItems, ReleasedPlaylistBytes
+	if source := playerLimits.Load(); source != nil {
+		if i, b := (*source)(); i > 0 && b > 0 {
+			items, bytes = i, b
+		}
+	}
+	return Limits{PlaylistItems: items, PlaylistBytes: bytes, InlineBytes: min(bytes, MaxInlineBytes)}
+}
 
 // SetTransports records the configured transports reported in Status. Call
 // once at wiring time.
@@ -459,7 +542,8 @@ func (a *Authority) DialsRelayV2() bool {
 // Status returns the public status block. A locked device has no profile it
 // can vouch for, so it omits it.
 func (a *Authority) Status() Status {
-	st := Status{V: 1, State: a.State()}
+	limits := CurrentLimits()
+	st := Status{V: 1, State: a.State(), Features: Features(), Limits: &limits}
 	if ts := a.transports.Load(); ts != nil {
 		st.Transports = slices.Clone(*ts)
 	}
@@ -1801,6 +1885,15 @@ func (a *Authority) SealOwner(ctl, typ string, body any) (Sealed, error) {
 
 // SealAll seals one copy per active grant (§9 "one per active grant").
 func (a *Authority) SealAll(typ string, body any) ([]Sealed, error) {
+	return a.SealEach(typ, func(string) any { return body })
+}
+
+// SealEach is SealAll with the body chosen per controller: bodyFor is called
+// once per active grant with its ctl, under the authority's lock, so it must
+// be cheap and must not call back into the Authority. It exists for the
+// player_status summary form (feral-file#3597 step 2), where a controller
+// that opted in receives a different body from one that did not.
+func (a *Authority) SealEach(typ string, bodyFor func(ctl string) any) ([]Sealed, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := a.store.LockErr(); err != nil {
@@ -1812,7 +1905,7 @@ func (a *Authority) SealAll(typ string, body any) ([]Sealed, error) {
 		if !g.Active(now) {
 			continue
 		}
-		s, err := a.sealLocked(g, typ, body, now)
+		s, err := a.sealLocked(g, typ, bodyFor(g.Ctl), now)
 		if err != nil {
 			return nil, err
 		}

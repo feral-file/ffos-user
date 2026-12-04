@@ -58,12 +58,23 @@ func (p Peer) Live() bool {
 	return p.source.session.peers[p.source.peer] != nil
 }
 
-// Send targets exactly this peer and never redirects an old response on reconnect.
+// Send targets exactly this peer and never redirects an old response on
+// reconnect. It is the notification path: it waits behind any queued reply
+// (sendSlot).
 func (p Peer) Send(ctx context.Context, payload []byte) error {
 	if !p.Live() {
 		return ErrNotConnected
 	}
-	return p.source.session.sendPeer(ctx, p.source.peer, payload)
+	return p.source.session.sendPeer(ctx, p.source.peer, payload, false)
+}
+
+// SendReply is Send for the answer to this peer's request: it goes ahead of
+// queued notifications to the same peer, never ahead of one being sent.
+func (p Peer) SendReply(ctx context.Context, payload []byte) error {
+	if !p.Live() {
+		return ErrNotConnected
+	}
+	return p.source.session.sendPeer(ctx, p.source.peer, payload, true)
 }
 
 // SetPeerDisconnectHandler clears endpoint bindings when a peer or generation

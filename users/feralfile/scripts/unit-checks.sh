@@ -7,6 +7,9 @@
 #               Nothing listens: the result is PLAYED, and a person judges it.
 #   bluetooth   a discovery on the Bluetooth adapter, which is fed by the Wi-Fi
 #               card's second antenna lead: how many devices, and how strong.
+#               Hearing nothing is a FAIL, because it is the only proof of the
+#               antenna, so the test station must keep a Bluetooth device in
+#               range (the test screen and the plan say so).
 #
 #   unit-checks.sh brightness | speakers | bluetooth
 #   unit-checks.sh record <label> [-o OUT_DIR] [-s SERIAL] [-x CHECK]...
@@ -412,6 +415,16 @@ check_bluetooth() {
   fi
   rm -f "$err"
 
+  # The verdict is the radio, not the room: the adapter must report that it
+  # is discovering while the window runs. A StartDiscovery that returned and
+  # a controller that then did nothing would otherwise pass.
+  if [ "$(jq -r --arg p "$path" '.data[0][$p]["org.bluez.Adapter1"].Discovering.data // false' <<<"$tree" 2>/dev/null)" != true ]; then
+    result Bluetooth FAIL "the adapter $address took the discovery but was not discovering" "适配器 $address 接受了搜索但没有在搜索"
+    json --arg status "$STATUS" --arg detail "$DETAIL" --arg address "$address" \
+      '{status: $status, detail: $detail, adapter: $address}'
+    return
+  fi
+
   # Only what this discovery heard: BlueZ keeps an RSSI on a device only while
   # a discovery that saw it is running.
   devices=$(jq -c --arg p "$path/" '
@@ -420,14 +433,18 @@ check_bluetooth() {
       {address: .Address.data, rssi_dbm: .RSSI.data, name: (.Name.data // null)}] | sort_by(-.rssi_dbm)' <<<"$tree" 2>/dev/null) || devices="[]"
   [ -n "$devices" ] || devices="[]"
   count=$(jq 'length' <<<"$devices")
+  # Hearing a device is the only proof of the antenna lead, so nothing heard
+  # fails. The station must keep a Bluetooth device in range; the line says
+  # so, because an empty room and an unplugged lead read the same. The test
+  # page shows the first 72 characters, so the requirement comes first.
   if [ "$count" -eq 0 ]; then
-    result Bluetooth FAIL "nothing heard in $BT_WINDOW s on $address: check the second antenna lead (a room with no Bluetooth device in it reads the same)" \
-      "$BT_WINDOW 秒内在 $address 上没有搜到任何设备：请检查第二根天线线（周围没有蓝牙设备时也会这样显示）"
+    result Bluetooth FAIL "nothing heard in $BT_WINDOW s: station needs a Bluetooth device in range, else check the second antenna lead (adapter $address was discovering)" \
+      "$BT_WINDOW 秒内在 $address 上没有搜到任何设备（适配器已在搜索）：测试工位必须有可被搜到的蓝牙设备；如已有，请检查第二根天线线"
   else
     strongest=$(jq '.[0].rssi_dbm' <<<"$devices")
     top=$(jq -r '.[:5] | map(.rssi_dbm | tostring) | join(" ")' <<<"$devices")
-    result Bluetooth PASS "$count devices heard in $BT_WINDOW s, strongest $strongest dBm (top: $top) on $address" \
-      "$BT_WINDOW 秒内搜到 $count 个设备，最强 $strongest dBm（前五：$top），适配器 $address"
+    result Bluetooth PASS "adapter $address works; $count devices heard in $BT_WINDOW s, strongest $strongest dBm (top: $top)" \
+      "适配器 $address 工作正常；$BT_WINDOW 秒内搜到 $count 个设备，最强 $strongest dBm（前五：$top）"
   fi
   json --arg status "$STATUS" --arg detail "$DETAIL" --arg address "$address" --argjson window "$BT_WINDOW" \
     --argjson devices "$devices" '

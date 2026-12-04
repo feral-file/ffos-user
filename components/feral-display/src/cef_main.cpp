@@ -105,7 +105,7 @@ NO_STACK_PROTECTOR int main(int argc,char** argv){
         playback.tick(now_ms,ff::wall_ms());server.poll();
         // A setup panel over live playback keeps the user's artwork underneath.
         // The bundled background fills an otherwise empty screen only.
-        const bool setup_visible=!playback.overlay().is_null()&&playback.overlay().value("owner","")=="setup"&&!playback.visible()&&!playback.thermal_hold();
+        const bool setup_visible=playback.setup_active()&&!playback.visible()&&!playback.thermal_hold();
         if(setup_visible){
           backdrop_fade_at=0;
           if(!backdrop_attempted){

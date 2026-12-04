@@ -24,6 +24,9 @@ type historyPlayer struct {
 func (p *historyPlayer) Snapshot(context.Context) (playerlink.Snapshot, error) {
 	return playerlink.Snapshot{}, errors.New("history must use an atomic read")
 }
+func (p *historyPlayer) SnapshotWithPlaylists(ctx context.Context) (playerlink.Snapshot, error) {
+	return p.Snapshot(ctx)
+}
 func (p *historyPlayer) Call(_ context.Context, method string, params, result any, expected *playerlink.Preconditions) error {
 	if p.call != nil {
 		p.call(method, params)

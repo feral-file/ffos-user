@@ -35,15 +35,16 @@ int main(int argc,char** argv){
       FcPatternDestroy(match);FcPatternDestroy(pattern);
     }
     ff::Occurrence item;item.item={{"title","Transparent Grit"},{"metadata",{{"artists",ff::Json::array({"Dmitri Cherniak"})}}}};item.playlist_title="Living Code";item.curator="Feral File";
-    item.playlist={{"items",ff::Json::array({1,2})}};
+    ff::Json item_list=ff::Json::object(); // the occurrence shares an immutable document; rebuild it per case
+    item_list={{"items",ff::Json::array({1,2})}};item.document=ff::make_document(item_list);
     const auto landscape=ff::render_title_card(item,1920,1080);
     check(landscape.width==1920 && landscape.height==1080 && landscape.rgba[0]==0 && landscape.rgba[3]==255,"Opaque full-screen title card");
-    item.playlist["links"] = ff::Json::array({{{"url","mailto:test@example.org"}},{{"url","https://example.org/"+std::string(513,'a')}}});
+    item_list["links"] = ff::Json::array({{{"url","mailto:test@example.org"}},{{"url","https://example.org/"+std::string(513,'a')}}});item.document=ff::make_document(item_list);
     check(ff::render_title_card(item,1920,1080).rgba==landscape.rgba,"Invalid and long links omit the code");
-    item.playlist["links"].push_back({{"url","https://example.org/episode?x=1&y=2"}});
+    item_list["links"].push_back({{"url","https://example.org/episode?x=1&y=2"}});item.document=ff::make_document(item_list);
     const auto linked=ff::render_title_card(item,1920,1080);
     check(linked.rgba!=landscape.rgba,"A playlist link adds a code");
-    item.playlist["links"].push_back({{"url","https://other.example/"}});
+    item_list["links"].push_back({{"url","https://other.example/"}});item.document=ff::make_document(item_list);
     check(ff::render_title_card(item,1920,1080).rgba==linked.rgba,"First usable link wins");
     save(linked,std::string(argv[2])+"/linked-title-card.png");
     {
@@ -68,23 +69,24 @@ int main(int argc,char** argv){
       check(ff::render_title_card(collective,1920,1080).rgba!=card.rgba,"Long credits keep the title visible");
       save(card,std::string(argv[2])+"/collective-title-card.png");
     }
-    item.playlist.erase("links");
+    item_list.erase("links");item.document=ff::make_document(item_list);
     item.playlist_title="Another exhibition";
     check(ff::render_title_card(item,1920,1080).rgba!=landscape.rgba,"The exhibition name belongs on the card");
     auto daily = item;
     daily.curator.clear();
-    daily.playlist["items"] = ff::Json::array({daily.item});
+    ff::Json daily_list=item_list; // daily starts as a copy of item, document included
+    daily_list["items"] = ff::Json::array({daily.item});daily.document=ff::make_document(daily_list);
     daily.playlist_title = "Living Code";
     const auto lone = ff::render_title_card(daily,1920,1080);
     check(lone.rgba != landscape.rgba,"An ordinary lone work omits the exhibition header");
-    daily.playlist["curators"] = ff::Json::array({{{"role","partner"},{"name","Partner"}},{{"name"," \u00a0 "}}});
+    daily_list["curators"] = ff::Json::array({{{"role","partner"},{"name","Partner"}},{{"name"," \u00a0 "}}});daily.document=ff::make_document(daily_list);
     check(ff::render_title_card(daily,1920,1080).rgba==lone.rgba,"Partners and empty curator names do not identify an exhibition");
-    daily.playlist["curators"].push_back({{"name","Casey Reas"}});
+    daily_list["curators"].push_back({{"name","Casey Reas"}});daily.document=ff::make_document(daily_list);
     check(ff::render_title_card(daily,1920,1080).rgba==landscape.rgba,"A named DP-1 curator identifies a single-work exhibition");
-    daily.playlist.erase("curators");
-    daily.playlist["note"] = {{"text","An authored opening note"}};
+    daily_list.erase("curators");daily.document=ff::make_document(daily_list);
+    daily_list["note"] = {{"text","An authored opening note"}};daily.document=ff::make_document(daily_list);
     check(ff::render_title_card(daily,1920,1080).rgba==landscape.rgba,"An authored playlist note identifies the exhibition without overlaying its text");
-    daily.playlist.erase("note");
+    daily_list.erase("note");daily.document=ff::make_document(daily_list);
     daily.item["displayAt"] = "2026-11-26T00:00:00Z";
     check(ff::render_title_card(daily,1920,1080).rgba==landscape.rgba,"Today's work retains its scheduled exhibition header");
     daily.playlist_title = "Transparent Grit";
@@ -117,6 +119,14 @@ int main(int argc,char** argv){
     clock.select("covered",5000000);
     check(!clock.visible(5000000,true,true,false) && clock.visible(5040000,true,true),"Setup cannot consume an unseen title");
     check(!clock.visible(5043000,true,true,false) && clock.visible(5053000,true,true) && !clock.visible(5060000,true,true),"An interruption pauses the readable interval");
+    ff::TitleCardClock fade;
+    fade.select("fade",0);
+    check(fade.visible(0,true,true) && fade.opacity(0)==0 && fade.opacity(450)>0 && fade.opacity(450)<1 && fade.opacity(900)==1,"The card fades in over 900 ms");
+    check(fade.visible(9999,true,true) && !fade.visible(10000,true,true) && fade.opacity(10000)==1,"The fade does not shorten the card's ten seconds");
+    check(fade.opacity(10450)>0 && fade.opacity(10450)<1 && fade.opacity(10900)==0,"The card fades out over 900 ms");
+    fade.select("interrupted",20000);
+    check(fade.visible(20000,true,true) && !fade.visible(20450,true,true,false) && fade.opacity(20450)>0 && fade.opacity(20450)<1 && fade.opacity(21350)==0,
+          "A card covered mid-fade leaves from the opacity on screen");
     const auto moving=ff::render_pointer(40,false),pressed=ff::render_pointer(40,true);
     check(moving.hotspot==pressed.hotspot && moving.image.rgba!=pressed.image.rgba,"Pointer feedback must preserve its hotspot");
     save(moving.image,std::string(argv[2])+"/pointer-moving.png");
@@ -132,9 +142,10 @@ int main(int argc,char** argv){
     for(auto [w,h]:{std::pair{1920,1080},std::pair{1080,1920},std::pair{1920,1920},std::pair{3840,2160}}){
       auto result=ff::render_panel(claim,w,h);check(result.width==w&&result.height==h&&result.rgba[3]==209,"Panel dimensions or 82% dimming changed");
       if(w==1080 && h==1920){
-        // 3.0.1 places the claim frame at y=972. A wrapped title moves it
-        // 41px down; sample the solid white top padding, above the QR cells.
-        check(result.rgba[(size_t(982)*w+w/2)*4]==255,"Portrait claim title wrapped and displaced the QR");
+        // With the 3.1.0 copy (title, one two-line instruction) the claim
+        // frame sits at y=878. A wrapped title moves it 41px down; sample
+        // the solid white top padding, above the QR cells.
+        check(result.rgba[(size_t(888)*w+w/2)*4]==255,"Portrait claim title wrapped and displaced the QR");
       }
       save(result,std::string(argv[2])+"/claim-"+std::to_string(w)+"x"+std::to_string(h)+".png");
       save(ff::render_panel(wifi,w,h),std::string(argv[2])+"/wifi-"+std::to_string(w)+"x"+std::to_string(h)+".png");

@@ -10,7 +10,7 @@ ordinary Cage session runs one playback host. On homelab the legacy
 | --- | --- |
 | JPEG, PNG, AVIF and other raster images | libmpv and FFmpeg in the sandboxed media worker |
 | Direct video or audio | libmpv with FFmpeg. VA-API depends on the stream profile and dimensions. |
-| SVG, web and software artwork | Windowed CEF Views. The host authorizes the initial window after the main document loads. |
+| SVG, web and software artwork | Windowed CEF Views on a private compositor inside the host, which draws its frames. |
 | GLB/glTF | CEF with the bundled model-viewer and its resource policy |
 
 Raster images decode at their original dimensions. If an edge exceeds 8192
@@ -24,10 +24,10 @@ The libmpv trial preserves PNG transparency. On homelab the auxiliary-alpha AVIF
 
 A stable fullscreen media worker submits its own Wayland buffers to Cage. The
 host requests composited frames when it owns the label, cursor, margins or a
-transition. CEF uses a capability-filtered Wayland relay to send its buffers
-to Cage. It falls back to composition when the layout changes or presentation
-cannot be confirmed. A browser loaded composited for a fade stays in that mode
-to preserve document state. Embedded HTML video remains inside CEF.
+transition. CEF always commits to a private compositor inside the host, and
+the host draws its frames. The direct CEF path through a filtered Wayland
+relay, which the measurements below used, was removed on 2026-12-03
+([PACING.md](PACING.md)). Embedded HTML video remains inside CEF.
 
 ## Device and procedure
 

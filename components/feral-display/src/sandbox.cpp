@@ -1,4 +1,5 @@
 #include <json.hpp>
+#include "ff/cache_path.hpp"
 #include <fstream>
 #include <set>
 #include <fcntl.h>
@@ -42,8 +43,12 @@ void bind_read_only(Args& args, const fs::path& path) {
 // The parent retains a lease while bwrap and the broker repurpose inherited FDs.
 int browser_cache(Args& mounts, Args& flags, const std::string& key,
                   const char* max_bytes, const char* max_days) {
-  if (key.size() != 64 || key.find_first_not_of("0123456789abcdef") != key.npos) return -1;
-  fs::path dir = fs::path(env("HOME")) / ".cache/player-artworks" / key;
+  const auto root = ff::artwork_cache_root();
+  const auto entry = ff::cache_entry(key);
+  if (root.empty() || entry.empty()) return -1;
+  const auto epoch = ff::cache_epoch(root);
+  if (!epoch || entry.parent_path() != (epoch->empty() ? fs::path{} : fs::path("epoch-" + *epoch))) return -1;
+  const auto dir = root / entry;
   std::error_code ec;
   fs::create_directories(dir, ec);
   if (ec) return -1;
@@ -69,15 +74,10 @@ int launch_sandbox(int argc, char** argv) {
     const fs::path root = fs::path(self).parent_path();
     bool browser = std::string_view(argv[1]) == "--launch-browser";
     if ((browser && argc != 12) || (!browser && argc != 3)) return 2;
+    const std::string_view video = browser ? argv[11] : "";
+    if (browser && video != "hardware-video" && video != "software-video") return 2;
     bool online = browser ? std::string_view(argv[3]) == "online" : std::string_view(argv[2]) != "--offline";
-    bool lan = browser ? std::string_view(argv[6]) == "lan" : std::string_view(argv[2]) == "--lan";
-    std::string mode = browser ? argv[5] : "";
-    if (mode == "cage") {
-      Args relay{self, "--wayland-relay", self};
-      relay.insert(relay.end(), argv + 1, argv + argc);
-      relay[7] = "filtered";
-      return execute(relay);
-    }
+    bool lan = browser ? std::string_view(argv[5]) == "lan" : std::string_view(argv[2]) == "--lan";
     Args args;
     if (online) append(args, {self, lan ? "host-lan" : "host"});
     append(args, {"/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all", "--clearenv",
@@ -93,6 +93,27 @@ int launch_sandbox(int argc, char** argv) {
     int lease = -1;
     if (browser) {
       append(args, {"--bind", argv[2], "/profile", "--setenv", "AMD_DEBUG", "nodcc"});
+      // Web works play sound through the session's PulseAudio server, like
+      // the media worker below. The socket is the only path into the runtime
+      // directory; capture stays denied by the browser's permission policy.
+      // A session without audio still shows the work, so nothing here throws.
+      const char* runtime = getenv("XDG_RUNTIME_DIR");
+      const auto pulse = fs::path(runtime ? runtime : "") / "pulse/native";
+      std::error_code no_audio;
+      if (runtime && *runtime && fs::is_socket(pulse, no_audio)) {
+        bind_read_only(args, pulse);
+        append(args, {"--setenv", "PULSE_SERVER", "unix:" + pulse.string()});
+      }
+      // Works that draw a clock read the device's zone. Recreate the symlink
+      // rather than binding the file: Chromium names the zone from the link
+      // target, and /usr/share/zoneinfo is already visible.
+      std::error_code no_zone;
+      auto zone = fs::read_symlink("/etc/localtime", no_zone);
+      if (!no_zone) {
+        zone = (fs::path("/etc") / zone).lexically_normal();
+        if (zone.string().starts_with("/usr/share/zoneinfo/"))
+          append(args, {"--symlink", zone.string(), "/etc/localtime"});
+      }
       auto index = fs::path(argv[2]) / "stream-index.json";
       if (fs::exists(index)) {
         // Each mount holds one immutable captured object. The store, other
@@ -105,27 +126,26 @@ int launch_sandbox(int argc, char** argv) {
           auto hash = resource.at("hash").get<std::string>();
           if (hash.size()!=64 || hash.find_first_not_of("0123456789abcdef")!=hash.npos) return 2;
           if (mounted.insert(hash).second)
-            append(args, {"--ro-bind", (fs::path(argv[11]) / "blobs" / hash).string(), "/streams/" + hash});
+            append(args, {"--ro-bind", (fs::path(argv[10]) / "blobs" / hash).string(), "/streams/" + hash});
         }
       }
-      if (mode == "filtered") {
-        fs::path relay = fs::path(env("XDG_RUNTIME_DIR")) / env("WAYLAND_DISPLAY");
-        append(args, {"--ro-bind", relay.string(), "/display/wayland", "--setenv", "WAYLAND_DISPLAY", "/display/wayland"});
-      } else {
-        append(args, {"--setenv", "WAYLAND_DISPLAY", "/profile/wayland"});
-      }
+      append(args, {"--setenv", "WAYLAND_DISPLAY", "/profile/wayland"});
       append(child, {self, "--cef", "--ozone-platform=wayland", "--kiosk", "--no-first-run",
                      "--no-default-browser-check", "--disable-extensions", "--disable-background-networking",
                      "--disable-dev-shm-usage", "--deny-permission-prompts", "--test-type=gpu", "--enable-gpu",
                      "--enable-unsafe-webgpu", "--use-angle=vulkan", "--disable-vulkan-surface",
                      "--enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan,VaapiIgnoreDriverChecks",
-                     "--user-data-dir=/profile", "--remote-debugging-pipe"});
+                     "--user-data-dir=/profile", "--remote-debugging-pipe",
+                     // A work a few pixels larger than the screen must not grow scrollbars.
+                     "--hide-scrollbars"});
+      // A work whose <video> frames WebGL could not read on this GPU decodes in
+      // software; every other work keeps VA-API (video_decode_fallback.hpp).
+      if (video == "software-video") child.push_back("--disable-accelerated-video-decode");
       if (std::string_view(argv[4]) == "debug") append(child, {"--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"});
       if (online) append(child, {"--proxy-server=http://127.0.0.1:17873", "--proxy-bypass-list=<-loopback>"});
-      if (mode == "filtered") child.push_back("--ff-direct-cage");
-      child.push_back(std::string_view(argv[7]) == "auto" ? "--autoplay-policy=no-user-gesture-required"
+      child.push_back(std::string_view(argv[6]) == "auto" ? "--autoplay-policy=no-user-gesture-required"
                                                           : "--autoplay-policy=user-gesture-required");
-      lease = browser_cache(args, child, argv[8], argv[9], argv[10]);
+      lease = browser_cache(args, child, argv[7], argv[8], argv[9]);
       child.push_back("about:blank");
     } else {
       const auto runtime = env("XDG_RUNTIME_DIR");

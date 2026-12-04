@@ -19,7 +19,7 @@ import (
 // releases its held state without aborting unrelated playback commands.
 type InputPlayer interface {
 	Snapshot(context.Context) (playerlink.Snapshot, error)
-	Call(context.Context, string, any, any, *playerlink.Preconditions) error
+	CallEach(context.Context, string, []any, *playerlink.Preconditions) error
 	Close() error
 }
 
@@ -27,6 +27,54 @@ type nativeInput struct {
 	player InputPlayer
 	lane   chan struct{}
 	sleep  func(context.Context, time.Duration) error
+	// The phone sends a drag with the button held as many batches, each its
+	// own command. The button stays down across them and is released once
+	// they stop: a press and release inside one batch reaches the work in the
+	// same instant, and a work that reads the button once per frame never sees
+	// it held. held is the occurrence the button is down on ("" when up) and
+	// dragSeq counts batches so that only the release armed by the last one
+	// acts. Both are guarded by lane. A failed gesture closes the connection,
+	// which releases the button in the player.
+	held    string
+	dragSeq uint64
+	after   func(time.Duration, func()) // nil means time.AfterFunc
+}
+
+// dragRelease is how long after the last batch the button is released; a
+// longer gap is a new press. Batches come about every 60 ms on the LAN but
+// only once per round trip through the relay, about 250 ms, so the wait has
+// to outlast that. Its cost is a later release after the finger lifts, and
+// any other gesture ends the hold at once.
+const dragRelease = 600 * time.Millisecond
+
+func leftButton(down bool, occurrence string) map[string]any {
+	return map[string]any{"kind": "button", "button": 1, "down": down, "clicks": 1, "occurrence": occurrence}
+}
+
+// releaseDrag runs when no batch followed the one that armed it.
+func (n *nativeInput) releaseDrag(seq uint64) {
+	n.lane <- struct{}{}
+	defer func() { <-n.lane }()
+	if n.dragSeq != seq || n.held == "" {
+		return
+	}
+	held := n.held
+	n.held = ""
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	snapshot, err := n.player.Snapshot(ctx)
+	if err == nil {
+		err = snapshot.Validate()
+	}
+	if err == nil {
+		if snapshot.Presented == nil || snapshot.Presented.ID != held {
+			return // The player released the button when the work left.
+		}
+		err = n.player.CallEach(ctx, "input.dispatch", []any{leftButton(false, held)}, snapshot.Preconditions())
+	}
+	if err != nil {
+		_ = n.player.Close() // Closing releases what this connection holds.
+	}
 }
 
 // SetInputPlayer is wired once before the executor starts serving commands.
@@ -77,6 +125,7 @@ func (n *nativeInput) execute(ctx context.Context, command commands.Type, args [
 		if err != nil {
 			err = errors.Join(err, n.player.Close())
 			result = nil
+			n.held = ""
 		}
 	}()
 	snapshot, err := n.player.Snapshot(ctx)
@@ -90,19 +139,66 @@ func (n *nativeInput) execute(ctx context.Context, command commands.Type, args [
 		return nil, errors.New("no presented artwork accepts input")
 	}
 	fence := snapshot.Preconditions()
+	// Events up to a hold go out as one turn: one call per event costs a pass
+	// of the host loop each, which made a drag batch slower than the phone
+	// sends them and left the pointer seconds behind the finger.
+	var turn []any
+	drag := command == commands.CMD_MOUSE_CLICK_AND_DRAG_EVENT
+	if n.held != "" && (!drag || n.held != snapshot.Presented.ID) {
+		// Another gesture, or another work, ends the drag. The player already
+		// released the button if the work it was held on is gone.
+		if n.held == snapshot.Presented.ID {
+			turn = append(turn, leftButton(false, n.held))
+		}
+		n.held = ""
+	}
+	if drag {
+		steps = steps[:len(steps)-1] // releaseDrag sends the release
+		if n.held != "" {
+			// Already pressed by an earlier batch. Known risk (PR #530 review,
+			// F3): held is controld's belief. The player can release the
+			// button without an error while the same occurrence stays
+			// presented, and the rest of the drag is then plain movement
+			// until that work leaves or the finger lifts for dragRelease:
+			//   - the next work is selected (slot timer, a next from another
+			//     controller, a refresh) and the outgoing one stays on screen
+			//     while it loads. This does happen; the work is leaving.
+			//   - its renderer restarts for the same occurrence (a fit or
+			//     rotation change mid-drag), or the host window loses focus,
+			//     which nothing on the device does during a drag today.
+			// Resets that block input or change the occurrence (overlay,
+			// sleep, failure, retirement) fail the batch or end the hold
+			// above. Telling controld about every player release would need
+			// a new contract, which these cases do not justify.
+			steps = steps[1:]
+		}
+	}
 	for _, step := range steps {
-		if err = ctx.Err(); err != nil {
-			return nil, err
-		}
 		step.event["occurrence"] = snapshot.Presented.ID
-		if err = n.player.Call(ctx, "input.dispatch", step.event, nil, fence); err != nil {
+		turn = append(turn, step.event)
+		if step.hold == 0 {
+			continue
+		}
+		if err = n.player.CallEach(ctx, "input.dispatch", turn, fence); err != nil {
 			return nil, err
 		}
-		if step.hold > 0 {
-			if err = n.sleep(ctx, step.hold); err != nil {
-				return nil, err
-			}
+		turn = nil
+		if err = n.sleep(ctx, step.hold); err != nil {
+			return nil, err
 		}
+	}
+	if err = n.player.CallEach(ctx, "input.dispatch", turn, fence); err != nil {
+		return nil, err
+	}
+	if drag {
+		n.held = snapshot.Presented.ID
+		n.dragSeq++
+		seq := n.dragSeq
+		after := n.after
+		if after == nil {
+			after = func(d time.Duration, f func()) { time.AfterFunc(d, f) }
+		}
+		after(dragRelease, func() { n.releaseDrag(seq) })
 	}
 	return CmdOK, nil
 }
@@ -191,13 +287,31 @@ func gestureSteps(command commands.Type, args []byte) ([]inputStep, error) {
 		if held {
 			button(1, true, 1)
 		}
+		// A plain cursor move only needs where the cursor ends up: send the
+		// batch as one step. A drag with the button held keeps every point,
+		// because the work sees the path (at most
+		// maxClickAndDragCursorOffsets of them); execute sends them in one turn.
+		// Known risk (PR #530 review, F4): the host clamps to the screen once
+		// per move, so a batch that passes an edge and comes back inside the
+		// same batch ends short by the overshoot. Sending up to 128 moves
+		// instead costs 16 passes of the host loop (it reads eight requests a
+		// pass), which is the lag the single step removed.
+		var sumX, sumY float64
 		for _, offset := range in.Offsets {
 			dx, dy := offset.DX, offset.DY
 			if math.Hypot(dx, dy) > 150 {
 				dx = max(-25, min(25, dx))
 				dy = max(-25, min(25, dy))
 			}
-			add(map[string]any{"kind": "move", "dx": dx, "dy": dy, "referenceWidth": 1920})
+			if held {
+				add(map[string]any{"kind": "move", "dx": dx, "dy": dy, "referenceWidth": 1920})
+			}
+			sumX, sumY = sumX+dx, sumY+dy
+		}
+		if !held {
+			// The host bounds one move to 16384 on each axis.
+			sumX, sumY = max(-16384, min(16384, sumX)), max(-16384, min(16384, sumY))
+			add(map[string]any{"kind": "move", "dx": sumX, "dy": sumY, "referenceWidth": 1920})
 		}
 		if held {
 			button(1, false, 1)

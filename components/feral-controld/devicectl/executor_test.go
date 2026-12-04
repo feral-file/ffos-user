@@ -390,7 +390,10 @@ func TestExecutor_DisplayGrantDeviceStatus(t *testing.T) {
 	assert.NoError(t, err)
 	body, err := json.Marshal(result)
 	assert.NoError(t, err)
-	assert.JSONEq(t, `{"screenRotation":"portrait"}`, string(body))
+	// features and limits: a display grant cannot read the §11 control
+	// block, so the request forms it may use and the playlist limits ride
+	// here (feral-file#3597).
+	assert.JSONEq(t, `{"screenRotation":"portrait","features":["dp1_call_gz"],"limits":{"playlistItems":4096,"playlistBytes":1048576,"inlineBytes":1048576}}`, string(body))
 }
 
 func TestExecutor_DeviceStatus_Error(t *testing.T) {

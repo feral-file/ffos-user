@@ -23,6 +23,9 @@ cmake -S . -B "$trial/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DFF_WITH_CEF=ON -DCEF_ROOT="$trial/sdk" -DCMAKE_INSTALL_PREFIX=/usr
 cmake --build "$trial/build" -j3
 ctest --test-dir "$trial/build" --output-on-failure
+# schema.json is generated: a hand edit that the generator does not match
+# drifts unnoticed (it did in feral-file#3597 step 3).
+python3 protocol/generate-schema.py --check
 stage=$(mktemp -d "$trial/stage.XXXXXX")
 DESTDIR="$stage" cmake --install "$trial/build" --strip
 # The SDK retains static symbols for debugging. Ship only the dynamic
@@ -32,12 +35,6 @@ strip --strip-unneeded "$stage/usr/lib/feral-display/libcef.so"
 sandbox="$stage/usr/lib/feral-display/chrome-sandbox"
 test "$(stat -c %u:%g "$sandbox")" = 0:0
 chmod 4755 "$sandbox"
-root="$stage/usr/lib/feral-display"
-sh tools/build-cage-client.sh
-install -m644 build-cage-client/target/release/libff_wayland.so "$root/"
-for license in LICENSE-MIT LICENSE-APACHE; do
-  install -Dm644 "build-cage-client/licenses/$license" "$stage/usr/share/licenses/feral-display/wl-proxy/$license"
-done
 install -m644 maintenance/ffos-worker-packages.lock "$stage/usr/share/feral-display/"
 python3 - "$stage/usr/share/feral-display/dependencies.json" "$pin" <<'PYTHON'
 import json

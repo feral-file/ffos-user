@@ -30,8 +30,8 @@ int main(){
    auto generation=p.generation();p.command("playback.update",{{"items",items}});
    check(p.desired()->id==occurrence&&p.visible()->index==3,"Exact duplicate slots remap by ordinal without remount");
    check(p.visible()->item["title"]=="Second twin"&&p.visible()->generation==generation+1,"Fresh labels and trust generation follow retained occurrence");
-   check(!p.visible()->playlist.contains("signature")&&!p.state()["boot"]["playlist"].contains("signature"),"Modified document cannot retain signature");
-   check(p.state()["boot"]["playlist"]["items"]==items,"Boot projection follows matching refresh");
+   check(!p.visible()->playlist().contains("signature")&&!p.document(p.state()["boot"]["playlist"]).contains("signature"),"Modified document cannot retain signature");
+   check(p.document(p.state()["boot"]["playlist"])["items"]==items,"Boot projection follows matching refresh");
    check(p.state()["boot"]["index"]==3,"Boot selection follows its duplicate ordinal");
    check(p.state()["loop"]=="none"&&p.state()["shuffle"]==true,"Refresh retains playback modes");
    auto receipt=p.command("playback.update",{{"items",ff::Json::array({item("replacement")})}});
@@ -39,7 +39,7 @@ int main(){
    check(p.snapshot()["presentedOwnsCast"]==true,"Deferred refresh retains cast ownership across command generations");
    update_id=receipt["updateId"];
    check(receipt["outcome"]=="accepted"&&p.visible()->id==occurrence&&p.desired()->id==occurrence,"Removed current work defers without false presentation");
-   check(p.snapshot()["pendingUpdate"]["id"]==update_id&&p.state()["playlist"]["items"]==items,"Current document remains authoritative until boundary");
+   check(p.snapshot()["pendingUpdate"]["id"]==update_id&&p.document(p.state()["playlist"])["items"]==items,"Current document remains authoritative until boundary");
    p.tick(10999,10999);check(p.desired()->id==occurrence,"Refresh must not reset or prematurely finish slot timer");
   }
   {

@@ -1,9 +1,6 @@
 package dp1
 
 import (
-	"bytes"
-	"encoding/json"
-
 	"go.uber.org/zap"
 )
 
@@ -30,46 +27,6 @@ func refuseRepeatedMembers(logger *zap.Logger, source string, raw []byte) error 
 // comparing the names after unescaping. Malformed JSON reports false: the
 // decode that follows refuses it.
 func hasRepeatedMember(raw []byte) bool {
-	type level struct {
-		names     map[string]bool // nil for an array
-		awaitName bool
-	}
-	var stack []level
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	// valueDone marks the enclosing object ready for its next name.
-	valueDone := func() {
-		if n := len(stack); n > 0 && stack[n-1].names != nil {
-			stack[n-1].awaitName = true
-		}
-	}
-	for {
-		token, err := dec.Token()
-		if err != nil {
-			return false
-		}
-		switch t := token.(type) {
-		case json.Delim:
-			switch t {
-			case '{':
-				stack = append(stack, level{names: map[string]bool{}, awaitName: true})
-			case '[':
-				stack = append(stack, level{})
-			default:
-				stack = stack[:len(stack)-1]
-				valueDone()
-			}
-		default:
-			if n := len(stack); n > 0 && stack[n-1].awaitName {
-				name, _ := t.(string)
-				if stack[n-1].names[name] {
-					return true
-				}
-				stack[n-1].names[name] = true
-				stack[n-1].awaitName = false
-				continue
-			}
-			valueDone()
-		}
-	}
+	repeated, _ := scanMembers(raw, nil)
+	return repeated
 }

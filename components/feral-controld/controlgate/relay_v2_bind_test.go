@@ -25,6 +25,8 @@ type fakePeer struct {
 	blocked  chan struct{}
 	canceled chan struct{}
 	once     sync.Once
+	// replies counts frames sent on the reply path (SendReply).
+	replies atomic.Int32
 }
 
 func newFakePeer() *fakePeer {
@@ -47,6 +49,12 @@ func (p *fakePeer) Send(ctx context.Context, b []byte) error {
 	}
 	p.got <- b
 	return nil
+}
+
+// SendReply records like Send and counts the frame as a reply.
+func (p *fakePeer) SendReply(ctx context.Context, b []byte) error {
+	p.replies.Add(1)
+	return p.Send(ctx, b)
 }
 
 func (p *fakePeer) next(t *testing.T) map[string]json.RawMessage {
@@ -328,6 +336,59 @@ func TestV2BindsOnAuthorityAnsweredOpAndSendsSnapshot(t *testing.T) {
 		t.Fatalf("getDeviceStatus: %+v", reply)
 	}
 	p.quiet(t)
+}
+
+// feral-file#3597 part E: a player status whose only change is runtime.media
+// (sample times, frame counters) is not pushed again on v2, and the reply to
+// a request went on the reply path, ahead of queued notifications.
+func TestV2PlayerStatusIgnoresRuntimeMedia(t *testing.T) {
+	r := newV2Rig(t)
+	owner := enrollOwner(t, r.g, r.a)
+	nk := owner.nkFrom(t, r.g)
+	p := newFakePeer()
+	s := owner.build(control.OpCmd, control.CmdListControllers, `{}`, "")
+	if reply := owner.open(s, r.cast(t, p, s.cast)); !reply.OK {
+		t.Fatalf("listControllers: %+v", reply)
+	}
+	if p.replies.Load() != 1 {
+		t.Fatalf("replies on the reply path = %d, want 1", p.replies.Load())
+	}
+	first := `{"index":0,"runtime":{"instance":"a","media":{"t":1}}}`
+	r.adapter.Publish("player_status", json.RawMessage(first), true)
+	if n := openNotification(t, p.next(t), owner, nk); string(n.Body) != first {
+		t.Fatalf("first: %+v", n)
+	}
+	r.adapter.Publish("player_status", json.RawMessage(`{"runtime":{"media":{"t":2},"instance":"a"},"index":0}`), true)
+	p.quiet(t)
+	// Not for any other snapshot type: only the player status has a
+	// runtime.media to leave out.
+	r.adapter.Publish("device_status", json.RawMessage(`{"runtime":{"media":1}}`), true)
+	_ = p.next(t)
+	r.adapter.Publish("device_status", json.RawMessage(`{"runtime":{"media":2}}`), true)
+	_ = p.next(t)
+	// A real change goes out, carrying the newest media with it.
+	changed := `{"index":1,"runtime":{"instance":"a","media":{"t":3}}}`
+	r.adapter.Publish("player_status", json.RawMessage(changed), true)
+	if n := openNotification(t, p.next(t), owner, nk); string(n.Body) != changed {
+		t.Fatalf("changed: %+v", n)
+	}
+	if p.replies.Load() != 1 {
+		t.Fatal("a notification went on the reply path")
+	}
+	// The unsent media-only body is still the newest snapshot: a binding
+	// made now gets current values.
+	newest := `{"index":1,"runtime":{"instance":"a","media":{"t":4}}}`
+	r.adapter.Publish("player_status", json.RawMessage(newest), true)
+	p.quiet(t)
+	p2 := newFakePeer()
+	s = owner.build(control.OpCmd, control.CmdListControllers, `{}`, "")
+	if reply := owner.open(s, r.cast(t, p2, s.cast)); !reply.OK {
+		t.Fatalf("second binding: %+v", reply)
+	}
+	_ = p2.next(t) // device_status, sorted first
+	if n := openNotification(t, p2.next(t), owner, nk); string(n.Body) != newest {
+		t.Fatalf("snapshot for a new binding: %+v", n)
+	}
 }
 
 // §9: mint pairing goes to owner bindings only on v2, is never a

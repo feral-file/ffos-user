@@ -9,10 +9,12 @@
 #include <thread>
 #include <utility>
 
+#include "ff/loop_wait.hpp"
 #include "ff/artwork_fade.hpp"
 #include "ff/media_client.hpp"
 #include "ff/profile_gc.hpp"
 #include "ff/public_browser.hpp"
+#include "ff/video_decode_fallback.hpp"
 #include "ff/renderer_path.hpp"
 #include "ff/server.hpp"
 namespace {
@@ -50,7 +52,7 @@ extern "C" int ff_host(int argc, char** argv) {
       playback.import_legacy(records);
       ff::Json expected = nullptr;
       if (playback.desired())
-        expected = {{"playlist", playback.state()["playlist"]}, {"index", playback.desired()->index}};
+        expected = {{"playlist", playback.document(playback.state()["playlist"])}, {"index", playback.desired()->index}};
       std::cout << expected.dump() << '\n';
       return 0;
     }
@@ -82,7 +84,10 @@ extern "C" int ff_host(int argc, char** argv) {
         false, options.contains("--diagnostic-presentation-timing"),
         (std::filesystem::path(resources).parent_path() / "fonts").string());
     std::map<std::string, std::unique_ptr<ff::PublicBrowser>> clients;
+    // Works that WebGL showed cannot read hardware-decoded video on this GPU.
+    ff::SoftwareVideoWorks software_video(state_path + "/software-video-decode.json");
     ff::ArtworkCache artwork_cache((root / "feral-display").string());
+    protocol.set_cache_clear([&] { artwork_cache.clear(); });
     std::map<std::string, std::unique_ptr<ff::MediaClient>> media;
     struct Transition {
       std::string outgoing, incoming;
@@ -101,7 +106,6 @@ extern "C" int ff_host(int argc, char** argv) {
       if (auto it = media.find(id); it != media.end()) return &it->second->frames;
       return nullptr;
     };
-    std::string composed_browser_id;
     bool stage_fading = false;
     ff::InputState input_state([&](const ff::Json& event) {
       if (auto it = clients.find(event.at("target").get<std::string>()); it != clients.end())
@@ -116,7 +120,7 @@ extern "C" int ff_host(int argc, char** argv) {
       if (playback.visible() && !stage_fading && !playback.composition_pending()) {
         auto bounds = presentation.bounds(playback.visible()->display);
         auto it = clients.find(playback.visible()->id);
-        if (it == clients.end() || it->second->direct() || (it->second->frames.shown.width == bounds.width &&
+        if (it == clients.end() || (it->second->frames.shown.width == bounds.width &&
                                     it->second->frames.shown.height == bounds.height))
           target = playback.visible()->id;
         geometry.left = bounds.x;
@@ -128,15 +132,17 @@ extern "C" int ff_host(int argc, char** argv) {
       input_state.target(target, geometry);
       presentation.pointer_position(input_state.x(), input_state.y());
     };
-    auto input = [&](const ff::Json& event) {
+    // ease: only the phone's batched motion is drawn eased; the physical
+    // pointer paths below call this without it.
+    auto input = [&](const ff::Json& event, bool ease = false) {
       sync_input();
       ff::require(input_ready || event.value("kind", "") == "releaseAll", "input_blocked",
                   "Artwork input geometry is changing");
       input_state.dispatch(event);
       if (event.value("kind", "") == "move" || event.value("kind", "") == "button")
-        presentation.pointer(input_state.x(), input_state.y(), input_state.buttons() != 0);
+        presentation.pointer(input_state.x(), input_state.y(), input_state.buttons() != 0, ease);
     };
-    playback.set_input_handler(input);
+    playback.set_input_handler([&](const ff::Json& event) { input(event, true); });
     playback.set_seek_handler([&](const std::string& id, double seconds) {
       auto it = media.find(id);
       ff::require(it != media.end(), "unsupported",
@@ -154,6 +160,8 @@ extern "C" int ff_host(int argc, char** argv) {
       ff::Json streams;
       std::shared_ptr<const ff::CaptureSnapshot> capture;
     } resolution;
+    // The occurrence whose response turned out to be a 3D model, and its type.
+    std::pair<std::string, std::string> model_mime;
     auto resolve_source = [&](const ff::Occurrence& occurrence) -> std::optional<std::string> {
       const auto capsule_id = occurrence.item.value("ffCapsuleId", "");
       if (occurrence.item.at("source").get<std::string>().starts_with("data:") ||
@@ -225,9 +233,7 @@ extern "C" int ff_host(int argc, char** argv) {
         transition.reset();
         stage_fading = false;
       }
-      const bool setup_visible = !playback.overlay().is_null() &&
-                                 playback.overlay().value("owner", "") == "setup" &&
-                                 !playback.visible() && !playback.thermal_hold();
+      const bool setup_visible = playback.setup_active() && !playback.visible() && !playback.thermal_hold();
       if (setup_visible) {
         backdrop_fade_at = 0;
         if (!backdrop_attempted) {
@@ -287,36 +293,35 @@ extern "C" int ff_host(int argc, char** argv) {
             media.emplace(desired->id,
                           std::make_unique<ff::MediaClient>(playback, presentation, *desired,
                                                             worker, bundle_root, *cache_mode, &artwork_cache, resolution.capture));
-          else if (cache_mode)
+          else if (cache_mode) {
+            auto rendering = *desired;
+            if (model_mime.first == desired->id) rendering.item["mimeType"] = model_mime.second;
             clients.emplace(
                 desired->id,
                 std::make_unique<ff::PublicBrowser>(
-                    playback, presentation, *desired, launcher,
+                    playback, presentation, rendering, launcher,
                     state_path + "/browser/" + ff::uuid(),
                     bundle_root,
                     resources, false, options.contains("--diagnostic-engine-debugger"),
-                    *cache_mode, options.contains("--diagnostic-browser-render-ahead"), composed_browser_id!=desired->id,
+                    *cache_mode, options.contains("--diagnostic-browser-render-ahead"),
                     cache_mode->empty() ? ff::Json::object() : resolution.streams,
-                    cache_mode->empty() ? nullptr : resolution.capture));
+                    cache_mode->empty() ? nullptr : resolution.capture,
+                    software_video.contains(rendering.item.value("source", ""))));
+          }
         } catch (const std::exception& e) {
           playback.failed(desired->id, e.what());
         }
       }
-      for (auto& [id, client] : clients) {
-        client->poll();
-        if(auto sample=std::exchange(client->physical_pointer,std::nullopt);
-           sample && playback.visible() && playback.visible()->id==id && playback.overlay().is_null()){
-          // Cage already delivered this event to Chromium. Only update the device glyph.
-          input_state.observe_pointer(sample->x,sample->y);
-          presentation.pointer(input_state.x(),input_state.y(),sample->clicked);
-        }
-      }
+      for (auto& [id, client] : clients) client->poll();
       if (auto desired = playback.desired(); desired) {
         auto it = clients.find(desired->id);
-        if(it!=clients.end() && it->second->needs_compositor()){
-          // Reopen this occurrence once with host composition for a new layout
-          // or when the compositor cannot confirm the direct presentation.
-          composed_browser_id=desired->id;
+        if (it != clients.end() && it->second->needs_software_video()) {
+          // Remember the work before the rebuild so the same occurrence, and
+          // every later one after a reboot, launches with software decoding.
+          software_video.add(desired->item.value("source", ""));
+          playback.release_input();
+          clients.erase(it);
+        } else if (it != clients.end() && (it->second->resize_stalled() || it->second->hint_stale())) {
           playback.release_input();
           clients.erase(it);
         } else if (it != clients.end() && it->second->needs_live_restart())
@@ -324,6 +329,13 @@ extern "C" int ff_host(int argc, char** argv) {
       }
       for (auto it = clients.begin(); it != clients.end();) {
         auto& client = *it->second;
+        if (!client.resolved_model_mime.empty() && playback.desired() && playback.desired()->id == it->first) {
+          // Restart the same occurrence in the bundled model renderer.
+          model_mime = {it->first, client.resolved_model_mime};
+          playback.release_input();
+          it = clients.erase(it);
+          continue;
+        }
         if (!client.resolved_native_mime.empty() && playback.desired() &&
             playback.desired()->id == it->first) {
           auto rendering = *playback.desired();
@@ -366,23 +378,11 @@ extern "C" int ff_host(int argc, char** argv) {
         transition.reset();
         stage_fading = false;
       }
-      // A direct browser's output is admitted by Cage's presentation event.
-      // The host never manufactures a texture or a scanout acknowledgement.
-      if(auto desired=playback.desired();desired && desired->stage!="failed"){
-        auto it=clients.find(desired->id);
-        if(it!=clients.end() && it->second->direct() && it->second->has_ready_frame() && !playback.service_failure()){
-          playback.frame_ready(desired->id);
-          if (playback.overlay().is_null()) {
-            playback.presented(desired->id);
-            playback.composed(desired->id,desired->display_revision);
-          }
-        }
-      }
       ff::Surface* surface = nullptr;
       std::string commit;
       if (auto desired = playback.desired(); desired) {
         auto it = clients.find(desired->id);
-        if (it != clients.end() && !it->second->direct() && it->second->has_ready_frame() && desired->stage != "failed") {
+        if (it != clients.end() && it->second->has_ready_frame() && desired->stage != "failed") {
           surface = &it->second->frames.latest();
           commit = desired->id;
         }
@@ -397,7 +397,7 @@ extern "C" int ff_host(int argc, char** argv) {
       }
       if (!surface && playback.visible()) {
         auto it = clients.find(playback.visible()->id);
-        if (it != clients.end() && !it->second->direct()) surface = &it->second->frames.latest();
+        if (it != clients.end()) surface = &it->second->frames.latest();
       }
       if (!surface && playback.visible()) {
         auto it = media.find(playback.visible()->id);
@@ -451,9 +451,8 @@ extern "C" int ff_host(int argc, char** argv) {
         const auto& old = *playback.visible();
         const auto* frames = frames_for(old.id);
         const auto duration = playback.state()["settings"].value("transitionMs", 650.0);
-        const bool cage_outgoing=clients.contains(old.id) && clients.at(old.id)->direct();
         const bool retained=frames && frames->shown.texture && frames->shown.display_revision==old.display_revision;
-        if (duration > 0 && (cage_outgoing || retained)) {
+        if (duration > 0 && retained) {
           // SVG, GLB and software documents follow the old embedded-view
           // fade-through-background path. Only native media overlaps.
           const bool sequential = clients.contains(old.id) || clients.contains(commit);
@@ -473,7 +472,14 @@ extern "C" int ff_host(int argc, char** argv) {
         auto* outgoing = frames_for(transition->outgoing);
         if (!transition->started && !commit.empty() && configuration_ready &&
             (!transition->staged || stage_requested))
-          transition->started = now_ms;
+          // Under the loading cover there is nothing to fade from: start the
+          // fade at its end, so the next work follows the cover directly and
+          // the previous one never shows again (3.1.0 held the cover until
+          // the new work was up). Decided here and not by skipping the
+          // transition: `started` is kept until a frame is really submitted,
+          // while the cover flag drops on the first draw call, shown or not.
+          transition->started = presentation.loading_cover()
+                                    ? now_ms - int64_t(2 * transition->duration) : now_ms;
         const auto opacity = transition->started
                                  ? ff::artwork_fade(now_ms - *transition->started,
                                                     transition->duration, transition->sequential)
@@ -508,8 +514,7 @@ extern "C" int ff_host(int argc, char** argv) {
           it != clients.end() && it->second->has_ready_frame() && !it->second->failed())
         backdrop = &it->second->frames.latest();
       const auto submitted =
-          presentation.draw(surface, drawing, playback, backdrop, backdrop_opacity, blend,
-                            drawing && clients.contains(drawing->id) && clients.at(drawing->id)->direct());
+          presentation.draw(surface, drawing, playback, backdrop, backdrop_opacity, blend);
       if (submitted) {
         // Surface storage belongs to this frame loop. submit() uses only that
         // storage and the display. Socket commands may replace Playback's
@@ -528,7 +533,7 @@ extern "C" int ff_host(int argc, char** argv) {
         }
       }
       if (submitted && drawing && configuration_ready && blend.opacity > 0) {
-        if (auto it = clients.find(drawing->id); it != clients.end() && !it->second->direct()) it->second->did_present();
+        if (auto it = clients.find(drawing->id); it != clients.end()) it->second->did_present();
         if (auto it = media.find(drawing->id); it != media.end()) it->second->did_present();
       }
       if (submitted && backdrop) {
@@ -567,7 +572,11 @@ extern "C" int ff_host(int argc, char** argv) {
     };
     while (!stopping) {
       frame();
-      std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      // Wake for the two events a composited frame waits on: Cage presenting
+      // the last one and the browser committing the next (see loop_wait.hpp).
+      std::vector<int> wake{presentation.wake_fd()};
+      for (const auto& [id, client] : clients) wake.push_back(client->wake_fd());
+      ff::loop_wait(wake, std::chrono::milliseconds(1), std::chrono::milliseconds(4));
     }
     playback.release_input();
     clients.clear();

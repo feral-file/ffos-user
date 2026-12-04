@@ -18,6 +18,12 @@ import (
 // the core ones. A json.RawMessage, a map or a scalar is left alone. Top-level variants are not
 // lost, because unknownPlaylistMembers reads them from the original bytes.
 func stripCaseVariants(data []byte, t reflect.Type) []byte {
+	// Nearly every document has none, and finding that out by decoding and
+	// walking it cost a third of the typed decode of a large playlist. One
+	// pass over the member names settles it (members.go).
+	if !mayHoldCaseVariant(data, t) {
+		return data
+	}
 	out, changed := stripValue(data, t)
 	if !changed {
 		return data

@@ -14,4 +14,22 @@ int main() {
     if (ff::artwork_route(sources, item, source).url != observed + path)
       throw std::runtime_error("Native media lost its verified route");
   }
+  const auto expect = [](const std::string& got, const std::string& wanted) {
+    if (got != wanted) throw std::runtime_error("Unexpected document URL: " + got + " (wanted " + wanted + ")");
+  };
+  // Every host heals a bare CID with a query; other shapes pass untouched.
+  const std::string cid = "QmePX7dqW9WFdm1rvNc5hmVmyJ2JdWbKxpCGzyEFPTCuRT";
+  expect(ff::gateway_document_url("https://unlisted.example/ipfs/" + cid + "?fxhash=oo1"),
+         "https://unlisted.example/ipfs/" + cid + "/?fxhash=oo1");
+  expect(ff::gateway_document_url("https://unlisted.example/ipfs/" + cid + "/?fxhash=oo1"),
+         "https://unlisted.example/ipfs/" + cid + "/?fxhash=oo1");
+  expect(ff::gateway_document_url(source), source);
+  expect(ff::gateway_document_url("https://example.org/work?seed=1"), "https://example.org/work?seed=1");
+  // display_mode is appended the way ff-player did, byte for byte.
+  expect(ff::display_mode_url("https://example.org/work", false), "https://example.org/work?display_mode=fit");
+  expect(ff::display_mode_url("https://example.org/work?seed=1", true), "https://example.org/work?seed=1&display_mode=crop");
+  expect(ff::display_mode_url("https://example.org/work?", false), "https://example.org/work?&display_mode=fit");
+  expect(ff::display_mode_url("https://example.org/work?a=1#frag?x", false), "https://example.org/work?a=1&display_mode=fit#frag?x");
+  expect(ff::display_mode_url("https://example.org/work#frag", true), "https://example.org/work?display_mode=crop#frag");
+  expect(ff::display_mode_url("data:text/html,<p>?x</p>", true), "data:text/html,<p>?x</p>");
 }

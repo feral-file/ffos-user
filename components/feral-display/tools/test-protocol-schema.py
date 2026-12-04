@@ -93,7 +93,38 @@ with tempfile.TemporaryDirectory(prefix='ff-schema-') as directory:
             event = receive(connection)
             validator.validate(event)
             assert event['previous'] == initial['cursor'] and event['snapshot']['settings']['muted']
-            print(f'Schema validated {len(calls)+3} real C++ exchanges and a subscription event')
+            # Negotiated version 2: snapshots name their playlists, and
+            # playlist.get returns the document a reference names.
+            with socket.socket(socket.AF_UNIX) as second:
+                second.settimeout(5); second.connect(path)
+                offer = {'v': 1, 'id': 'hello2', 'method': 'hello', 'params': {'client': 'schema-test-v2', 'versions': [2, 1]}}
+                validator.validate(offer)
+                state = exchange(second, offer)
+                check(state, 'hello')
+                assert state['version'] == 2 and 'playlist' not in state['snapshot']
+                # call() sends on `connection` and fences on `generation`.
+                connection, generation = second, state['snapshot']['generation']
+                call('playback.replace', {'playlist': playlist}, 'receipt')
+                named = call('state.get', {}, 'snapshot')
+                assert 'playlist' not in named and named['playlistRef']['itemCount'] == 1
+                document = call('playlist.get', {'digest': named['playlistRef']['digest']}, 'playlistDocument')
+                assert document['playlist']['title'] == playlist['title']
+                call('state.subscribe', {}, 'subscription')
+                # A playlist too large to send inline to a version 1 reader
+                # (over 4 MiB in its snapshot): the version 2 connection casts
+                # it, and both readers' replies stay within the schema.
+                large = {'title': 'Schema large', 'items': [
+                    {'id': f'large-{i}', 'source': f'https://example.org/{i}/' + 'x' * 900} for i in range(5000)]}
+                call('playback.replace', {'playlist': large}, 'receipt')
+                named = call('state.get', {}, 'snapshot')
+                assert named['playlistRef']['itemCount'] == 5000 and named['playlistRef']['bytes'] > 4 * 1024 * 1024
+            with socket.socket(socket.AF_UNIX) as third:
+                third.settimeout(5); third.connect(path)
+                old = {'v': 1, 'id': 'hello3', 'method': 'hello', 'params': {'client': 'schema-test-v1', 'versions': [1]}}
+                state = exchange(third, old)
+                check(state, 'hello')
+                assert state['version'] == 1 and 'playlist' not in state['snapshot'] and state['snapshot']['playlistRef']['itemCount'] == 5000
+            print(f'Schema validated {len(calls)+9} real C++ exchanges and a subscription event')
     finally:
         process.terminate()
         try: process.wait(timeout=5)

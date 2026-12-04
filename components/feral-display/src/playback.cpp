@@ -3,6 +3,7 @@
 #include "ff/input.hpp"
 #include "ff/overlay.hpp"
 #include "ff/display.hpp"
+#include "ff/sha256.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -86,40 +87,53 @@ void validate_settings(const Json& p) {
   }
   if (p.contains("framing")) require(p["framing"]=="artwork"||p["framing"]=="fit"||p["framing"]=="fill", "invalid_params", "Framing must be artwork, fit or fill");
 }
-void validate_plan(const Json& plan) {
+// `playlist` is the plan's document, resolved by the caller: a plan holds a
+// reference to it once interned (documents.hpp).
+void validate_plan(const Json& plan, const Json& playlist) {
  fields(plan,{"playlist","context","playlistUrl","activationTimes","activeAt","started"});
- require(plan.contains("playlist")&&plan["playlist"].is_object()&&plan["playlist"].contains("items"),"invalid_params","Missing schedule playlist");
+ require(plan.contains("playlist")&&playlist.is_object()&&playlist.contains("items"),"invalid_params","Missing schedule playlist");
  const auto& times=plan.at("activationTimes");
- require(times.is_array()&&times.size()==plan["playlist"]["items"].size(),"invalid_params","activationTimes must match items");
+ require(times.is_array()&&times.size()==playlist["items"].size(),"invalid_params","activationTimes must match items");
  for(const auto& t:times)require(t.is_null()||t.is_number_integer(),"invalid_params","Invalid activation time");
  require(plan.value("context","curated")=="curated"||plan.value("context","curated")=="personal","invalid_params","Invalid schedule context");
  optional_text(plan,"playlistUrl",16384);
  if(plan.contains("started"))boolean(plan,"started");
  if(plan.contains("activeAt"))require(plan["activeAt"].is_null()||plan["activeAt"].is_number_integer(),"invalid_params","Invalid active cohort");
 }
-Json cohort(const Json& plan,int64_t wall,Json& active) {
- active=nullptr;
+// The latest activation time at or before `wall`, or null before the first.
+Json active_cohort(const Json& plan,int64_t wall) {
+ Json active=nullptr;
  for(const auto& t:plan["activationTimes"])if(!t.is_null()&&t.get<int64_t>()<=wall&&(active.is_null()||t.get<int64_t>()>active.get<int64_t>()))active=t;
- auto playlist=plan["playlist"];playlist["items"]=Json::array();
- for(size_t i=0;i<plan["activationTimes"].size();++i){const auto& t=plan["activationTimes"][i];if(t.is_null()||(!active.is_null()&&t==active))playlist["items"].push_back(plan["playlist"]["items"][i]);}
+ return active;
+}
+// The plan's document narrowed to the items eligible at `wall`. `source` is
+// that document, resolved by the caller. Built member by member so the full
+// item list is never copied only to be replaced.
+Json cohort(const Json& plan,const Json& source,int64_t wall,Json& active) {
+ active=active_cohort(plan,wall);
+ Json playlist=Json::object();
+ for(auto it=source.begin();it!=source.end();++it)if(it.key()!="items")playlist[it.key()]=it.value();
+ playlist["items"]=Json::array();
+ for(size_t i=0;i<plan["activationTimes"].size();++i){const auto& t=plan["activationTimes"][i];if(t.is_null()||(!active.is_null()&&t==active))playlist["items"].push_back(source["items"][i]);}
  return playlist;
 }
 
 }
 Playback::Playback(Store& store) : store_(store), state_(store.load()) {
+  load_documents(state_);
   // Validate before exposing a socket. Corruption must not start an empty cast.
   auto expected = initial_state();
   for (auto it = expected.begin(); it != expected.end(); ++it)
     require(state_.contains(it.key()) && (it.value().is_null() || (it.value().is_number_integer() && state_[it.key()].is_number_integer()) || state_[it.key()].type() == it.value().type()), "storage_corrupt", "Invalid persistent state field: " + it.key());
-  if (!state_["playlist"].is_null()) validate_playlist(state_["playlist"], true);
+  if (!state_["playlist"].is_null()) validate_playlist(doc(state_["playlist"]), true);
   validate_settings(state_["settings"]);
   validate_state();
-  if(state_.contains("cohortPlan")&&!state_["cohortPlan"].is_null()) { validate_plan(state_["cohortPlan"]);validate_playlist(state_["cohortPlan"]["playlist"], true); }
+  if(state_.contains("cohortPlan")&&!state_["cohortPlan"].is_null()) { const auto& planned=doc(state_["cohortPlan"]["playlist"]);validate_plan(state_["cohortPlan"],planned);validate_playlist(planned, true); }
   if(state_.contains("pendingUpdate")&&!state_["pendingUpdate"].is_null()){
     const auto& pending=state_["pendingUpdate"];
     fields(pending,{"id","playlist","context"});string_field(pending,"id",64);
     require(pending.contains("playlist"),"storage_corrupt","Pending refresh has no playlist");
-    validate_playlist(pending["playlist"], true);
+    validate_playlist(doc(pending["playlist"]), true);
     require(pending.value("context","")=="curated"||pending.value("context","")=="personal","storage_corrupt","Invalid pending refresh context");
   }
   if(state_.contains("updateOutcome")&&!state_["updateOutcome"].is_null()){
@@ -131,14 +145,21 @@ Playback::Playback(Store& store) : store_(store), state_(store.load()) {
   // Schema-v1 settings are optional overrides. Materialize known defaults in
   // snapshots without resetting any saved value or requiring an eager write.
   auto settings = expected["settings"]; settings.update(state_["settings"]); state_["settings"] = std::move(settings);
-  global_policy_ = store_.load_global_policy(state_);
+  bool policy_moved = false;
+  global_policy_ = store_.load_global_policy(state_, policy_moved);
+  // A state saved in the released layout carries its documents inline. Intern
+  // them before select(): a restored occurrence shares the playlist's
+  // document.
+  intern_documents(state_);
+  // The policy migration took a member out of the state; save it without it.
+  if (policy_moved) write(state_);
   if (!state_["stopped"].get<bool>() && !state_["sleeping"].get<bool>()) select();
 }
 void Playback::validate_state() const {
   require(state_["context"]=="curated"||state_["context"]=="personal","storage_corrupt","Invalid stored content context");
   require(state_["loop"]=="none"||state_["loop"]=="one"||state_["loop"]=="playlist","storage_corrupt","Invalid stored loop mode");
-  require(state_["index"].is_number_integer()&&state_["index"]>=0&&state_["index"]<=4095,"storage_corrupt","Invalid stored index");
-  const size_t count=state_["playlist"].is_null()?0:state_["playlist"]["items"].size();
+  require(state_["index"].is_number_integer()&&state_["index"]>=0&&state_["index"]<static_cast<int64_t>(max_playlist_items),"storage_corrupt","Invalid stored index");
+  const size_t count=state_["playlist"].is_null()?0:doc(state_["playlist"])["items"].size();
   require(count?state_["index"].get<size_t>()<count:state_["index"]==0,"storage_corrupt","Stored index is outside the playlist");
   require(state_["order"].size()==count,"storage_corrupt","Stored shuffle order does not match playlist");
   std::vector<bool> seen(count,false);
@@ -166,7 +187,7 @@ void Playback::validate_state() const {
     const auto& entry=state_[key];if(entry.is_null())continue;
     fields(entry,{"playlist","context","atMs","clear","id","activationTimes","playlistUrl","index"});
     if(entry.contains("id"))string_field(entry,"id",64);
-    require(entry.contains("playlist"),"storage_corrupt","Stored boot/schedule playlist is missing");validate_playlist(entry["playlist"], true);
+    require(entry.contains("playlist"),"storage_corrupt","Stored boot/schedule playlist is missing");validate_playlist(doc(entry["playlist"]), true);
     require(entry.value("context","curated")=="curated"||entry.value("context","curated")=="personal","storage_corrupt","Invalid boot/schedule context");
     if(std::string_view(key)=="schedule")require(entry.contains("atMs")&&entry["atMs"].is_number_integer()&&entry["atMs"]>0,"storage_corrupt","Invalid stored schedule time");
   }
@@ -182,13 +203,122 @@ void Playback::validate_state() const {
     }
   }
 }
+namespace {
+// The state slots that hold a playlist document. One list, so interning,
+// sweeping and saving can never disagree about where documents live.
+constexpr const char* nested_document_slots[] = {"cohortPlan", "pendingUpdate", "boot", "schedule"};
+template <typename State, typename Visit>
+void each_document_slot(State& state, Visit visit) {
+  if (state.contains("playlist")) visit(state["playlist"]);
+  for (auto key : nested_document_slots)
+    if (state.contains(key) && state[key].is_object() && state[key].contains("playlist")) visit(state[key]["playlist"]);
+}
+Json playlist_reference(const DocumentPtr& document) {
+  if (!document) return nullptr;
+  const auto& json = document->json;
+  const auto id = json.contains("id") && json["id"].is_string() ? json["id"].get<std::string>() : std::string();
+  const size_t items = json.contains("items") && json["items"].is_array() ? json["items"].size() : 0;
+  return {{"digest", document->digest}, {"id", id}, {"itemCount", items}, {"bytes", document->text.size()}};
+}
+}
 void Playback::persist(Json next) {
-  try { store_.save(next); }
+  // Code may leave a derived document inline in a slot; the state itself
+  // holds references only.
+  intern_documents(next);
+  try { write(next); }
   catch(const Error& error) {
     storage_error_=error.what();storage_retry_at_=now_+5000;++revision_;
     throw;
   }
   state_=std::move(next);storage_error_.clear();storage_retry_at_=0;++revision_;
+}
+void Playback::write(const Json& state) {
+  // The released layout while a released player could read every document;
+  // the reference layout once one is larger than it accepts, or the state
+  // with its documents inline would not fit one row (store.hpp).
+  std::vector<DocumentPtr> documents;
+  bool released = true;
+  each_document_slot(state, [&](const Json& slot) {
+    const auto document = documents_.of(slot);
+    if (!document) return;
+    documents.push_back(document);
+    const auto& items = document->json["items"];
+    if (document->text.size() > released_playlist_bytes || items.size() > released_playlist_items) released = false;
+  });
+  if (released) {
+    auto text = serialized(state);
+    if (text.size() <= max_state_bytes) { store_.save_text(text); return; }
+  }
+  store_.save_references(state.dump(), documents);
+}
+void Playback::load_documents(const Json& state) {
+  each_document_slot(state, [&](const Json& slot) {
+    if (!Documents::is_reference(slot)) return;
+    const auto& digest = slot["ref"].get_ref<const std::string&>();
+    if (documents_.find(digest)) return;
+    const auto body = store_.load_document(digest);
+    require(!body.empty(), "storage_corrupt", "A saved playlist reference names no stored document");
+    const auto document = build_document(parse(body));
+    require(document->digest == digest, "storage_corrupt", "A stored playlist does not match its digest");
+    documents_.hold(document);
+  });
+}
+void Playback::intern_documents(Json& state) {
+  each_document_slot(state, [&](Json& slot) {
+    if (slot.is_object() && !Documents::is_reference(slot)) slot = documents_.intern(std::move(slot));
+  });
+}
+void Playback::sweep_documents() {
+  std::vector<std::string> live;
+  each_document_slot(state_, [&](const Json& slot) {
+    if (Documents::is_reference(slot)) live.push_back(slot["ref"].get<std::string>());
+  });
+  // Always, not only when the table looks larger than the slot count: two
+  // slots can name one document, so the counts say nothing about orphans.
+  documents_.retain(live);
+  // Freed off the host loop when the host gave somewhere to do it.
+  auto unshared = documents_.take_unshared();
+  if (!unshared.empty() && dispose_) dispose_(std::move(unshared));
+}
+// Byte-identical to dump() of the state with every document inline, which is
+// the saved layout a released player reads. Each document's text was
+// serialized when it was admitted, so a save serializes only the small state
+// around it: at 16 MiB that serialization was two thirds of a state change
+// (feral-file/feral-file#3597, step 3).
+std::string Playback::serialized(const Json& state) const {
+  std::string text = "{";
+  // Appended in place: the text of a large document is never copied twice.
+  const auto append_slot = [&](const Json& slot) {
+    if (const auto document = documents_.of(slot)) text += document->text;
+    else text += slot.dump();
+  };
+  for (auto it = state.begin(); it != state.end(); ++it) {
+    if (text.size() > 1) text += ',';
+    text += Json(it.key()).dump(); text += ':';
+    const bool nested = std::find_if(std::begin(nested_document_slots), std::end(nested_document_slots),
+                                     [&](const char* key) { return it.key() == key; }) != std::end(nested_document_slots);
+    if (it.key() == "playlist") append_slot(it.value());
+    else if (nested && it.value().is_object()) {
+      text += '{';
+      bool first = true;
+      for (auto member = it.value().begin(); member != it.value().end(); ++member) {
+        if (!first) text += ',';
+        first = false;
+        text += Json(member.key()).dump(); text += ':';
+        if (member.key() == "playlist") append_slot(member.value());
+        else text += member.value().dump();
+      }
+      text += '}';
+    } else text += it.value().dump();
+  }
+  return text + '}';
+}
+DocumentPtr Playback::playlist_for(const std::string& digest) const {
+  if (digest.empty()) return nullptr;
+  if (auto held = documents_.find(digest)) return held;
+  if (presented_ && presented_->document && digest == presented_->document->digest) return presented_->document;
+  if (selected_ && selected_->document && digest == selected_->document->digest) return selected_->document;
+  return nullptr;
 }
 bool Playback::allowed(const Json& item, const Json& s) const {
   if (s["policy"].value("showMatureContent", false) || (s["context"] == "personal" && !s["policy"].value("strictPersonal", false))) return true;
@@ -198,14 +328,29 @@ bool Playback::allowed(const Json& item, const Json& s) const {
 }
 void Playback::validate_playlist(const Json& playlist, bool restoring) const {
   require(playlist.is_object() && playlist.contains("items") && playlist["items"].is_array(), "playlist_invalid", "Playlist must contain items");
-  require(playlist["items"].size() <= 4096, "playlist_invalid", "At most 4096 items are allowed");
-  // Leave room for occurrence snapshots and durable history within 4 MiB.
-  require(playlist.dump().size()<=1024*1024,"playlist_invalid","Playlist exceeds 1 MiB");
+  validate_playlist_document(playlist, restoring, playlist.dump().size());
+}
+void Playback::validate_cast(const Json& slot) const {
+  const auto held = documents_.of(slot);
+  if (!held) { validate_playlist(doc(slot)); return; }
+  if (held->validated || held->digest == admitted_valid_) return;
+  // Its text is already serialized: measure that, do not dump again.
+  validate_playlist_document(held->json, false, held->text.size());
+}
+void validate_playlist_document(const Json& playlist, bool restoring, size_t serialized_bytes) {
+  require(playlist.is_object() && playlist.contains("items") && playlist["items"].is_array(), "playlist_invalid", "Playlist must contain items");
+  // The caps (json.hpp). hello reports them as `limits`, and feral-controld
+  // advertises what it reads there, so there is no second copy to keep in step.
+  require(playlist["items"].size() <= max_playlist_items, "playlist_invalid", "At most 10000 items are allowed");
+  require(serialized_bytes<=max_playlist_bytes,"playlist_invalid","Playlist exceeds 16 MiB");
+  // An item cannot be larger than the document that holds it, so a small
+  // document needs no per-item serialization.
+  const bool measure_items = serialized_bytes > 65536;
   for(auto key:{"id","title","curator","dpVersion","slug","created"})optional_text(playlist,key);
   if(playlist.contains("defaults"))validate_layer(playlist["defaults"], restoring);
   for (const auto& item : playlist["items"]) {
     require(item.is_object(), "playlist_invalid", "Every item must be an object");
-    require(item.dump().size()<=65536,"playlist_invalid","Artwork item exceeds 64 KiB");
+    require(!measure_items || item.dump().size()<=65536,"playlist_invalid","Artwork item exceeds 64 KiB");
     optional_text(item,"mimeType",256);
     for(auto key:{"id","title","slug","license","ref","refHash"})optional_text(item,key);
     if (item.contains("ffCapsuleId")) {
@@ -249,6 +394,8 @@ void Playback::clear_recovery() {
 void Playback::select(bool recovering,bool skipping_failure) {
   if(!recovering && !skipping_failure)exhausted_items_.clear();
   if(!recovering){clear_recovery();presentation_failure_=nullptr;}
+  if (!recovering || !selected_ || selected_->cast_id != cast_id_ || selected_->index != state_["index"])
+    offline_slot_started_at_.reset();
   release_input();
   eos_pending_ = false;
   const bool previous_autoplay_hold = selected_ && selected_->autoplay_hold;
@@ -257,24 +404,71 @@ void Playback::select(bool recovering,bool skipping_failure) {
   engine_status_ = packaged_engine_;
   ++revision_;
   if (thermal_hold_ || state_["playlist"].is_null() || state_["stopped"] == true || state_["sleeping"] == true) { presented_.reset(); return; }
-  const auto& items = state_["playlist"]["items"];
+  // The document outlives every state change below: selected_ shares it.
+  const auto document = documents_.of(state_["playlist"]);
+  require(static_cast<bool>(document), "storage_corrupt", "The current playlist is not held");
+  const auto& playlist = document->json;
+  const auto& items = playlist["items"];
   if (items.empty()) { presented_.reset(); return; }
   int index = state_["index"].get<int>();
   require(index >= 0 && index < static_cast<int>(items.size()), "storage_corrupt", "Selection is outside playlist");
-  if (!allowed(items[index], state_) || held_slot_blocked(state_["playlist"], index, state_)) {
+  if (!allowed(items[index], state_) || held_slot_blocked(playlist, index, state_)) {
+    offline_slot_started_at_.reset();
     if (waiting_for_refresh_activation()) { presented_.reset(); return; }
     auto found = std::find_if(items.begin(), items.end(), [&](const Json& item) { return allowed(item, state_); });
     if (found == items.end()) { presented_.reset(); return; }
     auto next = state_; next["index"] = index = static_cast<int>(found - items.begin()); persist(std::move(next));
   }
-  auto defaults=state_["playlist"].value("defaults",Json::object());
-  const auto& item = state_["playlist"]["items"][index];
+  auto defaults=playlist.value("defaults",Json::object());
+  const auto& item = items[index];
   selected_ = Occurrence{uuid(), item, resolve_display(state_["settings"], defaults, item), index, generation_, "loading", "", false,
-    defaults,state_["context"].get<std::string>(),state_["playlist"].value("title",""),state_["playlist"].value("curator",""),
-    state_["playlist"],state_.value("playlistUrl", ""),cast_id_};
-  selected_->autoplay_hold = recovering ? previous_autoplay_hold :
-      !global_policy_.at("autoplay").get<bool>() || !selected_->display.value("autoplay", true);
-  selected_at_ = now_;
+    defaults,state_["context"].get<std::string>(),playlist.value("title",""),playlist.value("curator",""),
+    document,state_.value("playlistUrl", ""),cast_id_};
+  // Only the device-wide permission holds a work. An authored
+  // `display.autoplay: false` is read nowhere on purpose: the FF1 always
+  // plays, and no controller can release a per-work hold (ff-player 3.1.0).
+  selected_->autoplay_hold = recovering ? previous_autoplay_hold : !global_policy_.at("autoplay").get<bool>();
+  selected_at_ = progress_at_ = now_;
+}
+bool Playback::showing(int index) const {
+  return selected_ && presented_ && presented_->id == selected_->id && selected_->stage == "presented" &&
+         selected_->index == index;
+}
+// A cast that lands on the work already on screen (same slot, identical
+// item) keeps its renderer: re-sending a playlist must not restart a
+// generative work. The occurrence moves to the new cast and generation so
+// status, history and later refreshes describe the document now in force;
+// its display is resolved again because the new document may style it
+// differently.
+bool Playback::adopt_presented() {
+  if (state_["playlist"].is_null() || state_["stopped"] == true || state_["sleeping"] == true || thermal_hold_) return false;
+  const auto document = documents_.of(state_["playlist"]);
+  require(static_cast<bool>(document), "storage_corrupt", "The current playlist is not held");
+  const auto& playlist = document->json;
+  const auto& items = playlist["items"];
+  const int index = state_["index"].get<int>();
+  if (!showing(index) || index >= static_cast<int>(items.size())) return false;
+  const auto& item = items[index];
+  // The whole item must match: a renderer is built from more than its source
+  // (loop, autoplay, manifest), and only an identical item is surely the same.
+  if (item != selected_->item) return false;
+  if (!allowed(item, state_) || held_slot_blocked(playlist, index, state_)) return false;
+  // eos_pending_ is kept: a kept renderer that already ended must still advance.
+  exhausted_items_.clear(); clear_recovery(); presentation_failure_ = nullptr;
+  auto& kept = *selected_;
+  kept.item = item; kept.generation = generation_; kept.cast_id = cast_id_;
+  kept.defaults = playlist.value("defaults", Json::object());
+  kept.context = state_["context"].get<std::string>();
+  kept.playlist_title = playlist.value("title", ""); kept.curator = playlist.value("curator", "");
+  kept.document = document; kept.playlist_url = state_.value("playlistUrl", "");
+  kept.adjustment = Json::object();
+  refresh_display(kept);
+  presented_ = selected_;
+  // Restart the pause clock too, as presented() does: the time paused so
+  // far belongs to the old slot and must not be added to the new one.
+  offline_slot_started_at_ = pause_at_ = now_;
+  ++revision_;
+  return true;
 }
 bool Playback::media_paused(const std::string& occurrence) const {
   // Decode the first frame while paused, then start only once the host has
@@ -287,14 +481,16 @@ void Playback::replace(Json& next, const Json& p) {
   fields(p, {"playlist", "index", "context", "playlistUrl", "boot", "onlyIfNoPlaylist", "activationTimes"});
   for(auto key:{"boot","onlyIfNoPlaylist"})if(p.contains(key))boolean(p,key);
   require(p.contains("playlist"), "invalid_params", "Missing playlist");
-  validate_playlist(p["playlist"]);
+  validate_cast(p["playlist"]);
   optional_text(p,"playlistUrl",16384);
   next["cohortPlan"] = nullptr;
-  next["playlist"] = p["playlist"];
+  // One document, shared: a reference when the caller passed one, and
+  // interned here when it passed the document itself.
+  next["playlist"] = Documents::is_reference(p["playlist"]) ? p["playlist"] : documents_.intern(p["playlist"]);
   next["context"] = p.value("context", "curated");
   require(next["context"] == "curated" || next["context"] == "personal", "invalid_params", "Invalid content context");
-  const auto& items = next["playlist"]["items"];
-  if(p.contains("index")) require(p["index"].is_number_integer() && p["index"] >= 0 && p["index"] <= 4096, "invalid_params", "Invalid playlist index");
+  const auto& items = doc(next["playlist"])["items"];
+  if(p.contains("index")) require(p["index"].is_number_integer() && p["index"] >= 0 && p["index"] <= max_playlist_items, "invalid_params", "Invalid playlist index");
   int index = p.value("index", 0);
   require(index >= 0 && (items.empty() ? index == 0 : index < static_cast<int>(items.size())), "invalid_params", "Index out of bounds");
   bool any = items.empty();
@@ -305,12 +501,14 @@ void Playback::replace(Json& next, const Json& p) {
   }
   next["index"] = index;
   next["playlistUrl"] = p.value("playlistUrl", "");
-  if(p.value("boot",false)){auto boot=p;boot.erase("boot");boot.erase("onlyIfNoPlaylist");next["boot"]=boot;}
+  if(p.value("boot",false)){auto boot=p;boot.erase("boot");boot.erase("onlyIfNoPlaylist");boot["playlist"]=next["playlist"];next["boot"]=boot;}
   next["stopped"] = items.empty(); next["paused"] = false; next["schedule"] = nullptr;
   next["scheduleOutcome"] = nullptr;
   next["pendingUpdate"] = nullptr; next["updateOutcome"] = nullptr;
-  // Each explicit cast starts a fresh playback mode, matching CanvasService.
-  next["shuffle"] = false; next["loop"] = "playlist";
+  // Shuffle is an order of the previous list and does not carry over. Repeat
+  // is the device's own setting: a viewer who chose Repeat one keeps it for
+  // every work they display until they change it (ff-player 3.1.0).
+  next["shuffle"] = false;
   std::vector<int> order(items.size()); std::iota(order.begin(), order.end(), 0);
   next["order"] = order;
 }
@@ -319,14 +517,20 @@ int Playback::prepare_replace(Json& next,const Json& p){
     replace(next,p);
     // Conditional fallback is checked at the serialized commit boundary, not
     // before controld performs a network fetch that can race a newer cast.
-    if(p.value("onlyIfNoPlaylist",false)&&!state_["playlist"].is_null()&&!state_["playlist"]["items"].empty())
+    // A stopped playlist is retained but plays nothing, so the fallback may
+    // replace it (ff-player cleared the cast on Disconnect).
+    if(p.value("onlyIfNoPlaylist",false)&&!state_["playlist"].is_null()&&!doc(state_["playlist"])["items"].empty()&&state_["stopped"]==false)
       return 0;
     bool reselection = true;
     if(p.contains("activationTimes")){
-      Json plan={{"playlist",p["playlist"]},{"context",p.value("context","curated")},{"playlistUrl",p.value("playlistUrl","")},{"activationTimes",p["activationTimes"]},{"started",true}};
-      validate_plan(plan);Json active;
+      // replace() above interned the whole document; the plan and the boot
+      // entry below share it.
+      const Json whole=next["playlist"];
+      const auto& source=doc(whole);
+      Json plan={{"playlist",whole},{"context",p.value("context","curated")},{"playlistUrl",p.value("playlistUrl","")},{"activationTimes",p["activationTimes"]},{"started",true}};
+      validate_plan(plan,source);Json active;
       auto wall=clock_started_?wall_now_:std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-      auto list=cohort(plan,wall,active);plan["activeAt"]=active;
+      auto list=cohort(plan,source,wall,active);plan["activeAt"]=active;
       if(list["items"].empty()){
         next=state_;reselection=false;
         // Keep the current artwork until activation, but retire superseded
@@ -338,13 +542,13 @@ int Playback::prepare_replace(Json& next,const Json& p){
         // Preserve an eligible requested occurrence after cohort filtering.
         // A future start item cannot bypass its displayAt boundary.
         if(p.contains("index")) {
-          const auto& requested=p["playlist"]["items"][p["index"].get<size_t>()];
+          const auto& requested=source["items"][p["index"].get<size_t>()];
           for(size_t i=0;i<list["items"].size();++i)if(list["items"][i]==requested){index=i;break;}
         }
         replace(next,{{"playlist",list},{"index",index},{"context",plan["context"]},{"playlistUrl",plan["playlistUrl"]}});
       }
       next["cohortPlan"]=plan;
-      if(p.value("boot",false)) { next["boot"]={{"playlist",p["playlist"]},{"context",plan["context"]},{"activationTimes",plan["activationTimes"]},{"playlistUrl",plan["playlistUrl"]}}; if(p.contains("index"))next["boot"]["index"]=p["index"]; }
+      if(p.value("boot",false)) { next["boot"]={{"playlist",whole},{"context",plan["context"]},{"activationTimes",plan["activationTimes"]},{"playlistUrl",plan["playlistUrl"]}}; if(p.contains("index"))next["boot"]["index"]=p["index"]; }
     }
  return reselection?2:1;
 }
@@ -354,19 +558,28 @@ void Playback::import_legacy(const Json& records) {
   for (auto key : {"contentPolicy", "castInfo", "boot_playlist"})
     require(records.contains(key), "invalid_params", "Incomplete legacy storage export");
   if (!records["contentPolicy"].is_null()) command("policy.set", records["contentPolicy"]);
+  // The updater returns to the old root when this import throws, and the next
+  // nightly OTA would retry the same records forever. A saved setting, boot
+  // playlist, cast or schedule that the native validators reject (unknown
+  // scaling or label mode, oversized playlist, unsupported source, every work
+  // blocked by policy) is therefore dropped, not fatal: the device upgrades
+  // and plays what remains, or idles. The content policy above stays fatal on
+  // purpose: dropping it would fall back to a more permissive policy.
+  //
+  // Each setting is imported on its own so one bad value keeps the defaults
+  // of that key only, not of every saved preference.
   Json settings = Json::object();
   auto display = records.value("displaySettings", Json(nullptr));
   for (auto key : {"scaling", "framing", "tombstone"})
     if (display.contains(key)) settings[key] = display[key];
   if (records.contains("defaultItemDuration")) settings["durationSeconds"] = records["defaultItemDuration"];
-  if (!settings.empty()) command("settings.set", settings);
-  // The updater returns to the old root when this import throws, and the next
-  // nightly OTA would retry the same records forever. A saved boot playlist,
-  // cast or schedule that the native validators reject (oversized playlist,
-  // unsupported source, every work blocked by policy) is therefore dropped,
-  // not fatal: the device upgrades and plays what remains, or idles. The
-  // content policy above stays fatal on purpose: dropping it would fall back
-  // to a more permissive policy.
+  for (const auto& [key, value] : settings.items()) {
+    try {
+      command("settings.set", {{key, value}});
+    } catch (const std::exception& error) {
+      std::cerr << "Legacy setting " << key << " not imported: " << error.what() << '\n';
+    }
+  }
   const auto& boot = records["boot_playlist"];
   if (!boot.is_null()) {
     try {
@@ -389,7 +602,8 @@ void Playback::import_legacy(const Json& records) {
   }
   if (!cast_imported && !state_["boot"].is_null()) {
     try {
-      command("playback.replace", state_["boot"]);
+      // The saved entry holds a reference, which command() refuses.
+      dispatch("playback.replace", state_["boot"]);
     } catch (const std::exception& error) {
       std::cerr << "Legacy boot playback not started: " << error.what() << '\n';
     }
@@ -441,7 +655,7 @@ void Playback::import_legacy_cast(const Json& cast) {
     if (cast.value("shuffle", false)) {
       auto next = state_;
       next["shuffle"] = true;
-      if (!order.is_null() && order.size() == next["playlist"]["items"].size()) next["order"] = order;
+      if (!order.is_null() && order.size() == doc(next["playlist"])["items"].size()) next["order"] = order;
       persist(std::move(next));
     }
     if (cast.value("isPaused", false)) command("playback.pause", {{"paused", true}});
@@ -460,7 +674,7 @@ void Playback::system_boot(const std::string& id){
     auto params=state_["boot"];params.erase("clear");params.erase("id");params.erase("atMs");
     // Older refreshes could leave the saved index beyond the new playlist.
     const bool stale_index = params.contains("index") && params["index"] > 0 &&
-                             params["index"] >= params["playlist"]["items"].size();
+                             params["index"] >= doc(params["playlist"])["items"].size();
     if (stale_index) params["index"] = 0;
     try{action=prepare_replace(next,params);}
     catch(const Error& error){
@@ -481,8 +695,21 @@ void Playback::system_boot(const std::string& id){
   if(action){++generation_;if(!same_hold)cast_id_=uuid();if(action==2)select();}
 }
 
-Json Playback::command(std::string_view method, const Json& p) {
+Json Playback::command(std::string_view method, const Json& p, bool admitted) {
   require(p.is_object(), "invalid_params", "params must be an object");
+  // A reference names a document this runtime already holds. Only internal
+  // callers (a saved boot or schedule entry, through dispatch()) and the
+  // protocol layer after admit() may pass one. To any other caller it is what
+  // it always was: an object without items.
+  require(admitted || !p.contains("playlist") || !Documents::is_reference(p["playlist"]), "playlist_invalid", "Playlist must contain items");
+  // Superseded documents go once the operation is over, whether it succeeded
+  // or threw: a caller that asks for one afterwards must not be served it.
+  struct Sweep { Playback& self; ~Sweep() { self.admitted_valid_.clear(); self.sweep_documents(); } } sweep{*this};
+  return dispatch(method, p);
+}
+Json Playback::dispatch(std::string_view method, const Json& p) {
+  // On the socket Protocol answers these itself, in the connection's form
+  // (protocol version 1 or 2). This path serves in-process callers only.
   if (method == "state.get" || method == "health.get") { fields(p, {}); return snapshot(); }
   if (method == "history.list") { fields(p, {}); return {{"records", state_["history"]}, {"incomplete", state_["historyIncomplete"]}, {"activeOccurrence", presented_ ? Json(presented_->id) : Json(nullptr)}}; }
   if (method == "history.resolve") {
@@ -534,23 +761,32 @@ Json Playback::command(std::string_view method, const Json& p) {
     require(timed || (!state_["playlist"].is_null() && state_["stopped"] == false),
             "stale_generation", "Timed source no longer owns playback");
     const auto& previous = timed ? state_["cohortPlan"] : state_;
-    Json plan = {{"playlist", previous["playlist"]}, {"context", previous["context"]},
+    Json plan = {{"playlist", nullptr}, {"context", previous["context"]},
                  {"playlistUrl", previous["playlistUrl"]}, {"started", true}};
     require(p.contains("items"),"invalid_params","Missing items");
-    if (plan["playlist"]["items"] != p["items"]) {
-      plan["playlist"].erase("signature");
-      plan["playlist"].erase("signatures");
-    }
+    // The refreshed document: the previous one with the new items. Built
+    // member by member, so the old item list is never copied.
+    const auto& before = doc(previous["playlist"]);
+    const bool items_changed = before["items"] != p["items"];
+    Json refreshed = Json::object();
+    for (auto it = before.begin(); it != before.end(); ++it)
+      if (it.key() != "items" && !(items_changed && (it.key() == "signature" || it.key() == "signatures")))
+        refreshed[it.key()] = it.value();
     if (p.contains("retireBlockedCurrent")) boolean(p,"retireBlockedCurrent");
     require(previous["context"]!="curated" || p.value("context","curated")!="personal",
             "invalid_params","Refresh cannot reclassify curated playback as personal");
-    plan["playlist"]["items"]=p["items"];plan["activationTimes"]=p["activationTimes"];
-    plan["context"]=p.value("context",plan["context"].get<std::string>());validate_plan(plan);validate_playlist(plan["playlist"]);
-    Json active;auto list=cohort(plan,clock_started_?wall_now_:wall_ms(),active);plan["activeAt"]=active;
+    refreshed["items"]=p["items"];plan["activationTimes"]=p["activationTimes"];
+    plan["context"]=p.value("context",plan["context"].get<std::string>());
+    plan["playlist"]=Json::object();validate_plan(plan,refreshed);validate_playlist(refreshed);
+    // Interned once it is valid; the plan, and anything compared with it,
+    // holds the reference.
+    plan["playlist"]=documents_.intern(std::move(refreshed));
+    const auto& planned=doc(plan["playlist"]);
+    Json active;auto list=cohort(plan,planned,clock_started_?wall_now_:wall_ms(),active);plan["activeAt"]=active;
     if(list["items"].empty()){
       plan["started"] = false;
       auto next=state_;
-      const auto& items = plan["playlist"]["items"];
+      const auto& items = planned["items"];
       auto policy = state_;
       policy["context"] = plan["context"];
       const bool retain_frame = presented_ && presented_->cast_id == cast_id_;
@@ -570,7 +806,7 @@ Json Playback::command(std::string_view method, const Json& p) {
       } else if (restore_frame) {
         // A refresh can arrive after the next slot starts loading but before it
         // reaches the screen. Only the frame already on screen may finish.
-        next["playlist"] = presented_->playlist;
+        next["playlist"] = documents_.intern(presented_->document);
         next["context"] = presented_->context;
         next["playlistUrl"] = presented_->playlist_url;
         update_order(next, presented_->index);
@@ -604,15 +840,22 @@ Json Playback::command(std::string_view method, const Json& p) {
         require(sources["gatewayHosts"].is_array() && sources["gatewayHosts"].size() <= 1024, "invalid_params", "Invalid gateway host list");
         for (const auto& host : sources["gatewayHosts"]) require(host.is_string() && host.get_ref<const std::string&>().size() <= 253, "invalid_params", "Invalid gateway host");
       }
-      sources_changed = connectivity_known_ && sources != artwork_sources_;
+      sources_changed = connectivity_known_ && !connectivity_assumed_ && sources != artwork_sources_;
       artwork_sources_ = sources;
     }
-    bool was_online=online_;online_=online;connectivity_known_=true;
+    // A work that failed while online was only assumed had no gateway
+    // routing; retry it now that the real report has supplied the sources.
+    const bool was_assumed=connectivity_assumed_;
+    bool was_online=online_;online_=online;connectivity_known_=true;connectivity_assumed_=false;
+    const bool went_offline = was_online && !online_;
+    if (went_offline && selected_ && presented_ && selected_->id == presented_->id &&
+        !offline_slot_started_at_)
+      offline_slot_started_at_ = presented_at_;
     // An offline edge replaces the browser network namespace. Keep the old
     // presentation until the isolated replacement has a frame. An online edge
     // only retries failed/incomplete replay; healthy works keep their state.
     bool incomplete_offline=!media_status_.is_null()&&media_status_.value("offline",false)&&(media_status_.value("cacheMisses",uint64_t{0})>0||media_status_.value("unsupportedWorkerTargets",uint64_t{0})>0);
-    if(selected_&&(sources_changed||(was_online&&!online_)||(!was_online&&online_&&(selected_->stage=="failed"||incomplete_offline)))){clear_recovery();select(true);}
+    if(selected_&&(sources_changed||went_offline||((!was_online||was_assumed)&&online_&&(selected_->stage=="failed"||incomplete_offline)))){clear_recovery();select(true);}
     ++revision_;return {{"outcome","applied"}};
   }
   if (method == "display.rejected") {
@@ -688,17 +931,21 @@ Json Playback::command(std::string_view method, const Json& p) {
   }
   else if (method == "playback.select") {
     fields(p, {"index"}); require(!next["playlist"].is_null() && p.contains("index") && p["index"].is_number_integer(), "invalid_params", "Missing playlist or index");
-    require(p["index"] >= 0 && p["index"] <= 4096, "invalid_params", "Invalid playlist index");
+    require(p["index"] >= 0 && p["index"] <= max_playlist_items, "invalid_params", "Invalid playlist index");
     int index = p["index"].get<int>();
-    require(index >= 0 && index < static_cast<int>(next["playlist"]["items"].size()), "invalid_params", "Index out of bounds");
+    require(index >= 0 && index < static_cast<int>(doc(next["playlist"])["items"].size()), "invalid_params", "Index out of bounds");
     if (waiting_for_refresh_activation() && index != next["index"]) {
       require(apply_pending_update(index), "invalid_params", "Selected work is outside the eligible cohort");
       return {{"outcome",selected_ ? "accepted" : "applied"},{"generation",generation_},{"revision",revision_},
               {"occurrence",selected_ ? Json(selected_->id) : Json(nullptr)}};
     }
-    require(allowed(next["playlist"]["items"][index], next) && !held_slot_blocked(next["playlist"], index, next),
+    require(allowed(doc(next["playlist"])["items"][index], next) && !held_slot_blocked(doc(next["playlist"]), index, next),
             "content_blocked", "Selected work is blocked");
-    next["index"] = index; next["stopped"] = false; reselection = true;
+    // Jumping to the work already on screen starts its slot again and leaves
+    // the renderer alone, as the 3.1.0 timeline did.
+    const bool on_screen = state_["stopped"] == false && showing(index) && selected_->cast_id == cast_id_;
+    next["index"] = index; next["stopped"] = false; reselection = !on_screen;
+    if (on_screen) offline_slot_started_at_ = pause_at_ = now_;
   } else if (method == "playback.refresh") { fields(p, {}); require(selected_.has_value(), "no_artwork", "No active artwork to refresh"); reselection = true; }
   else if (method == "playback.stop" || method == "playback.cancel") { fields(p, {}); next["stopped"] = true; next["cohortPlan"]=nullptr; next["schedule"]=nullptr; next["pendingUpdate"]=nullptr; next["updateOutcome"]=nullptr; reselection = generation = true; }
   else if (method == "playback.sleep") { fields(p, {"sleeping"}); next["sleeping"] = boolean(p, "sleeping"); reselection = next["sleeping"] != state_["sleeping"]; }
@@ -708,8 +955,8 @@ Json Playback::command(std::string_view method, const Json& p) {
     if (p.contains("loop")) { require(p["loop"] == "none" || p["loop"] == "playlist" || p["loop"] == "one", "invalid_params", "Invalid loop mode"); next["loop"] = p["loop"]; }
     if (p.contains("shuffle")) {
       next["shuffle"] = boolean(p, "shuffle");
-      require(!next["playlist"].is_null() && !next["playlist"]["items"].empty(), "invalid_params", "No playlist to shuffle");
-      std::vector<int> order(next["playlist"]["items"].size());
+      require(!next["playlist"].is_null() && !doc(next["playlist"])["items"].empty(), "invalid_params", "No playlist to shuffle");
+      std::vector<int> order(doc(next["playlist"])["items"].size());
       std::iota(order.begin(),order.end(),0);
       if (next["shuffle"] == true) {
         // Anchor the current slot, not its URL: adjacent equal-URL works are
@@ -727,18 +974,18 @@ Json Playback::command(std::string_view method, const Json& p) {
     require(p.contains("version")&&p["version"].is_number_integer()&&p["version"] == 1, "invalid_params", "Unsupported content policy version");
     next["policy"] = {{"version", 1}, {"showMatureContent", boolean(p, "showMatureContent")}, {"strictPersonal", boolean(p, "strictPersonal")}, {"blockUnratedCurated", boolean(p, "blockUnratedCurated")}};
     reselection = !selected_ || !allowed(selected_->item, next) ||
-                  (selected_->cast_id == cast_id_ && held_slot_blocked(selected_->playlist, selected_->index, next));
+                  (selected_->cast_id == cast_id_ && held_slot_blocked(selected_->playlist(), selected_->index, next));
   } else if (method == "schedule.set" || method == "boot.set") {
     fields(p, {"playlist", "context", "atMs", "clear", "index", "playlistUrl", "activationTimes"});
     auto key = method == "boot.set" ? "boot" : "schedule";
     if (p.value("clear", false)) next[key] = nullptr;
     else {
-      require(p.contains("playlist"), "invalid_params", "Missing playlist"); validate_playlist(p["playlist"]);
+      require(p.contains("playlist"), "invalid_params", "Missing playlist"); validate_cast(p["playlist"]);
       require(p.value("context","curated")=="curated"||p.value("context","curated")=="personal","invalid_params","Invalid content context");
       if (method == "schedule.set") require(p.contains("atMs") && p["atMs"].is_number_integer() && p["atMs"].get<int64_t>() > 0, "invalid_params", "Invalid schedule timestamp");
       optional_text(p,"playlistUrl",16384);
-      if(p.contains("index"))require(p["index"].is_number_integer()&&p["index"]>=0&&(p["playlist"]["items"].empty()?p["index"]==0:p["index"]<p["playlist"]["items"].size()),"invalid_params","Invalid scheduled index");
-      if(p.contains("activationTimes")){auto plan=p;plan.erase("atMs");plan.erase("clear");plan.erase("index");validate_plan(plan);}
+      if(p.contains("index"))require(p["index"].is_number_integer()&&p["index"]>=0&&(doc(p["playlist"])["items"].empty()?p["index"]==0:p["index"]<doc(p["playlist"])["items"].size()),"invalid_params","Invalid scheduled index");
+      if(p.contains("activationTimes")){Json plan=Json::object();for(auto it=p.begin();it!=p.end();++it)if(it.key()!="atMs"&&it.key()!="clear"&&it.key()!="index"&&it.key()!="playlist")plan[it.key()]=it.value();plan["playlist"]=Json::object();validate_plan(plan,doc(p["playlist"]));}
       next[key] = p;
       if(method=="schedule.set")next[key]["id"]=uuid();
     }
@@ -752,7 +999,7 @@ Json Playback::command(std::string_view method, const Json& p) {
     // not borrow the incoming cast's potentially more permissive context.
     auto presented_policy=state_;presented_policy["context"]=presented_->context;
     if(!allowed(presented_->item,presented_policy) ||
-       (presented_->cast_id == cast_id_ && held_slot_blocked(presented_->playlist, presented_->index, state_))){release_input();presented_.reset();}
+       (presented_->cast_id == cast_id_ && held_slot_blocked(presented_->playlist(), presented_->index, state_))){release_input();presented_.reset();}
   }
   if (method == "playback.pause") {
     if (selected_) selected_->autoplay_hold = false;
@@ -763,29 +1010,79 @@ Json Playback::command(std::string_view method, const Json& p) {
     if (presented_) refresh_display(*presented_);
   }
   if (generation) { ++generation_; cast_id_=uuid(); }
+  if (reselection && method == "playback.replace" && adopt_presented()) reselection = false;
   if (reselection) select();
   if (state_["paused"] == true && !was_paused) pause_at_ = now_;
-  if (state_["paused"] == false && was_paused) presented_at_ += now_ - pause_at_;
+  if (state_["paused"] == false && was_paused) {
+    const auto paused_time = now_ - pause_at_;
+    presented_at_ += paused_time;
+    if (offline_slot_started_at_) *offline_slot_started_at_ += paused_time;
+  }
   return {{"outcome", reselection && selected_ ? "accepted" : "applied"}, {"generation", generation_}, {"revision", revision_}, {"occurrence", selected_ ? Json(selected_->id) : Json(nullptr)}};
+}
+bool Playback::offline_playback_degraded() const {
+  if (!connectivity_known_ || online_) return false;
+  if (display_rejected()) return true;
+  if (!selected_ || selected_->stage == "presented") return false;
+  const auto& source = selected_->item.at("source").get_ref<const std::string&>();
+  // These works have no live source to reconnect to. Keep their own error.
+  if (source.starts_with("data:") || !local_artwork_name(source).empty() ||
+      selected_->item.contains("ffCapsuleId"))
+    return false;
+  return selected_->stage == "failed" || !recovery_error_.empty() || !presentation_failure_.is_null();
+}
+bool Playback::setup_active() const {
+  if (!overlay_.is_object() || overlay_.value("owner", "") != "setup") return false;
+  // A saved work that is loading gets the loading cover, not the artwork.
+  return !overlay().is_null() || !selected_;
 }
 Json Playback::overlay() const {
   // A reconnect advisory can yield before presentation. Waiting for presented()
   // here would deadlock because the overlay itself blocks presentation.
+  // Setup narration that paints nothing (scanning, connecting, finalizing,
+  // join_failed, setup_error) must not hold the wall either: with no panel
+  // to explain it, a held work would look frozen. The request stays stored
+  // so a later hide by its owner still matches.
+  if (overlay_.is_object() && overlay_panel(overlay_).empty()) return nullptr;
   if (overlay_.is_object() && overlay_.value("owner", "") == "setup" &&
-      (overlay_.value("state", "") == "connecting" ||
-       (overlay_.contains("fields") && overlay_["fields"].value("passive",false))) && connectivity_known_ && !online_ &&
+      overlay_.contains("fields") && overlay_["fields"].value("passive",false) && connectivity_known_ && !online_ &&
       (presented_ || (selected_ && selected_->frame_available && selected_->stage != "failed")))
     return nullptr;
   return overlay_;
 }
 
-Json Playback::snapshot() const {
+size_t Playback::inline_document_bytes() const {
+  const auto bytes_of = [&](const Json& slot) { const auto held = documents_.of(slot); return held ? held->text.size() : size_t(0); };
+  size_t total = bytes_of(state_["playlist"]);
+  if (presented_ && presented_->document) total += presented_->document->text.size();
+  const auto& stored_schedule = state_["schedule"];
+  if (stored_schedule.is_object() && stored_schedule.contains("playlist")) total += bytes_of(stored_schedule["playlist"]);
+  if (!selected_ && !presented_ && state_.contains("cohortPlan") && state_["cohortPlan"].is_object())
+    total += bytes_of(state_["cohortPlan"]["playlist"]);
+  return total;
+}
+Json Playback::snapshot(bool references) const {
   Json waiting_source = nullptr;
   if (!selected_ && !presented_ && state_.contains("cohortPlan") && !state_["cohortPlan"].is_null()) {
     const auto& plan = state_["cohortPlan"];
-    waiting_source = {{"playlist",plan["playlist"]},{"playlistUrl",plan["playlistUrl"]},{"context",plan["context"]}};
+    waiting_source = {{"playlistUrl",plan["playlistUrl"]},{"context",plan["context"]}};
+    if (references) waiting_source["playlistRef"] = playlist_reference(documents_.of(plan["playlist"]));
+    else waiting_source["playlist"] = doc(plan["playlist"]);
   }
-  return {{"waitingSource",std::move(waiting_source)},{"instance", instance_}, {"generation", generation_}, {"revision", revision_}, {"protection",{{"thermal",thermal_hold_},{"serviceFailure",service_failure_}}},
+  // The documents are added last, in one form or the other, so the reference
+  // form never copies a document only to discard it.
+  const auto& stored_schedule = state_["schedule"];
+  Json schedule = nullptr;
+  if (stored_schedule.is_object() && stored_schedule.contains("playlist")) {
+    schedule = Json::object();
+    for (auto it = stored_schedule.begin(); it != stored_schedule.end(); ++it)
+      if (it.key() != "playlist") schedule[it.key()] = it.value();
+    if (references) schedule["playlistRef"] = playlist_reference(documents_.of(stored_schedule["playlist"]));
+    else schedule["playlist"] = doc(stored_schedule["playlist"]);
+  } else {
+    schedule = stored_schedule;
+  }
+  Json snapshot = {{"waitingSource",std::move(waiting_source)},{"instance", instance_}, {"generation", generation_}, {"revision", revision_}, {"protection",{{"thermal",thermal_hold_},{"serviceFailure",service_failure_}}},
           {"host", "responsive"}, {"engine",engine_status_}, {"notice",runtime_notice()}, {"renderer", selected_ ? selected_->stage : "absent"},
           {"storage", {{"health",storage_error_.empty()?"available":"write_failed"},{"error",storage_error_}}},
           {"presentationFailure",presentation_failure_},
@@ -796,17 +1093,28 @@ Json Playback::snapshot() const {
             {"retryDelayMs",recovery_at_?1000<<recovery_attempt_:0}}},
           {"selected", occurrence_json(selected_)}, {"presented", occurrence_json(presented_)},
           {"presentedOwnsCast", presented_ && presented_->cast_id == cast_id_},
-          {"presentedPlaylist", presented_ ? presented_->playlist : Json(nullptr)},
           {"presentedPlaylistUrl", presented_ ? presented_->playlist_url : ""},
           {"stopped", state_["stopped"]}, {"sleeping", state_["sleeping"]}, {"paused", state_["paused"]},
-          {"playlist", state_["playlist"]}, {"playlistUrl", state_.value("playlistUrl", "")},
+          {"playlistUrl", state_.value("playlistUrl", "")},
           {"artworkPermissions", global_policy_},
           {"loop", state_["loop"]}, {"shuffle", state_["shuffle"]}, {"settings", state_["settings"]},
+          // Document indices of the current playlist in play order. Controllers
+          // list and step the queue in this order; it differs from document
+          // order only while shuffled.
+          {"order", state_.value("order", Json::array())},
           {"context", state_["context"]}, {"overlay", overlay()}, {"online", online_}, {"connectivityKnown",connectivity_known_}, {"media",media_status_}, {"mediaPaused",media_paused()},
-          {"schedule",state_["schedule"]},{"scheduleOutcome",state_.value("scheduleOutcome",Json(nullptr))},
+          {"schedule",std::move(schedule)},{"scheduleOutcome",state_.value("scheduleOutcome",Json(nullptr))},
           {"pendingUpdate",state_.value("pendingUpdate",Json(nullptr)).is_null()?Json(nullptr):Json{
-            {"id",state_["pendingUpdate"]["id"]},{"itemCount",state_["pendingUpdate"]["playlist"]["items"].size()}}},
+            {"id",state_["pendingUpdate"]["id"]},{"itemCount",doc(state_["pendingUpdate"]["playlist"])["items"].size()}}},
           {"updateOutcome",state_.value("updateOutcome",Json(nullptr))}};
+  if (references) {
+    snapshot["playlistRef"] = playlist_reference(documents_.of(state_["playlist"]));
+    snapshot["presentedPlaylistRef"] = presented_ ? playlist_reference(presented_->document) : Json(nullptr);
+  } else {
+    snapshot["playlist"] = doc(state_["playlist"]);
+    snapshot["presentedPlaylist"] = presented_ ? presented_->playlist() : Json(nullptr);
+  }
+  return snapshot;
 }
 void Playback::runtime_notice(const std::string& id,const std::string& message){
  if(!selected_||selected_->id!=id)return;
@@ -817,6 +1125,9 @@ void Playback::media_status(const std::string& id,const Json& status) {
   if(!selected_||selected_->id!=id||now_-media_status_at_<1000)return;
   media_status_=status;media_status_["occurrence"]=id;media_status_["sampledAtMs"]=wall_ms();
   ++revision_;media_status_at_=now_;
+}
+void Playback::progress(const std::string& id) {
+  if (selected_ && selected_->id == id) progress_at_ = now_;
 }
 void Playback::committed(const std::string& id) {
   if (!selected_ || selected_->id != id || selected_->stage == "failed") return;
@@ -843,7 +1154,12 @@ void Playback::presented(const std::string& id) {
   if (!selected_ || selected_->id != id || !selected_->navigation_committed || selected_->stage == "failed" || (presented_ && presented_->id == id)) return;
   selected_->stage = "presented"; presented_ = selected_; presented_at_ = now_; ++revision_;
   presentation_failure_=nullptr;
-  if(state_["paused"]==true)pause_at_=now_;
+  if (state_["paused"] == true) {
+    // A replacement may present during a pause. Count the prior paused time
+    // against the retained slot clock before re-anchoring this renderer.
+    if (offline_slot_started_at_) *offline_slot_started_at_ += now_ - pause_at_;
+    pause_at_ = now_;
+  }
   auto next = state_;
   Json record = {{"recordId", id}, {"playedAtMs", wall_ms()}, {"item", selected_->item}, {"context", selected_->context}, {"defaults", selected_->defaults}};
   record["index"] = selected_->index;
@@ -869,22 +1185,33 @@ void Playback::failed(const std::string& id, std::string reason) {
   if (presented_ && presented_->id == id) presented_.reset();
   ++revision_;
 }
+// DP-1 core 3.1-3.2 and 4.1: the item's own duration, then its override, then
+// the playlist default. Zero or absent holds the slot. Resolved at the point
+// of use and never written into the item, which is re-emitted as admitted.
+static double authored_duration(const Json& item, const Json& defaults) {
+  for (const Json* layer : {&item, item.contains("override") ? &item["override"] : nullptr, &defaults}) {
+    if (!layer || !layer->is_object()) continue;
+    const auto found = layer->find("duration");
+    if (found != layer->end() && found->is_number()) return found->get<double>();
+  }
+  return 0;
+}
 double Playback::duration() const {
   if (!selected_) return 0;
   if (selected_->display.value("loop", true) && allows_display_override(selected_->display,"duration") && state_["settings"].contains("durationSeconds") && !state_["settings"]["durationSeconds"].is_null())
     return state_["settings"]["durationSeconds"].get<double>();
-  return selected_->item.value("duration", 0.0);
+  return authored_duration(selected_->item, selected_->defaults);
 }
 bool Playback::waiting_for_refresh_activation() const {
   const auto plan = state_.find("cohortPlan");
   return plan != state_.end() && !plan->is_null() && !plan->value("started", true);
 }
-void Playback::advance(bool skipping_failure) {
+void Playback::advance(bool skipping_failure, bool source_ended) {
   // The old list only supplies the outgoing frame. Its next slot may itself
   // be a work the refreshed source has scheduled for later.
   if (!selected_ || state_["paused"] == true) return;
   if(apply_pending_update() || waiting_for_refresh_activation())return;
-  auto next = state_; const auto& items = next["playlist"]["items"];
+  auto next = state_; const auto& items = doc(next["playlist"])["items"];
   auto order = next["order"].get<std::vector<int>>();
   if (order.size() != items.size()) { order.resize(items.size()); std::iota(order.begin(), order.end(), 0); }
   if (state_["shuffle"] == false) std::iota(order.begin(), order.end(), 0);
@@ -896,7 +1223,23 @@ void Playback::advance(bool skipping_failure) {
       pos = (pos + 1) % order.size();
     }
     if(skipping_failure && exhausted_items_.contains(order[pos]))continue;
-    if (allowed(items[order[pos]], next)) { next["index"] = order[pos]; persist(std::move(next)); select(false,skipping_failure); return; }
+    if (!allowed(items[order[pos]], next)) continue;
+    // A timer that lands on the work already on screen (Repeat one, or the
+    // only playable item) starts its next slot without replacing the
+    // renderer: a generative work must not restart every slot. A source that
+    // reached its end is rewound in place when its renderer can seek: a new
+    // occurrence costs a worker launch, a reload and a crossfade from the
+    // last frame, about a second of dead air per play-through of a short
+    // clip. A renderer that cannot seek is reloaded, as on 3.1.0.
+    if (!skipping_failure && order[pos] == selected_->index && presented_ &&
+        presented_->id == selected_->id && selected_->stage == "presented") {
+      if (!source_ended) { offline_slot_started_at_ = now_; return; }
+      if (seek_) {
+        try { seek_(selected_->id, 0); offline_slot_started_at_ = now_; return; }
+        catch (const Error&) {}
+      }
+    }
+    next["index"] = order[pos]; persist(std::move(next)); select(false,skipping_failure); return;
   }
 }
 void Playback::ended(const std::string& id) {
@@ -925,8 +1268,19 @@ void Playback::execute_schedule(int64_t wall_time_ms){
 }
 void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
   wall_now_=wall_time_ms;
-  if (!clock_started_) { selected_at_ = presented_at_ = pause_at_ = monotonic_ms; clock_started_ = true; }
+  sweep_documents();
+  if (!clock_started_) { selected_at_ = presented_at_ = pause_at_ = started_at_ = monotonic_ms; clock_started_ = true; }
   now_ = monotonic_ms;
+  // controld normally reports connectivity within seconds of start. If it
+  // never does (crashed or stuck at boot), do not leave the wall black: start
+  // as online, as the 3.1.0 player did on its own. Works load directly,
+  // without controld's gateway routing; on a device that is really offline
+  // they fail and the first real report re-creates the work from its kept
+  // copy through the ordinary offline edge.
+  if (!connectivity_known_ && now_ - started_at_ >= 15000) {
+    connectivity_known_ = connectivity_assumed_ = online_ = true;
+    ++revision_;
+  }
   if (rejection_until_ && now_ >= rejection_until_) {
     rejection_until_ = 0;
     ++revision_;
@@ -934,12 +1288,21 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
   // A native QR/approval panel can cover an already captured artwork for an
   // arbitrary time. It has loaded successfully but must not enter history or
   // start its duration until uncovered. Navigation alone still times out.
-  if (selected_ && !selected_->frame_available && (selected_->stage == "loading" || selected_->stage == "committed") && now_ - selected_at_ > 60000) failed(selected_->id, "Artwork produced no presentable frame within 60 seconds");
+  // A work that is still receiving bytes is not stuck: a large file on a slow
+  // link gets 60 seconds from its last progress, up to five minutes in all
+  // (ff-player 3.1.0 waited the same way). The browser reports received
+  // bytes and the media worker its liveness while loading through progress().
+  if (selected_ && !selected_->frame_available && (selected_->stage == "loading" || selected_->stage == "committed") &&
+      (now_ - std::max(selected_at_, progress_at_) > 60000 || now_ - selected_at_ > 300000))
+    failed(selected_->id, now_ - selected_at_ > 300000 ? "Artwork produced no presentable frame within 5 minutes"
+                                                       : "Artwork produced no presentable frame within 60 seconds");
   if(now_<storage_retry_at_)return;
   try {
     if(state_.contains("cohortPlan")&&!state_["cohortPlan"].is_null()){
-      auto plan=state_["cohortPlan"];Json active;auto list=cohort(plan,wall_time_ms,active);
-      if(active!=plan["activeAt"]){
+      // Checked every tick, so only the activation time is computed here; the
+      // cohort's item list is built when the boundary is actually crossed.
+      if(active_cohort(state_["cohortPlan"],wall_time_ms)!=state_["cohortPlan"].value("activeAt",Json(nullptr))){
+        auto plan=state_["cohortPlan"];Json active;auto list=cohort(plan,doc(plan["playlist"]),wall_time_ms,active);
         auto next=state_;plan["activeAt"]=active;
         Json outcome={{"id",uuid()},{"atMs",active.is_null()?Json(0):active},{"executedAtMs",wall_time_ms},{"instance",instance_},{"generation",generation_+1},{"outcome","applied"}};
         bool applied=false;
@@ -968,12 +1331,20 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
     }
     if(!selected_&&state_["stopped"]==false&&state_["sleeping"]==false&&!state_.value("pendingUpdate",Json(nullptr)).is_null())
       apply_pending_update();
-    if(selected_ && selected_->stage=="failed" && recovery_attempt_==3 &&
-       !state_.value("paused",false) && !state_.value("sleeping",false) && overlay().is_null() &&
-       !exhausted_items_.contains(selected_->index)){
-      exhausted_items_.insert(selected_->index);
-      try { advance(true); }
-      catch (...) { exhausted_items_.erase(selected_->index);throw; }
+    if (selected_ && selected_->stage == "failed" && recovery_attempt_ == 3) {
+      // Exhaustion still skips failed items in repeat-one mode. Give the
+      // existing frame its remaining time before applying that rule.
+      const auto seconds = duration();
+      const bool keep_visible_slot = offline_slot_started_at_ && presented_ &&
+                                    presented_->cast_id == selected_->cast_id &&
+                                    presented_->index == selected_->index && seconds > 0 &&
+                                    now_ - *offline_slot_started_at_ < seconds * 1000;
+      if (!state_.value("paused", false) && !state_.value("sleeping", false) && overlay().is_null() &&
+          !keep_visible_slot && !exhausted_items_.contains(selected_->index)) {
+        exhausted_items_.insert(selected_->index);
+        try { advance(true); }
+        catch (...) { exhausted_items_.erase(selected_->index); throw; }
+      }
     }
     if(recovery_at_&&now_>=recovery_at_&&selected_&&selected_->stage=="failed"){
       // Selection changes clear the deadline. Reusing the playlist generation
@@ -984,8 +1355,13 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
     if(recovery_attempt_&&selected_&&presented_&&selected_->id==presented_->id&&now_-presented_at_>=60000){
       clear_recovery();++revision_;
     }
-    if(eos_pending_ && selected_ && presented_ && selected_->id==presented_->id && state_["paused"] == false && state_["sleeping"] == false) { advance(); eos_pending_=false; }
-    if (selected_ && presented_ && selected_->id == presented_->id && state_["paused"] == false && state_["sleeping"] == false && duration() > 0 && now_ - presented_at_ >= duration() * 1000) advance();
+    if(eos_pending_ && selected_ && presented_ && selected_->id==presented_->id && state_["paused"] == false && state_["sleeping"] == false) { advance(false, true); eos_pending_=false; }
+    const bool selected_presented = selected_ && presented_ && selected_->id == presented_->id;
+    if (selected_ && (selected_presented || (offline_slot_started_at_ && overlay().is_null())) &&
+        (selected_->stage != "failed" || recovery_attempt_ < 3) &&
+        state_["paused"] == false && state_["sleeping"] == false && duration() > 0 &&
+        now_ - offline_slot_started_at_.value_or(presented_at_) >= duration() * 1000)
+      advance();
   }catch(const Error& error){
     // A timer is not a request with an error reply. Preserve live playback and
     // the command socket, report the failure in snapshots/UI, and retry at a

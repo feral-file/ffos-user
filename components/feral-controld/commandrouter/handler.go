@@ -9,7 +9,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/display-protocol/dp1-go/extension/contentrating"
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 	"go.uber.org/zap"
 
@@ -27,6 +26,7 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/seriesplayback"
 	"github.com/feral-file/ffos-user/components/feral-controld/sigverify"
 	"github.com/feral-file/ffos-user/components/feral-controld/status"
+	"github.com/feral-file/ffos-user/components/feral-controld/statusform"
 	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
 )
 
@@ -70,6 +70,14 @@ type handler struct {
 	// disabled) skips the pass entirely, degrading to the old
 	// accept-anything behavior — fail-open, documented at the call site.
 	mediaHealth MediaHealth
+
+	// statusForms and itemHealths are set by SetStatusForms
+	// (feral-file#3597 step 2): the per-controller player_status opt-in that
+	// setStatusForm writes and checkStatus reads, and the per-item media
+	// verdicts checkStatus and getPlaylistItems annotate with. Either may
+	// be nil (protocol off, media health disabled, tests).
+	statusForms *statusform.Registry
+	itemHealths ItemHealthSource
 
 	// sessionGeneration, when set (SetSessionGeneration), is
 	// playersession.Session.Generation narrowed to a func() uint64 seam
@@ -476,11 +484,22 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 	// internal callers (OOM recovery, the playRecentlyPlayed re-entry, which
 	// keeps the caller's ctx and is controller tier anyway) carry none and are
 	// governed by the transport policy instead.
-	if p, ok := control.PrincipalFrom(ctx); ok && !control.Permits(p, string(commandType), command.RawArguments) {
+	if p, ok := control.PrincipalFrom(ctx); (ok && !control.Permits(p, string(commandType), command.RawArguments)) ||
+		(!ok && commandType == commands.CMD_CLEAR_DISPLAY_CACHE) {
 		h.logger.Warn("Rejecting command outside the controller's tier",
 			zap.String("command", commandType.String()), zap.String("role", string(p.Role)))
 		return nil, ErrPermissionDenied
 	}
+
+	// After Permits (which decides on the request as sent) and before any
+	// reader of dp1_call: see resolveInlineGz for the ordering invariant.
+	resolved, gzErr := resolveInlineGz(ctx, command)
+	if gzErr != nil {
+		h.logger.Warn("Rejecting compressed inline playlist",
+			zap.String("command", commandType.String()), zap.Error(gzErr))
+		return inlineGzFailure(commandType, gzErr)
+	}
+	command = resolved
 
 	if commandType == commands.CMD_DISPLAY_CAPSULE {
 		return h.handleDisplayCapsule(ctx, command.Arguments)
@@ -569,6 +588,12 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 	}
 	if commandType == commands.CMD_GET_MEDIA_HEALTH {
 		return h.handleGetMediaHealth(ctx, command)
+	}
+	if commandType == commands.CMD_SET_STATUS_FORM {
+		return h.handleSetStatusForm(ctx, command)
+	}
+	if commandType == commands.CMD_GET_PLAYLIST_ITEMS {
+		return h.handleGetPlaylistItems(ctx, command)
 	}
 	if commandType == commands.CMD_RESOLVE_RECENTLY_PLAYED {
 		return map[string]interface{}{
@@ -958,38 +983,42 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 					return nil, err
 				}
 
-				// Validate the RAW bytes before the typed decode. A
-				// wrong-typed rating (contentRating: 123) fails generic JSON
-				// decoding first, so ordering it the other way round reported
-				// "failed to unmarshal playlist" — a 500 to the hub — for
-				// exactly the malformed-label case the contract classifies as
-				// playlistInvalid.
-				if err = contentrating.ValidatePlaylistFragment(playlistBytes); err != nil {
+				// The four reads of the document run at once; see
+				// checkInlineDocument. Their results are reported in the order
+				// the reads used to run, which is part of the contract:
+				//
+				// Rating before the typed decode. A wrong-typed rating
+				// (contentRating: 123) also fails the decode, and reporting
+				// that one gave "failed to unmarshal playlist" — a 500 to the
+				// hub — for exactly the malformed-label case the contract
+				// classifies as playlistInvalid.
+				//
+				// Signatures are judged on the bytes, NOT on the typed struct
+				// decoded from them: the struct drops any field it does not
+				// know, and a signer covered every field, so verifying the
+				// struct would misreport an honest document as tampered. Also
+				// before dynamic hydration below, which rewrites items.
+				checks := checkInlineDocument(h.logger, h.json, playlistBytes, h.verifySignatures && !isCapsuleCast(ctx))
+				if checks.ratingErr != nil {
 					// Pointers only: the validator's message can quote the
 					// offending value, and this error is returned verbatim to
 					// the sender on both transports.
-					err = &PlaylistInvalidError{Locations: dp1.ValidationPointers(err)}
+					err = &PlaylistInvalidError{Locations: dp1.ValidationPointers(checks.ratingErr)}
 					return nil, err
 				}
 				// Schema conformance, signatures aside. Replay and the series
 				// re-display re-enter here too. Inline documents carry the
 				// temporary ff-app exemption (dp1/inline_exemption.go).
-				if err = dp1.CheckInlineCast(h.logger, "dp1_call", playlistBytes); err != nil {
-					err = playlistInvalid(err)
+				if checks.schemaErr != nil {
+					err = playlistInvalid(checks.schemaErr)
 					return nil, err
 				}
-				if err = h.json.Unmarshal(playlistBytes, &playlist); err != nil {
-					return nil, fmt.Errorf("failed to unmarshal playlist: %w", err)
+				if checks.decodeErr != nil {
+					return nil, fmt.Errorf("failed to unmarshal playlist: %w", checks.decodeErr)
 				}
-
-				// Verify those bytes, NOT the typed struct just decoded from
-				// them: the struct drops any field it does not know, and a
-				// signer covered every field, so verifying after the typed
-				// decode would misreport an honest document as tampered.
-				// Also before dynamic hydration below, which rewrites items.
-				if h.verifySignatures && !isCapsuleCast(ctx) {
-					verdict := sigverify.Verify(playlistBytes)
-					playlist.Verification = &verdict
+				playlist = checks.playlist
+				if checks.verdict != nil {
+					playlist.Verification = checks.verdict
 				}
 
 				if playlist.HasDynamicContent() {

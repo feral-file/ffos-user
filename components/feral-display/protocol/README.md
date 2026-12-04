@@ -35,8 +35,13 @@ results and structured errors without claiming JSON-RPC wire compatibility.
 
 The reply has `v`, the same string `id`, and either `result` or `error`.
 The hello result includes the selected `version`, random runtime `instance`,
-`maxFrameBytes`, bounded `receiptWindow`, capability names and a complete state
-snapshot. An incompatible version returns `version_mismatch`. Send hello before
+`maxFrameBytes` (24 MiB), `limits` (the largest playlist the host casts:
+`{"playlistItems":10000,"playlistBytes":16777216}`), bounded `receiptWindow`,
+capability names and a complete state snapshot. A caller sends no frame over
+`maxFrameBytes`, and enforces and advertises `limits`; a host that reports
+none (before feral-file#3597 step 3) takes 4,096 items and 1 MiB in a 4 MiB
+frame. The host selects the highest version in `versions` that it supports,
+1 or 2, and returns it as `version`; unknown numbers are skipped. An incompatible version returns `version_mismatch`. Send hello before
 other methods. `client` is a stable logical name used to namespace retry keys;
 it is not an authentication credential. Repeated hello is permitted for
 snapshot reconciliation on a persistent connection.
@@ -98,7 +103,7 @@ Current codes include `invalid_json`, `invalid_params`, `unknown_method`,
 `not_negotiated`, `version_mismatch`, `deadline_exceeded`, `stale_instance`,
 `stale_generation`, `stale_revision`, `stale_occurrence`, `idempotency_conflict`,
 `content_blocked`, `playlist_invalid`, `input_busy`, `input_blocked`,
-`unavailable`, `unsupported`, `no_artwork`, `storage_unavailable` and `storage_limit`.
+`unavailable`, `unsupported`, `no_artwork`, `unknown_playlist`, `storage_unavailable` and `storage_limit`.
 Unknown codes must be treated as failures, preserving the message for diagnostics.
 
 ## Duplicates, cancellation and limits
@@ -109,6 +114,9 @@ delimiter collisions. A retry must preserve method, params and preconditions;
 only `id` and deadline may change. An exact retained retry returns the original
 receipt without executing again, even if its generation has since advanced.
 Reusing a key with changed content returns `idempotency_conflict`.
+A receipt keeps the SHA-256 of the request without `id` and `deadlineMs`, not
+the request itself, so the window's bytes are its responses and a retained
+`playback.replace` does not keep a copy of its playlist.
 
 Receipts are not durable across host restarts and can be evicted. Do not blindly
 replay after an unknown result, eviction or new instance. Reconnect, reconcile
@@ -119,10 +127,62 @@ Playback cancellation is an explicit `playback.cancel` operation, fenced to the
 current instance/generation; it stops the cast and advances its generation.
 
 At most eight clients are admitted. Each input buffer is bounded to one maximum
-frame plus its prefix; each output buffer to 8 MiB. A loop handles at most eight
-requests per client before returning to presentation. Handshake, incomplete
+frame plus its prefix; each output buffer to two maximum frames. A peer whose input buffer
+is full is not disconnected: the host stops reading, and the peer waits on its
+own socket until requests are handled (back-pressure). One pass of the loop
+reads, and separately writes, at most 4 MiB per client, until the socket would
+block. A loop handles at most eight requests per client before returning to
+presentation. A frame of 256 KiB or more is parsed, and the playlist of a
+`playback.replace`, `schedule.set` or `boot.set` validated, on a worker thread;
+the loop then runs the command. Later frames of that connection wait behind
+it, so replies keep their order, and other connections are served meanwhile.
+A request means the same at any size: the order of its checks, its error and
+its receipt do not depend on which side of that threshold its frame fell. A peer that shuts down its side after sending still has its
+buffered requests handled and their replies written before the host closes
+the connection. Handshake, incomplete
 frame and stalled output each have a five-second absolute monotonic deadline;
 trickling bytes cannot extend it. Idle negotiated peers may remain connected.
+
+## Version 2: playlist references
+
+Version 2 differs from version 1 in one way: a snapshot names its playlists
+instead of carrying them. It is negotiated per connection, and the envelope `v`
+stays 1 in both versions. A caller that lists only version 1 gets version 1
+unchanged.
+
+On a version 2 connection every snapshot (hello, `state.get`, `health.get`, the
+`state.subscribe` reply and each `state` event) replaces four documents:
+
+| Version 1 | Version 2 |
+|---|---|
+| `playlist` | `playlistRef` |
+| `presentedPlaylist` | `presentedPlaylistRef` |
+| `waitingSource.playlist` | `waitingSource.playlistRef` |
+| `schedule.playlist` | `schedule.playlistRef` |
+
+A reference is `null` where the document was `null`, otherwise
+`{"digest","id","itemCount","bytes"}`. `digest` is the lowercase hex SHA-256 of
+the document's compact JSON, `bytes` that JSON's length, `id` the playlist id or
+an empty string. The host computes a digest when a document is admitted,
+replaced or restored, never per snapshot. `selected.item` and `presented.item`
+are unchanged, so the current item is still in every snapshot.
+
+`playlist.get {digest}` returns `{digest,playlist}` for any document a current
+snapshot names. It is a read: no `instance`, `generation` or `key`. The
+`playlist` bytes hash to `digest`. A digest the host no longer holds is
+`unknown_playlist`: the document was replaced after the snapshot that named it,
+so read a fresh snapshot and use the digest found there. On a version 1
+connection `playlist.get` is `unsupported`.
+
+`schema.json` describes both versions: a snapshot carries its two documents or
+names them, never a mix, and the snapshot in a `hello` reply has the form of the
+version it selected. `tools/test-protocol-schema.py` runs a real host through
+both.
+
+Why: a version 1 snapshot is sent to every subscriber on every revision, and a
+revision rises about once a second while media plays. With a 1 MiB playlist
+that was megabytes a second across the socket, re-parsed by a caller whose
+subscribers read no playlist (feral-file/feral-file#3597).
 
 ## Subscriptions and reconnect
 
@@ -140,14 +200,16 @@ replay promise.
 |---|---|
 | `state.get`, `health.get` | `{}`; full current state, including host and renderer health |
 | `state.subscribe` | `{}`; complete snapshot stream |
-| `playback.replace` | `{playlist,index?,context?,playlistUrl?}`; validate/persist a new cast before selection. Context defaults to curated; no allowed item rejects and retains the current cast; an empty list clears it. |
+| `playlist.get` | `{digest}`; version 2 only. The playlist document a snapshot named by reference |
+| `playback.replace` | `{playlist,index?,context?,playlistUrl?}`; validate/persist a new cast before selection. Context defaults to curated; no allowed item rejects and retains the current cast; an empty list clears it. Repeat (`loop`) is kept; shuffle resets. When the landing item is identical to the work on screen at the same index, that occurrence is kept and moved to the new cast. `onlyIfNoPlaylist` is a no-op only while a playlist is playing; a stopped one is replaced. |
 | `playback.update` | `{items,context?,retireBlockedCurrent?}`; source refresh of the current cast; requires `playback.update.v1`. Receipt includes `updateId`; see refresh semantics below. |
-| `playback.select` | `{index}`; select an allowed item as a new occurrence |
+| `playback.select` | `{index}`; select an allowed item as a new occurrence. Selecting the index already on screen keeps its occurrence and restarts its slot. |
 | `playback.refresh` | `{}`; reload the selected work as a new occurrence, resetting its recovery budget. No active selection returns `no_artwork` without changing durable state. |
+| `artworkCache.clear` | `{}`. Requires `artworkCache.clear.v1`. Future artwork loads use a fresh HTTP/media cache. Existing renderers can finish with their current data. Background cleanup reclaims the retired cache when its leases are released. Downloaded offline artwork stays available. |
 | `playback.stop`, `playback.cancel` | `{}`; durable stop, release input and presentation |
 | `playback.pause` | `{paused}`; pause/resume progression and native media; explicit resume releases an autoplay hold |
 | `playback.sleep` | `{sleeping}`; durable sleep intent; suspend presentation, restore selection on wake |
-| `playback.mode` | `{loop?,shuffle?}`; loop is none, playlist or one; shuffle order is host-owned and durable |
+| `playback.mode` | `{loop?,shuffle?}`; loop is none, playlist or one; shuffle order is host-owned and durable. Snapshots carry it as `order`: document indices of the current playlist in play order (identity while not shuffled) |
 | `media.seek` | `{occurrence,seconds}`; only the currently presented seekable native media; acceptance is not seek completion |
 | `settings.set` | Saved device settings. Framing is artwork/fit/fill and respects authored userOverrides; the authored DP-1 permissions map is merged per field. Effective snapshots preserve the original native boolean default and carry field exceptions in `overridePermissions`. |
 | `presentation.set` | `{occurrence,display:{scaling?,margin?,background?}}`; ephemeral preview on the currently selected AND presented occurrence; requires `presentation.v1`. A loading replacement or stale occurrence rejects; a locked field rejects the whole preview with `presentation_locked`. No implicit target. |
@@ -265,9 +327,17 @@ pending and retries no sooner than five seconds later. The device displays a
 scheduling failure and controld carries the outcome in its additive runtime
 status. A new subscription always includes the latest outcome.
 
-The playlist admission limits are 1 MiB, 4,096 items and 64 KiB per item. Sources
-are at most 16 KiB. History retains at most 100 entries and 1 MiB. Durable writes
-are transactional and bounded to 4 MiB. These explicit limits are transport/
+The playlist admission limits are 16 MiB, 10,000 items and 64 KiB per item, as
+reported in hello. A version 1 snapshot (hello, `state.get`, `health.get`,
+`state.subscribe` and its events) carries the playlists inline only while they
+fit the 4 MiB frame a released version 1 peer reads; past that it carries the
+version 2 references instead, since an inline one could not be read at all. A version 1 connection, whose snapshots carry every
+playlist whole in frames its released peer caps at 4 MiB, is held to the
+earlier 1 MiB and 4,096 items for what it casts. Sources are at most 16 KiB.
+History retains at most 100 entries and 1 MiB. Durable writes are
+transactional; the saved state is bounded to 4 MiB, not counting playlist
+documents over 1 MiB or 4,096 items, which are stored once each beside it
+(`include/ff/store.hpp`). These explicit limits are transport/
 resource policy, not claims that an entry document makes software offline-ready.
 
 ## Input event forms
@@ -359,8 +429,10 @@ clamped to 0–100 for display). Text fields are at most 2,048 UTF-8 bytes witho
 NUL; SSID is required for SoftAP, and SSID/password are limited to 128 bytes. Claim requires an
 HTTP(S) URL. Credential fields must not be logged.
 
-The host constructs the single Wi-Fi QR, then switches to the HTTP(S) portal
-QR when `client_attached` is true and the portal URL is valid. Setup narration
+The host constructs the single Wi-Fi QR and shows the portal address as text
+below it. `client_attached` is admitted and does not change the panel. The
+`scanning`, `connecting`, `finalizing`, `join_failed` and `setup_error` states
+are admitted and paint nothing. Setup narration
 is transient; controld replays current intent on host reconnect. It remains
 independent of artwork navigation, renderer health, and playback persistence.
 The receipt means the host accepted the overlay state. Neither a receipt nor
@@ -431,7 +503,7 @@ these grants. No external controller command is wired to this API.
 | --- | --- | --- |
 | cache.maxAgeDays | 30 | Reclaim automatic media and inactive browser caches after this many days since use. |
 | cache.maxBytes | 1073741824 | Retained asset budget shared by browser and media workers. Storage pressure can reclaim entries sooner. |
-| autoplay | true | Artwork can start audio and video without a phone click. Authored pause and device pause still apply. |
+| autoplay | true | Artwork can start audio and video without a phone click. Device pause still applies. An authored `display.autoplay: false` is ignored: the FF1 always plays. |
 | localNetwork | false | Online workers use public HTTP(S). Enabling this permits unicast LAN destinations through the same proxy. Host-local, link-local, multicast and offline access stay blocked. |
 | geolocation | false | Controls browser permission to request a position. |
 | camera, microphone | false | Controls browser capture permission. A grant still requires an available capture device inside the sandbox. |
