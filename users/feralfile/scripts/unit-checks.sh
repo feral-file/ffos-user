@@ -5,10 +5,11 @@
 #               back at two levels, and put it back where it was.
 #   speakers    a low tone on the left speaker, then a high tone on the right.
 #               Nothing listens: the result is PLAYED, and a person judges it.
-#   bluetooth   the Bluetooth adapter is there, powers on and runs a discovery.
-#               That is the verdict. What the discovery heard (how many
-#               devices, how strong) is reported with it but never decides it:
-#               a room with no Bluetooth device in it is not a faulty unit.
+#   bluetooth   a discovery on the Bluetooth adapter, which is fed by the Wi-Fi
+#               card's second antenna lead: how many devices, and how strong.
+#               Hearing nothing is a FAIL, because it is the only proof of the
+#               antenna, so the test station must keep a Bluetooth device in
+#               range (the test screen and the plan say so).
 #
 #   unit-checks.sh brightness | speakers | bluetooth
 #   unit-checks.sh record <label> [-o OUT_DIR] [-s SERIAL] [-x CHECK]...
@@ -432,12 +433,13 @@ check_bluetooth() {
       {address: .Address.data, rssi_dbm: .RSSI.data, name: (.Name.data // null)}] | sort_by(-.rssi_dbm)' <<<"$tree" 2>/dev/null) || devices="[]"
   [ -n "$devices" ] || devices="[]"
   count=$(jq 'length' <<<"$devices")
-  # Nothing heard is not a failure: the line cannot promise a Bluetooth device
-  # near every unit, and a result that depends on the room fails good units.
-  # It does leave the second antenna lead unproven, and the line says so.
+  # Hearing a device is the only proof of the antenna lead, so nothing heard
+  # fails. The station must keep a Bluetooth device in range; the line says
+  # so, because an empty room and an unplugged lead read the same. The test
+  # page shows the first 72 characters, so the requirement comes first.
   if [ "$count" -eq 0 ]; then
-    result Bluetooth PASS "adapter $address works (discovery ran $BT_WINDOW s); no device nearby, so the antenna lead is not proven by this run" \
-      "适配器 $address 工作正常（已搜索 $BT_WINDOW 秒）；附近没有蓝牙设备，本次无法验证天线线"
+    result Bluetooth FAIL "nothing heard in $BT_WINDOW s: station needs a Bluetooth device in range, else check the second antenna lead (adapter $address was discovering)" \
+      "$BT_WINDOW 秒内在 $address 上没有搜到任何设备（适配器已在搜索）：测试工位必须有可被搜到的蓝牙设备；如已有，请检查第二根天线线"
   else
     strongest=$(jq '.[0].rssi_dbm' <<<"$devices")
     top=$(jq -r '.[:5] | map(.rssi_dbm | tostring) | join(" ")' <<<"$devices")

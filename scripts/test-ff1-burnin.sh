@@ -75,8 +75,8 @@ fi
 # shellcheck source=/dev/null
 source "$burnin"
 
-# wifi_line: the verdict is the card (it took a scan); the access points seen
-# are reported, per band with the best median, and never decide.
+# wifi_line: per band, APs and the best median. None seen is a FAIL that
+# names the station's requirement; a card that takes no scan says that.
 cat >"$tmp_dir/ok.json" <<'JSON'
 {"scans": 3, "scans_taken": 3, "summary": [
   {"band": "2.4GHz", "median_dbm": -61.5}, {"band": "2.4GHz", "median_dbm": -48},
@@ -84,11 +84,10 @@ cat >"$tmp_dir/ok.json" <<'JSON'
 JSON
 got=$(wifi_line "$tmp_dir/ok.json")
 [ "$got" = "== Wi-Fi      PASS   2.4GHz: 2 APs, best -48 dBm; 5GHz: 1 APs, best -70 dBm" ] || fail "wifi_line ok: '$got'"
-# An empty room is not a faulty unit.
 echo '{"scans": 3, "scans_taken": 2, "summary": []}' >"$tmp_dir/none.json"
 got=$(wifi_line "$tmp_dir/none.json")
-[ "$got" = "== Wi-Fi      PASS   the card scans (2 of 3); no access point nearby, so the antenna leads are not proven by this run" ] || fail "wifi_line none: '$got'"
-# A card that takes no scan is.
+[ "$got" = "== Wi-Fi      FAIL   no access point seen in 3 scans: station needs a Wi-Fi hotspot in range, else check the antenna leads" ] || fail "wifi_line none: '$got'"
+# A card that takes no scan is a different fault.
 echo '{"scans": 3, "scans_taken": 0, "summary": []}' >"$tmp_dir/dead.json"
 got=$(wifi_line "$tmp_dir/dead.json")
 [ "$got" = "== Wi-Fi      FAIL   the Wi-Fi card took none of 3 scans" ] || fail "wifi_line dead: '$got'"
@@ -435,6 +434,9 @@ const indexHtml = fs.readFileSync(process.env.PAGE_DIR + '/index.html', 'utf8');
 const inline = indexHtml.match(/<script>([\s\S]*?)<\/script>/g).pop().replace(/<\/?script>/g, '');
 assert.ok(inline.includes('B.step('), 'the inline script was not found');
 new (require('vm').Script)(inline, { filename: 'index.html' });
+// The running hardware card states what the station needs, in both languages.
+assert.ok(indexHtml.includes('The station must have a Bluetooth device and a Wi-Fi hotspot in range'), 'the hardware card must state the station requirement');
+assert.ok(indexHtml.includes('测试工位必须有可被搜到的蓝牙设备和 Wi-Fi 热点'), 'the hardware card must state the station requirement in Chinese');
 // Keys of the frame are taken before the segment's page sees them, and aging
 // never judges a segment before the panel's rate is measured.
 assert.ok(inline.includes("contentWindow.addEventListener('keydown', onKey, true)"), 'frame keys must be taken in the capture phase');

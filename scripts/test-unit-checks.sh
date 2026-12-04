@@ -218,8 +218,8 @@ expect "no PulseAudio" '^== Speakers +FAIL +no PulseAudio server answers' "$out"
 out=$(FF_TEST_SINK=alsa_output.hdmi-stereo FF_TEST_PACAT=broken check speakers) && fail "a failed playback counted as played"
 expect "failed playback" '^== Speakers +FAIL +the tone could not be played' "$out"
 
-# --- bluetooth: the verdict is the radio (adapter there, discovering); what it
-# heard is reported, strongest first, and never decides.
+# --- bluetooth: what a discovery heard, strongest first. Nothing heard fails:
+# hearing a device is the proof of the antenna lead.
 
 adapter='"/org/bluez/hci0":{"org.bluez.Adapter1":{"Address":{"type":"s","data":"3C:3B:AD:00:00:01"},"Powered":{"type":"b","data":true}}}'
 printf '{"type":"a{oa{sa{sv}}}","data":[{"/org/bluez":{"org.bluez.AgentManager1":{}},%s}]}\n' "$adapter" > "$tmp_dir/bluez.adapter"
@@ -273,11 +273,9 @@ $out"
 expect "bluetooth pass" '^== Bluetooth +PASS +adapter 3C:3B:AD:00:00:01 works; 2 devices heard in 12 s, strongest -48 dBm \(top: -48 -71\)' "$out"
 [ "$(cat "$tmp_dir/discovery.log")" = "/org/bluez/hci0 12" ] || fail "the discovery ran on the wrong adapter or window"
 
-# An empty room is not a faulty unit: the radio ran, so it passes, and says
-# what this run could not prove.
-out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=quiet check bluetooth) || fail "a working adapter in an empty room did not pass:
-$out"
-expect "nothing heard" '^== Bluetooth +PASS +adapter 3C:3B:AD:00:00:01 works \(discovery ran 12 s\); no device nearby, so the antenna lead is not proven' "$out"
+# Nothing heard fails, and the line names the station's requirement first.
+out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=quiet check bluetooth) && fail "a discovery that heard nothing passed"
+expect "nothing heard" '^== Bluetooth +FAIL +nothing heard in 12 s: station needs a Bluetooth device in range, else check the second antenna lead \(adapter 3C:3B:AD:00:00:01 was discovering\)' "$out"
 # The call returned but the adapter never discovered: the radio is the fault.
 out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=adapter check bluetooth) && fail "an adapter that was not discovering passed"
 expect "not discovering" '^== Bluetooth +FAIL +the adapter 3C:3B:AD:00:00:01 took the discovery but was not discovering' "$out"
