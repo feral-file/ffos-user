@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Pins the factory burn-in (docs/plans/factory-burnin.md): ff1-burnin.sh's
-# helpers, the burn-in page's logic (burnin.js, in node) and its assets. The
-# boot side (entry, target, updater drop-ins) is pinned in ffos
-# scripts/verify.sh.
+# Pins the factory test (docs/plans/factory-test-menu.md; its boot isolation
+# is docs/plans/factory-burnin.md): ff1-burnin.sh's helpers and aging
+# accounting, the loopback server (ff1-burnin-server.py), the page's logic
+# (burnin.js, in node) and its assets. The boot side (entry, target, updater
+# drop-ins) is pinned in ffos scripts/verify.sh.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 burnin="$repo_root/users/feralfile/scripts/ff1-burnin.sh"
+server="$repo_root/users/feralfile/scripts/ff1-burnin-server.py"
 page_dir="$repo_root/users/feralfile/burnin"
 display_page="$repo_root/users/feralfile/display-check/index.html"
 tmp_dir="$(mktemp -d)"
-trap 'rm -rf "$tmp_dir"' EXIT
+server_pid=""
+trap '[ -z "$server_pid" ] || kill "$server_pid" 2>/dev/null; rm -rf "$tmp_dir"' EXIT
 
 fail() {
   echo "test-ff1-burnin: $*" >&2
@@ -24,6 +27,14 @@ grep -Fq "chmod +x /home/feralfile/scripts/ff1-burnin.sh" "$repo_root/users/fera
 # NetworkManager connections, no systemctl enable/disable.
 if grep -vE '^[[:space:]]*#' "$burnin" | grep -Eq '\.state|NetworkManager/system-connections|nmcli (c|con|connection) (add|modify|delete)|systemctl (enable|disable|mask)'; then
   fail "ff1-burnin.sh writes state a normal boot reads"
+fi
+
+# One flow: nothing reads the old entries' ff1.factory= word or a page ?mode=.
+if grep -vE '^[[:space:]]*#' "$burnin" | grep -Eq 'ff1\.factory|/proc/cmdline|mode='; then
+  fail "ff1-burnin.sh must not pick a test from the kernel command line"
+fi
+if grep -Eq "get\('mode'\)|mode=" "$repo_root/users/feralfile/burnin/index.html"; then
+  fail "index.html must not branch on ?mode="
 fi
 
 # --- assets -------------------------------------------------------------------
@@ -113,19 +124,6 @@ LOG
 [ "${got%%$'\t'*}" = 5 ] || fail "count_kernel_errors counted '${got%%$'\t'*}', want 5 (ring timeout, GPU reset, two NVMe, the machine check line)"
 [ "$(count_kernel_errors </dev/null)" = $'0\t' ] || fail "count_kernel_errors on nothing"
 
-# factory_mode / page_url: the entry's ff1.factory= word picks the test; an
-# entry without one (a boot set saved before the three) runs the panel test.
-echo "root=x ff1.burnin ff1.factory=hardware quiet" >"$tmp_dir/cmd"
-[ "$(factory_mode "$tmp_dir/cmd")" = hardware ] || fail "factory_mode hardware"
-echo "root=x ff1.burnin ff1.factory=fields" >"$tmp_dir/cmd"
-[ "$(factory_mode "$tmp_dir/cmd")" = fields ] || fail "factory_mode fields"
-echo "root=x ff1.burnin quiet" >"$tmp_dir/cmd"
-[ "$(factory_mode "$tmp_dir/cmd")" = panel ] || fail "factory_mode with no word"
-[ "$(factory_mode "$tmp_dir/none")" = panel ] || fail "factory_mode with no cmdline"
-[ "$(page_url panel)" = "http://127.0.0.1:8180/burnin/index.html?mode=panel" ] || fail "page_url panel"
-[ "$(page_url hardware)" = "http://127.0.0.1:8180/burnin/index.html?mode=hardware" ] || fail "page_url hardware"
-[ "$(page_url fields)" = "http://127.0.0.1:8180/display-check/index.html?set=fields" ] || fail "page_url fields"
-
 # adapter_state: unseen until it appears, lost for good once it has gone.
 mkdir -p "$tmp_dir/net"
 st=unseen
@@ -146,17 +144,168 @@ prune_sessions "$tmp_dir/log" 2
 # status_json: the shape burnin.js reads.
 RUN_DIR="$tmp_dir/run"; mkdir -p "$RUN_DIR"
 # shellcheck disable=SC2034 # read by status_json
-BOARD=FF1-TEST VERSION=3.1.0 STARTED_AT=1000 STARTED_UPTIME=300 MODE=hardware
-echo '[{"name":"Brightness","status":"PASS","detail":""}]' >"$RUN_DIR/checks.json"
-echo 1100 >"$RUN_DIR/checks_done_at"; echo /var/log/ff1-burnin/x >"$RUN_DIR/where"; echo 2 >"$RUN_DIR/restarts"
+BOARD=FF1-TEST VERSION=3.1.0 STARTED_AT=1000 STARTED_UPTIME=300 AGING_TOTAL=4000 AGING_SESSION=700
+hardware_json abc123 "done" 2 "$(printf '== %-10s %-6s %s\n' Brightness PASS "")"
+echo /var/log/ff1-burnin/x >"$RUN_DIR/where"; echo 2 >"$RUN_DIR/restarts"; : >"$RUN_DIR/boot_aging_done"
 echo "612.34 1000.00" >"$tmp_dir/uptime"
 # shellcheck disable=SC2034 # read by status_json
 UPTIME="$tmp_dir/uptime"
-got=$(status_json 70 60 null 75 61 null $'3\tGPU reset begin!' present lost | jq -c '[.board, .started_at, .checks_done_at, .checks[0].status, .sys.cpu_max, .sys.nvme_max, .sys.kernel_errors, .sys.last_error, .sys.wifi, .sys.bt, .sys.restarts, .sys.uptime, .started_uptime, .mode, (.updated_at > 0)]')
-[ "$got" = '["FF1-TEST",1000,1100,"PASS",75,null,3,"GPU reset begin!","present","lost",2,612,300,"hardware",true]' ] || fail "status_json: $got"
-rm -f "$RUN_DIR/checks.json" "$RUN_DIR/checks_done_at"
-got=$(status_json null null null null null null $'0\t' unseen unseen | jq -c '[.checks, .checks_done_at, .sys.last_error]')
-[ "$got" = '[[],null,null]' ] || fail "status_json before the checks: $got"
+got=$(status_json 70 60 null 75 61 null $'3\tGPU reset begin!' present lost item-9 | jq -c '[.board, .started_at, .hardware, .checks[0].status, .sys.cpu_max, .sys.nvme_max, .sys.kernel_errors, .sys.last_error, .sys.wifi, .sys.bt, .sys.restarts, .sys.uptime, .started_uptime, .screen, .aging_total, .aging_session, .boot_aging_done, (.updated_at > 0), has("mode")]')
+[ "$got" = '["FF1-TEST",1000,{"id":"abc123","state":"done","run":2},"PASS",75,null,3,"GPU reset begin!","present","lost",2,612,300,"item-9",4000,700,true,true,false]' ] || fail "status_json: $got"
+rm -f "$RUN_DIR/hardware.json" "$RUN_DIR/boot_aging_done"
+got=$(status_json null null null null null null $'0\t' unseen unseen "" | jq -c '[.checks, .hardware, .sys.last_error, .screen, .boot_aging_done]')
+[ "$got" = '[[],{"id":null,"state":"idle","run":0},null,null,false]' ] || fail "status_json before any check: $got"
+
+# take_request: the page's id, once; the request is gone after it.
+take_request >/dev/null && fail "take_request with no request"
+echo "abc123" >"$RUN_DIR/hardware.request"
+[ "$(take_request)" = abc123 ] || fail "take_request id"
+[ ! -e "$RUN_DIR/hardware.request" ] || fail "take_request must remove the request"
+printf '../x"; rm\n' >"$RUN_DIR/hardware.request"
+[ "$(take_request)" = xrm ] || fail "take_request must cut the id to a-z0-9"
+
+# run_hardware: one run per request, reported under the page's id. "done"
+# under that id is what lets a key leave item 7, so a wrong id here is 15
+# minutes of dead keys on every hardware test.
+(
+  SCRIPTS="$tmp_dir/stubs" RESULTS="$tmp_dir/hw"; mkdir -p "$SCRIPTS" "$RESULTS"
+  cat >"$SCRIPTS/unit-checks.sh" <<'STUB'
+echo "host label=$2 unit checks"
+printf '== %-10s %-6s %s\n' Brightness PASS "50 -> 80 -> 50" Speakers PLAYED "" Bluetooth FAIL "no adapter"
+echo "-- 蓝牙 失败"
+exit 1
+STUB
+  cat >"$SCRIPTS/wifi-reading.sh" <<'STUB'
+echo '{"scans": 10, "summary": [{"band": "5GHz", "median_dbm": -50}]}' >"$6/wifi-$2.json"
+echo "saved $6/wifi-$2.json"
+STUB
+  wait_for_wifi() { echo wlan0; }
+  copy_to_stick() { :; }
+  run_hardware abc123
+  got=$(jq -c '[.id, .state, .run, (.checks | map(.name + " " + .status))]' "$RUN_DIR/hardware.json")
+  [ "$got" = '["abc123","done",1,["Brightness PASS","Speakers PLAYED","Bluetooth FAIL","Wi-Fi PASS"]]' ] || fail "run_hardware: $got"
+  [ "$(cat "$RUN_DIR/where")" = "$RESULTS" ] || fail "run_hardware must say where the results are"
+  # Opening item 7 again runs again, under the new id, with its own logs.
+  run_hardware def456
+  [ "$(jq -c '[.id, .state, .run]' "$RUN_DIR/hardware.json")" = '["def456","done",2]' ] || fail "run_hardware second run"
+  [ -s "$RESULTS/unit-checks.r1.log" ] && [ -s "$RESULTS/unit-checks.r2.log" ] && [ -s "$RESULTS/wifi-reading.r2.log" ] || fail "run_hardware must keep each run's logs"
+  # No Wi-Fi interface: a FAIL line, and the run still ends.
+  wait_for_wifi() { return 1; }
+  run_hardware ghi789
+  [ "$(jq -c '[.id, .state, (.checks[-1] | .name + " " + .status)]' "$RUN_DIR/hardware.json")" = '["ghi789","done","Wi-Fi FAIL"]' ] || fail "run_hardware with no Wi-Fi"
+) || exit 1
+rm -f "$RUN_DIR/hardware.json" "$RUN_DIR/hardware.runs"
+# The trigger loop: the main shell takes each request and runs it.
+grep -Fq 'if id=$(take_request); then run_hardware "$id"; fi' "$burnin" || fail "the main loop must run the unit checks on request"
+
+# --- aging accounting -----------------------------------------------------------
+# read_count: a whole number, 0 for anything else.
+echo 86400 >"$tmp_dir/n"; [ "$(read_count "$tmp_dir/n")" = 86400 ] || fail "read_count"
+echo 0090 >"$tmp_dir/n"; [ "$(read_count "$tmp_dir/n")" = 90 ] || fail "read_count must not read a leading zero as octal"
+echo "12x" >"$tmp_dir/n"; [ "$(read_count "$tmp_dir/n")" = 0 ] || fail "read_count garbage"
+: >"$tmp_dir/n"; [ "$(read_count "$tmp_dir/n")" = 0 ] || fail "read_count empty"
+[ "$(read_count "$tmp_dir/none")" = 0 ] || fail "read_count missing"
+
+# screen_now: the reported screen while the report is under REPORT_FRESH old.
+echo "item-9 1000" >"$RUN_DIR/screen"
+[ "$(screen_now 1000)" = item-9 ] && [ "$(screen_now 1014)" = item-9 ] || fail "screen_now fresh"
+[ -z "$(screen_now 1015)" ] || fail "screen_now must drop a report $REPORT_FRESH s old"
+[ -z "$(screen_now 990)" ] || fail "screen_now must drop a report from the future (an older boot's file)"
+echo "item-9" >"$RUN_DIR/screen"; [ -z "$(screen_now 1000)" ] || fail "screen_now with no uptime"
+rm -f "$RUN_DIR/screen"; [ -z "$(screen_now 1000)" ] || fail "screen_now with no report"
+
+# aging_step: the time since the last sample, on an aging screen only.
+[ "$(aging_step boot-aging 5)" = 5 ] && [ "$(aging_step item-9 5)" = 5 ] || fail "aging_step on the aging screens"
+[ "$(aging_step menu 5)" = 0 ] && [ "$(aging_step item-8 5)" = 0 ] && [ "$(aging_step aging-summary 5)" = 0 ] && [ "$(aging_step "" 5)" = 0 ] || \
+  fail "aging_step must add nothing off the aging screens"
+[ "$(aging_step item-9 0)" = 0 ] && [ "$(aging_step item-9 -3)" = 0 ] || fail "aging_step non-positive"
+[ "$(aging_step item-9 600)" = "$REPORT_FRESH" ] || fail "aging_step must cap one sample at REPORT_FRESH"
+
+# The sampler itself, on a stubbed clock: each "sleep" moves the uptime on by
+# SAMPLE_SECONDS and plays the next step of the plan (a screen the page
+# reports then, or "-" for no report). The loop ends when the plan does.
+run_sampler() {
+  (
+    # shellcheck disable=SC2034 # read by sample_loop and what it calls
+    plan=("$@"); k=0; up=1000
+    # shellcheck disable=SC2034
+    WWW="$tmp_dir/www" RESULTS="$tmp_dir/results" AGING_FILE="$tmp_dir/aging_seconds" KERNEL_CURSOR=""
+    # shellcheck disable=SC2034
+    HWMON="$tmp_dir/nohwmon" NET="$tmp_dir/nonet" BLUETOOTH="$tmp_dir/nobt"
+    mkdir -p "$WWW" "$RESULTS"; echo "$up.00 0" >"$UPTIME"
+    sleep() {
+      up=$((up + SAMPLE_SECONDS)); echo "$up.00 0" >"$UPTIME"
+      [ "$k" -lt "${#plan[@]}" ] || exit 0
+      [ "${plan[$k]}" = - ] || echo "${plan[$k]} $up" >"$RUN_DIR/screen"
+      k=$((k + 1))
+    }
+    sample_loop
+  )
+}
+aging() { jq -c '[.aging_total, .aging_session, .screen, .boot_aging_done]' "$tmp_dir/www/status.json"; }
+echo 100 >"$tmp_dir/aging_seconds"; echo "boot-aging 1000" >"$RUN_DIR/screen"
+# 5 s of boot aging, then the page stops reporting: its last report stays
+# good for under 15 s (two more samples), and the fourth adds nothing.
+run_sampler boot-aging - - -
+[ "$(aging)" = '[115,15,null,false]' ] || fail "a stale report must add nothing: $(aging)"
+[ "$(cat "$tmp_dir/aging_seconds")" = 115 ] || fail "the total must be on disk once aging stops: $(cat "$tmp_dir/aging_seconds")"
+# A restart keeps the total; the menu adds nothing and marks boot aging done;
+# item 9 adds again.
+echo "menu 1000" >"$RUN_DIR/screen"
+run_sampler menu item-9 item-9
+[ "$(aging)" = '[125,10,"item-9",true]' ] || fail "the total must carry over a restart and grow in item 9: $(aging)"
+[ -e "$RUN_DIR/boot_aging_done" ] || fail "the menu must mark boot aging done"
+# While aging runs the total reaches the disk every 30 s, not every sample:
+# the 10 s of item 9 above were never saved (a power pull loses under 30 s),
+# so this run starts from 115, and its sixth sample saves 115 + 30.
+[ "$(cat "$tmp_dir/aging_seconds")" = 115 ] || fail "the total must not be written on every sample"
+rm -f "$RUN_DIR/boot_aging_done"; echo "item-9 1000" >"$RUN_DIR/screen"
+run_sampler item-9 item-9 item-9 item-9 item-9 item-9
+[ "$(cat "$tmp_dir/aging_seconds")" = 145 ] || fail "the total must be saved every $AGING_SAVE_SECONDS s: $(cat "$tmp_dir/aging_seconds")"
+# A total that cannot be read starts from 0 rather than stopping the test.
+rm -f "$RUN_DIR/boot_aging_done"; echo "garbage" >"$tmp_dir/aging_seconds"; echo "qr 1000" >"$RUN_DIR/screen"
+run_sampler qr
+[ "$(aging)" = '[0,0,"qr",false]' ] || fail "an unreadable total: $(aging)"
+grep -Eq '^AGING_SCREENS="boot-aging item-9"$' "$burnin" || fail "AGING_SCREENS changed: update burnin.js and this test"
+
+# --- the loopback server --------------------------------------------------------
+command -v python3 >/dev/null || fail "python3 is needed for the server tests"
+command -v curl >/dev/null || fail "curl is needed for the server tests"
+grep -Fq 'python3 "$SCRIPTS/ff1-burnin-server.py" --port "$BURNIN_PORT" --www "$WWW" --run-dir "$RUN_DIR" --uptime "$UPTIME"' "$burnin" || \
+  fail "ff1-burnin.sh must start ff1-burnin-server.py on its default (loopback) bind"
+if grep -vE '^[[:space:]]*#' "$burnin" | grep -Eq 'http\.server|--bind'; then
+  fail "ff1-burnin.sh must not start another server or choose a bind address"
+fi
+python3 "$server" --port 1 --bind 0.0.0.0 --www "$tmp_dir" --run-dir "$tmp_dir" 2>/dev/null && fail "the server must refuse a bind that is not loopback"
+port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+mkdir -p "$tmp_dir/srv/burnin"; echo page >"$tmp_dir/srv/burnin/index.html"
+rm -f "$RUN_DIR/screen" "$RUN_DIR/hardware.request"
+echo "1234.56 99.00" >"$tmp_dir/uptime"
+python3 "$server" --port "$port" --www "$tmp_dir/srv" --run-dir "$RUN_DIR" --uptime "$tmp_dir/uptime" &
+server_pid=$!
+wait_for_port "$port" || fail "the server did not start"
+base="http://127.0.0.1:$port"
+post() { curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "$2" "$base$1"; }
+[ "$(curl -s "$base/burnin/index.html")" = page ] || fail "the server must serve the static tree"
+[ "$(post /state '{"screen":"item-9"}')" = 204 ] || fail "POST /state"
+[ "$(cat "$RUN_DIR/screen")" = "item-9 1234" ] || fail "POST /state must write '<screen> <uptime>': $(cat "$RUN_DIR/screen")"
+[ "$(screen_now 1240)" = item-9 ] || fail "the sampler must read what the server wrote"
+for bad in '{"screen":"../x"}' '{"screen":"a b"}' '{"screen":5}' '{}' '[1]' 'not json' "{\"screen\":\"$(printf 'a%.0s' {1..33})\"}"; do
+  [ "$(post /state "$bad")" = 400 ] || fail "POST /state must refuse $bad"
+done
+[ "$(cat "$RUN_DIR/screen")" = "item-9 1234" ] || fail "a refused report must change nothing"
+[ "$(post /run/hardware '{"id":"abc123"}')" = 204 ] || fail "POST /run/hardware"
+[ "$(take_request)" = abc123 ] || fail "POST /run/hardware must write the id the script takes"
+[ "$(post /run/hardware '{"id":"../x"}')" = 400 ] && [ "$(post /run/hardware '{}')" = 400 ] || fail "POST /run/hardware must refuse a bad id"
+[ ! -e "$RUN_DIR/hardware.request" ] || fail "a refused request must write nothing"
+[ "$(post /nothing '{}')" = 404 ] || fail "an unknown POST path"
+[ "$(post /state "{\"screen\":\"qr\",\"pad\":\"$(printf 'a%.0s' {1..2000})\"}")" = 400 ] || fail "an oversized body must be refused"
+# Loopback only: the unit's other addresses do not answer.
+for ip in $(hostname -I 2>/dev/null); do
+  case "$ip" in 127.*|*:*) continue ;; esac
+  curl -s -m 2 -o /dev/null "http://$ip:$port/burnin/index.html" && fail "the server answers on $ip: it must bind loopback only"
+done
+kill "$server_pid" 2>/dev/null; server_pid=""
 
 # results_stick: removable, unmounted, FAT/exFAT partitions, never on a disk
 # that carries an iso9660 partition (an installer stick left plugged in).
@@ -200,7 +349,9 @@ const red = (patch, want) => {
   const v = B.verdict(st, s);
   assert.strictEqual(v.ok, false, want); assert.ok(v.reasons.some(r => r.startsWith(want)), `${want}: ${v.reasons}`);
 };
-red(st => { st.checks[2].status = 'FAIL'; }, 'Wi-Fi FAIL');
+// The unit checks (menu item 7) are not part of the aging verdict.
+const hwFail = JSON.parse(JSON.stringify(good)); hwFail.checks[2].status = 'FAIL';
+assert.strictEqual(B.verdict(hwFail, s).ok, true, 'a failed unit check does not turn aging red');
 red(st => { st.sys.kernel_errors = 1; }, 'kernel errors');
 red(st => { st.sys.restarts = 1; }, 'Chromium restarts');
 red(st => { st.sys.bt = 'lost'; }, 'Bluetooth adapter gone');
@@ -210,9 +361,6 @@ assert.strictEqual(B.verdict(unseen, s).ok, true);
 red(st => { st.sys.cpu_max = 95; }, 'CPU');
 red(st => { st.sys.nvme_max = 80; }, 'NVMe');
 
-// SKIP and PLAYED are not failures.
-const skip = JSON.parse(JSON.stringify(good)); skip.checks[0].status = 'SKIP';
-assert.strictEqual(B.verdict(skip, s).ok, true);
 
 // Frame rate: judged segments latch red below the limit, the WebGL works never.
 s = B.recordSegment(s, 'evolved', 20 * 57, 57, false);
@@ -274,31 +422,22 @@ sf = B.recordSegment(sf, 'slides', 31 * 99, 99, true);
 assert.deepStrictEqual(sf.bad, ['slides did not load', 'slides 30.0 fps']);
 assert.ok(B.SEGMENTS.every(seg => seg.video || seg.ready), 'every frame segment has a ready selector');
 
-// The Panel Check (acceptance spec §1): black/gray only, after 10 minutes of
-// power-on; the load before it is cut so it starts on time, and a stub too
-// short to judge is not run.
-assert.deepStrictEqual([B.PANEL.id, B.PANEL.src], ['panel', '/display-check/index.html?set=panel']);
-assert.ok(B.SEGMENTS.every(seg => seg.id !== 'panel'), 'the Panel Check is not a load segment');
-assert.ok(/panel:\s*\['black','gray'\]/.test(page) && /panel: 15/.test(page), 'the display-check panel set is black/gray 15 s');
-const slides = B.SEGMENTS.find(seg => seg.id === 'slides');
-assert.strictEqual(B.loadSeconds(slides, 0), slides.seconds);
-assert.strictEqual(B.loadSeconds(slides, 550), 50, 'cut at 10 minutes');
-assert.strictEqual(B.loadSeconds(slides, 590), 0, 'too short to judge');
-assert.strictEqual(B.loadSeconds(slides, 700), 0, 'past 10 minutes');
+const indexHtml = fs.readFileSync(process.env.PAGE_DIR + '/index.html', 'utf8');
+// The page's own script parses: a syntax error there is a black panel at the
+// factory, and nothing else in CI loads it.
+const inline = indexHtml.match(/<script>([\s\S]*?)<\/script>/g).pop().replace(/<\/?script>/g, '');
+assert.ok(inline.includes('B.step('), 'the inline script was not found');
+new (require('vm').Script)(inline, { filename: 'index.html' });
+// Keys of the frame are taken before the segment's page sees them, and aging
+// never judges a segment before the panel's rate is measured.
+assert.ok(inline.includes("contentWindow.addEventListener('keydown', onKey, true)"), 'frame keys must be taken in the capture phase');
+assert.ok(/function onKey[^}]*stopImmediatePropagation/.test(inline), 'a key must not reach the segment page');
+assert.ok(/async function aging\(t\) \{[^}]*?await measureRefresh\(t\);\s*while/.test(inline), 'aging must measure the refresh rate first');
 // Each round is every load segment once, in an order that changes.
 const order = B.shuffled(B.SEGMENTS, () => 0).map(seg => seg.id);
 assert.deepStrictEqual([...order].sort(), B.SEGMENTS.map(seg => seg.id).sort());
 assert.notDeepStrictEqual(order, B.SEGMENTS.map(seg => seg.id), 'rand 0 reorders');
 assert.deepStrictEqual(B.shuffled([], Math.random), []);
-// The panel mode ends on the Panel Check with nothing else on screen: the
-// card, the clip and the corner dot are hidden on the line before it shows.
-const indexHtml = fs.readFileSync(process.env.PAGE_DIR + '/index.html', 'utf8');
-assert.ok(/card\.classList\.add\('hidden'\); video\.classList\.add\('hidden'\); dot\.classList\.add\('hidden'\);\s*\n\s*frame\.src = B\.PANEL\.src;/.test(indexHtml),
-  'the Panel Check must hide the card, the clip and the dot before it shows');
-// The fields set: the chart, then the measured fields, stepped by hand.
-assert.ok(/fields:\s*\['points','white','gray','black','red','green','blue'\]/.test(page), 'the display-check fields set');
-assert.ok(/auto = !MANUAL/.test(page) && /if \(e\.repeat\) return;/.test(page), 'fields never advance on a timer or a held key');
-
 // Running time and corners.
 assert.strictEqual(B.hms(0), '0:00:00');
 assert.strictEqual(B.hms(3 * 86400 + 3661), '73:01:01');
@@ -322,34 +461,121 @@ assert.strictEqual(B.uptimeAt(uc, 6), 1010, 'a newer sample moves it forward');
 assert.strictEqual(B.uptimeAt(null, 9), null);
 assert.strictEqual(B.advanceUptime(uc, undefined, 7), uc, 'no uptime in the sample: unchanged');
 
-// QR text: readable as is, verdict first, plain ASCII, within budget in the
-// worst case, and encodable at a size a phone reads from across a bench.
-const worst = JSON.parse(JSON.stringify(good)); worst.mode = 'hardware';
-worst.board = 'FF1-WWWWWWWW'; worst.version = '10.20.300-rc.12';
-worst.checks = ['Brightness', 'Speakers', 'Bluetooth', 'Wi-Fi'].map(n => ({ name: n, status: 'FAIL', detail: 'x'.repeat(200) }));
-Object.assign(worst.sys, { cpu_max: 105, gpu_max: 110, nvme_max: 90, kernel_errors: 123456, restarts: 9999, wifi: 'lost', bt: 'lost' });
-worst.updated_at = 0;
-let ws = B.emptyStats();
-for (const seg of B.SEGMENTS) ws = B.recordSegment(ws, seg.id, 1, 99, true);
-ws = B.recordVideo(ws, 999999, 999999);
-ws = B.fail(ws, 'slides: VIDEO DID NOT PLAY ' + 'y'.repeat(100));
-for (const [st, stats] of [[good, B.emptyStats()], [worst, ws], [null, B.emptyStats()]]) {
-  const p = B.qrText(st, stats, st === worst ? 9e9 : 3600, st === worst ? 1000 : 0);
-  assert.ok(Buffer.byteLength(p) <= B.QR_MAX_BYTES, `text ${Buffer.byteLength(p)} bytes`);
-  assert.ok(/^[\x20-\x7e\n]*$/.test(p), 'plain ASCII');
-  assert.ok(/^FF1 [a-z]+ test (OK|FAILED)\n/.test(p), 'verdict first');
-  const qr = qrcode(0, 'L'); qr.addData(p, 'Byte'); qr.make();
-  assert.ok(qr.getModuleCount() <= 85, `QR version too large: ${qr.getModuleCount()} modules`);
+// --- the flow (docs/plans/factory-test-menu.md §4.1, §4.2) ---------------------
+const key = (k, repeat = false) => ({ type: 'key', key: k, repeat });
+const run = (st, ...evs) => evs.reduce((acc, ev) => B.step(acc, ev), st);
+// The nine items, numbered 1-9 in order: the phone app carries the same list.
+assert.deepStrictEqual(B.ITEMS.map(it => it.n), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+assert.deepStrictEqual(B.ITEMS.map(it => `${it.en} ${it.zh}`), [
+  'White: edge light leak 白场：屏边漏光', 'White: center point 白场：中心点亮度', 'White: box 白场：方框',
+  'White: nine points 白场：九点均匀度', 'Black: light leak 黑场：漏光压白', 'Black: box 黑场：方框',
+  'Hardware test 硬件测试', 'Black/gray loop 黑灰循环', 'Aging 老化测试']);
+// Where the page starts: the QR; the menu once boot aging is done (a Chromium restart).
+assert.deepStrictEqual(B.initialState(null), { screen: 'qr', cursor: 1, busy: false });
+assert.strictEqual(B.initialState({ boot_aging_done: false }).screen, 'qr');
+assert.strictEqual(B.initialState({ boot_aging_done: true }).screen, 'menu');
+// QR: any key starts boot aging; a held key does not.
+const qr0 = B.initialState(null);
+assert.strictEqual(B.step(qr0, key('a', true)), qr0, 'a held key is ignored on the QR');
+for (const k of ['a', ' ', 'Enter', 'Escape', 'ArrowUp', 'F5']) assert.strictEqual(B.step(qr0, key(k)).screen, 'boot-aging', `any key: ${k}`);
+// Boot aging: no key leaves it; only its own 600 s do.
+const ba = B.step(qr0, key(' '));
+for (const k of ['a', 'Enter', 'Escape', 'ArrowDown', 'q']) assert.strictEqual(B.step(ba, key(k)), ba, `no key skips boot aging: ${k}`);
+assert.strictEqual(B.step(ba, { type: 'checks-done' }), ba);
+assert.strictEqual(B.BOOT_AGING_SECONDS, 600);
+const menu = B.step(ba, { type: 'aged' });
+assert.deepStrictEqual(menu, { screen: 'menu', cursor: 1, busy: false });
+assert.strictEqual(B.step(qr0, { type: 'aged' }), qr0, 'aged means nothing off boot aging');
+assert.strictEqual(B.step(menu, { type: 'aged' }), menu);
+// Menu: Up/Down move within 1-9, Enter opens, nothing else does anything.
+assert.strictEqual(B.step(menu, key('ArrowUp')), menu, 'the cursor stops at 1');
+assert.strictEqual(run(menu, key('ArrowDown'), key('ArrowDown')).cursor, 3);
+assert.strictEqual(run(menu, ...Array(20).fill(key('ArrowDown'))).cursor, 9, 'the cursor stops at 9');
+assert.strictEqual(run(menu, key('ArrowDown'), key('ArrowUp')).cursor, 1);
+assert.strictEqual(B.step(menu, key('ArrowDown', true)), menu, 'a held key is ignored on the menu');
+assert.strictEqual(B.step(menu, key('Enter', true)), menu);
+for (const k of ['a', ' ', 'Escape', 'ArrowLeft', '5']) assert.strictEqual(B.step(menu, key(k)), menu, `the menu ignores ${k}`);
+// Every item opens from its row and returns to the menu on any key, with the
+// cursor on the next item.
+for (let n = 1; n <= 9; n++) {
+  const at = run(menu, ...Array(n - 1).fill(key('ArrowDown')));
+  let it = B.step(at, key('Enter'));
+  assert.strictEqual(it.screen, `item-${n}`);
+  assert.strictEqual(B.itemOf(it.screen), n);
+  assert.strictEqual(B.step(it, key('x', true)), it, `a held key is ignored in item ${n}`);
+  if (n === B.HARDWARE_ITEM) {
+    // The hardware test: keys do nothing while the checks run.
+    assert.strictEqual(it.busy, true);
+    for (const k of ['a', 'Enter', 'Escape']) assert.strictEqual(B.step(it, key(k)), it, 'no key cuts the running checks');
+    it = B.step(it, { type: 'checks-done' });
+    assert.strictEqual(it.busy, false);
+  } else {
+    assert.strictEqual(it.busy, false);
+    assert.strictEqual(B.step(it, { type: 'checks-done' }), it);
+  }
+  let back = B.step(it, key('x'));
+  if (n === B.AGING_ITEM) {
+    // Item 9: the key ends the loop and shows the summary; the next one leaves it.
+    assert.strictEqual(back.screen, 'aging-summary');
+    assert.strictEqual(B.step(back, key('x', true)), back);
+    back = B.step(back, key('x'));
+  }
+  assert.deepStrictEqual(back, { screen: 'menu', cursor: Math.min(n + 1, 9), busy: false }, `item ${n} returns with the cursor on the next`);
 }
-const pg = B.qrText(good, B.emptyStats(), 3600).split('\n');
-assert.deepStrictEqual(pg.slice(0, 4), ['FF1 factory test OK', 'FF1-ABCDEFGH 3.1.0', 'Ran 1:00:00', 'Brightness PASS, Speakers PLAYED, Wi-Fi PASS']);
-assert.ok(!/Worst fps/.test(B.qrText(good, B.emptyStats(), 60)), 'no load lines before any load ran (hardware mode)');
-assert.ok(/Worst fps: slides 30.0/.test(B.qrText(null, B.recordSegment(B.emptyStats(), 'slides', 300, 10, false), 60)), 'load lines once it ran');
-const pw = B.qrText(worst, ws, 9e9, 1000);
-assert.ok(pw.startsWith('FF1 hardware test FAILED') && /\n- Brightness FAIL/.test(pw), 'the reasons go in while they fit');
-assert.ok(/Max C: CPU 105, GPU 110, NVMe 90/.test(pw));
-assert.ok(B.qrText(good, B.fail(B.emptyStats(), 'CPU 96 °C'), 60).includes('- CPU 96 C'), 'degree sign dropped');
-assert.ok(B.qrText(good, B.emptyStats(), null).includes('\nRan -\n'), 'unknown running time');
+// Opening the hardware test again runs it again (busy again).
+assert.strictEqual(run(menu, ...Array(6).fill(key('ArrowDown')), key('Enter'), { type: 'checks-done' }, key('x'), key('ArrowUp'), key('Enter')).busy, true);
+assert.strictEqual(B.itemOf('menu'), null); assert.strictEqual(B.itemOf('item-10'), null);
+// The screens that count as aging: the page's list and the script's are one.
+assert.deepStrictEqual(B.AGING_SCREENS, ['boot-aging', 'item-9']);
+assert.ok(/^[a-z0-9-]{1,32}$/.test('aging-summary') && B.ITEMS.every(it => /^[a-z0-9-]{1,32}$/.test(`item-${it.n}`)), 'every screen name passes the server');
+
+// --- the patterns (§4.2) ----------------------------------------------------------
+assert.deepStrictEqual(B.GEOMETRY.CENTERS, [0.1, 0.5, 0.9]);
+assert.strictEqual(B.GEOMETRY.ZONE, 0.8); assert.strictEqual(B.GEOMETRY.DIAMETER, 0.12); assert.strictEqual(B.GEOMETRY.LINE, 2);
+const P = n => B.pattern(n, 1920, 1920);
+assert.deepStrictEqual([1, 2, 3, 4, 5, 6].map(n => P(n).bg), ['#fff', '#fff', '#fff', '#fff', '#000', '#000']);
+assert.deepStrictEqual([P(3).fg, P(6).fg], ['#000', '#fff'], 'black box on white, white box on black');
+assert.ok(P(1).circles.length === 0 && P(1).box === null && P(5).circles.length === 0 && P(5).box === null, 'the leak fields are plain');
+// The box is Zone A: the centered 1536 x 1536 on 1920 x 1920.
+assert.deepStrictEqual(P(3).box, { x: 192, y: 192, w: 1536, h: 1536 });
+assert.deepStrictEqual(P(6).box, P(3).box);
+// Nine circles at 10/50/90 %, P1 top left, row by row; item 2 is P5 alone.
+const nine = P(4).circles;
+assert.deepStrictEqual(nine.map(c => c.label), ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9']);
+assert.deepStrictEqual(nine.map(c => [c.cx, c.cy]), [
+  [192, 192], [960, 192], [1728, 192], [192, 960], [960, 960], [1728, 960], [192, 1728], [960, 1728], [1728, 1728]]);
+assert.ok(nine.every(c => Math.abs(c.r * 2 - 230.4) < 1e-9), 'diameter 12 % of the side');
+assert.deepStrictEqual(P(2).circles.map(c => [c.label, c.cx, c.cy]), [['P5', 960, 960]]);
+// Everything drawn stays on the panel: circle, outline and label.
+assert.ok(nine.every(c => c.cx - c.r - P(4).line >= 0 && c.cy + c.r + P(4).line + P(4).labelPx * 1.5 <= 1920), 'circles and labels fit');
+// Fractions, so another panel needs no change.
+assert.deepStrictEqual(B.pattern(3, 3840, 2160).box, { x: 384, y: 216, w: 3072, h: 1728 });
+assert.deepStrictEqual(B.pattern(4, 3840, 2160).circles[8], { label: 'P9', cx: 3456, cy: 1944, r: 0.12 * 2160 / 2 });
+assert.deepStrictEqual([7, 8, 9, 0].map(n => B.pattern(n, 1920, 1920)), [null, null, null, null]);
+// Item 8: black 15 s, gray 15 s, looping.
+assert.deepStrictEqual([0, 14.9, 15, 29.9, 30, 44.9, 45, 3600].map(B.blackGrayAt),
+  ['rgb(0,0,0)', 'rgb(0,0,0)', 'rgb(128,128,128)', 'rgb(128,128,128)', 'rgb(0,0,0)', 'rgb(0,0,0)', 'rgb(128,128,128)', 'rgb(0,0,0)']);
+
+// --- the two QR codes (§4.1, §4.3; ff-factory-qc docs/spec.md §4) ----------------
+assert.strictEqual(B.idPayload('FF1-ABCDEFGH'), 'FFT1|id|FF1-ABCDEFGH');
+assert.strictEqual(B.agingPayload('FF1-ABCDEFGH', 86400), 'FFT1|aging|FF1-ABCDEFGH|86400');
+assert.strictEqual(B.agingPayload('FF1-ABCDEFGH', 12.9), 'FFT1|aging|FF1-ABCDEFGH|12', 'whole seconds');
+assert.strictEqual(B.agingPayload('FF1-ABCDEFGH', -1), 'FFT1|aging|FF1-ABCDEFGH|0');
+assert.strictEqual(String(B.DEVICE_ID_RE), '/^FF1-[0-9A-Z]{8}$/', 'the device ID form the phone app checks');
+assert.ok(B.DEVICE_ID_RE.test('FF1-0Z9XK3QW') && !B.DEVICE_ID_RE.test('FF1') && !B.DEVICE_ID_RE.test('FF1-abcdefgh') && !B.DEVICE_ID_RE.test('FF1-ABCDEFGHI'));
+// Both encode small enough to read from across a bench, and round-trip the bytes.
+for (const text of [B.idPayload('FF1-WWWWWWWW'), B.agingPayload('FF1-WWWWWWWW', 99999999)]) {
+  const qr = qrcode(0, 'M'); qr.addData(text, 'Byte'); qr.make();
+  assert.ok(qr.getModuleCount() <= 33, `QR too dense: ${qr.getModuleCount()} modules`);
+}
+// What index.html shows: the payloads above, at the error level tested here,
+// and no QR on the hardware result.
+assert.ok(indexHtml.includes("qrcode(0, 'M')") && indexHtml.includes('qrSvg(B.idPayload(id))') && indexHtml.includes('qrSvg(B.agingPayload(boardId(), total))'));
+assert.strictEqual((indexHtml.match(/qrSvg\(/g) || []).length, 3, 'two QR codes and the function: none on the hardware result');
+assert.ok(!('qrText' in B), 'the hardware result carries no QR text');
+// The page never reads a key itself: every key goes through B.step.
+assert.strictEqual((indexHtml.match(/e\.key/g) || []).length, 1, 'keys are read in one place');
+assert.ok(indexHtml.includes("dispatch({ type: 'key', key: e.key, repeat: e.repeat })"));
 NODE
 
 echo "test-ff1-burnin: ok"

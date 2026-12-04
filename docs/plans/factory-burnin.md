@@ -1,6 +1,6 @@
 # Factory burn-in: a hidden boot entry on the installed FF1
 
-Status: rev 3 (2026-11-27): the single burn-in entry is split into three factory entries, see §0; §4.2 and §4.3 below describe rev 2 and are superseded where §0 differs. Rev 2, accepted 2026-11-27 (rev 1 adversarial review: revise, fixed here). Stages 1–4 implemented together (owner's call: one bench at the end): ffos-user feat/factory-burnin, ffos feat/factory-burnin-entry. Spans ffos-user and ffos.
+Status: superseded where they differ by `factory-test-menu.md` (2026-12-04): one boot entry and one menu replace the three entries of §0 below; the boot isolation (§2, §4.1, R2–R7, R10, R11) stands. Rev 3 (2026-11-27): the single burn-in entry is split into three factory entries, see §0; §4.2 and §4.3 below describe rev 2 and are superseded where §0 differs. Rev 2, accepted 2026-11-27 (rev 1 adversarial review: revise, fixed here). Stages 1–4 implemented together (owner's call: one bench at the end): ffos-user feat/factory-burnin, ffos feat/factory-burnin-entry. Spans ffos-user and ffos.
 
 ## 0. Rev 3: three factory entries
 
