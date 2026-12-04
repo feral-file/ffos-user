@@ -1,20 +1,21 @@
 <!doctype html>
 <!--
-  The factory test screen (ffos-user docs/plans/factory-burnin.md), served by
-  ff1-burnin.sh's loopback server at http://127.0.0.1:8180/burnin/. Two of the
-  three factory boot entries open it (the third, the nine-point fields, opens
-  the display-check page's fields set alone):
-    ?mode=panel     A start card (the panel's rate is measured on it), then
-                    load in a new random order each round: the display-check
-                    slides, two WebGL works, a 4K 10-bit HEVC clip. Once the
-                    unit has been on 10 minutes, the Panel Check: black 15 s,
-                    gray 15 s, until the power is pulled, nothing else on
-                    screen. During the load a dot (green / latched red) with
-                    the running time sits in one corner, a different one
-                    each segment.
-    ?mode=hardware  The unit checks as they run (what to listen for), then
-                    their result and a QR, held until the power is pulled.
-  Logic in burnin.js; ?fast=N divides every duration by N (bench and tests).
+  The factory test screen (ffos-user docs/plans/factory-test-menu.md), served
+  by ff1-burnin.sh's loopback server at http://127.0.0.1:8180/burnin/. One
+  boot entry opens it:
+
+    device QR  -> any key ->  boot aging, 10 min  ->  menu
+    menu  -> Enter ->  item N  -> any key ->  menu, cursor on item N+1
+
+  The states and their transitions are B.step in burnin.js (tested in node);
+  this file only shows each state. Aging is the load loop: the display-check
+  slides, two WebGL works and a 4K 10-bit HEVC clip in a new random order
+  each round, with a dot (green / latched red) and the running time in one
+  corner, a different one each segment. Items 1-6 are patterns drawn here on
+  a canvas at the panel's own resolution. The page tells the script which
+  screen it shows (POST /state) so the script can count aging time, and asks
+  it to run the unit checks (POST /run/hardware).
+  ?fast=N divides every duration by N (bench and tests).
 -->
 <html lang="en">
 <head>
@@ -23,7 +24,7 @@
 <style>
   html, body { margin: 0; height: 100%; background: #000; color: #fff; overflow: hidden;
     font-family: "Noto Sans", "Noto Sans CJK SC", sans-serif; cursor: none; }
-  #frame { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: #000; }
+  #frame, #pattern { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: #000; }
   video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
   .hidden { display: none !important; }
   #card { position: fixed; inset: 0; padding: 5vmin; box-sizing: border-box; display: flex; flex-direction: column;
@@ -33,16 +34,20 @@
      everything shows (a worst-case card on a square panel). */
   #card h1 { font-size: 2.3em; margin: 0; } #card h2 { font-size: 1.3em; margin: 0; font-weight: 600; }
   #card .zh { opacity: .85; }
+  #card .big { font-size: 3em; font-weight: 700; font-family: "Noto Sans Mono", monospace; }
+  #card .warn { background: #c00; padding: .4vmin 1vmin; font-weight: 700; }
   #card table { border-collapse: collapse; font-size: 1.15em; margin-bottom: .5em; }
   #card td.k { white-space: nowrap; }
   #card td { padding: .4vmin 2vmin .4vmin 0; vertical-align: top; }
+  #card ol { list-style: none; margin: 1vmin 0; padding: 0; font-size: 1.5em; }
+  #card li { padding: .5vmin 1.5vmin; }
+  #card li.cur { background: #fff; color: #000; font-weight: 700; }
   .PASS { color: #9f9; } .FAIL { color: #ff8a8a; font-weight: 700; } .SKIP, .PLAYED { color: #ffd27a; }
   #card.bad .FAIL { color: #fff; background: #c00; padding: 0 .6vmin; }
-  #qr { background: #fff; padding: 1.5vmin; align-self: flex-start; line-height: 0; }
-  /* Results and QR side by side on any panel, the square 1920×1920 one
-     included: 90vmin inside the padding = text + 3vmin gap + 31vmin QR. */
-  #qr { flex: 0 0 auto; }
-  #qr svg { width: 28vmin; height: 28vmin; }
+  #qr { background: #fff; padding: 1.5vmin; align-self: flex-start; line-height: 0; flex: 0 0 auto; }
+  /* Text and QR side by side on any panel, the square 1920×1920 one
+     included: 90vmin inside the padding = text + 3vmin gap + 43vmin QR. */
+  #qr svg { width: 40vmin; height: 40vmin; }
   .row { display: flex; gap: 3vmin; align-items: flex-start; }
   .row > :first-child { flex: 1 1 auto; min-width: 0; overflow-wrap: break-word; }
   #dot { position: fixed; z-index: 10; display: flex; align-items: center; gap: 1vmin; padding: .6vmin 1.2vmin;
@@ -54,6 +59,7 @@
 </style>
 </head>
 <body>
+<canvas id="pattern" class="hidden"></canvas>
 <iframe id="frame" class="hidden" allow="autoplay"></iframe>
 <video id="video" class="hidden" muted loop playsinline></video>
 <div id="dot" class="hidden"><i></i><span></span></div>
@@ -65,21 +71,67 @@
 const B = window.Burnin;
 const q = new URLSearchParams(location.search);
 const FAST = Math.max(1, Number(q.get('fast')) || 1);
-const MODE = q.get('mode') === 'hardware' ? 'hardware' : 'panel';
 const $ = id => document.getElementById(id);
-const card = $('card'), frame = $('frame'), video = $('video'), dot = $('dot');
-const sleep = s => new Promise(r => setTimeout(r, (s / FAST) * 1000));
+const card = $('card'), frame = $('frame'), video = $('video'), dot = $('dot'), canvas = $('pattern');
 let status = null, stats = B.emptyStats();
 // The page's monotonic clock, for staleness (burnin.js trackFreshness).
 const mono = () => performance.now() / 1000;
 let fresh = { seen: undefined, at: mono() };
 const stale = () => B.staleFor(fresh, mono());
 // The unit's uptime now: the last sampled /proc/uptime plus the page's own
-// monotonic time since that read. Session time and deadlines use this, never
-// Date.now(): timesyncd may step the wall clock on this boot.
+// monotonic time since that read. Session time uses this, never Date.now():
+// timesyncd may step the wall clock on this boot.
 let upClock = null;
 const uptimeNow = () => B.uptimeAt(upClock, mono());
 const runningNow = () => B.running(status, uptimeNow());
+
+// --- the state and its one screen -------------------------------------------
+// state is B.step's; tok belongs to the screen showing now. Leaving a screen
+// cancels its token, and everything a screen started (a segment, a timer, a
+// poll) checks tok.cancelled after each wait and stops without touching the
+// DOM, which by then belongs to the next screen.
+let state = B.initialState(null);
+let tok = newToken();
+function newToken() {
+  const t = { cancelled: false, cleanups: [] };
+  t.gone = new Promise(resolve => { t.cancel = () => { t.cancelled = true; t.cleanups.forEach(f => f()); resolve(); }; });
+  return t;
+}
+// every(t, seconds, fn): fn now and every seconds, until the screen is left.
+function every(t, seconds, fn) {
+  const id = setInterval(() => { if (!t.cancelled) fn(); }, (seconds / FAST) * 1000);
+  t.cleanups.push(() => clearInterval(id));
+  fn();
+}
+
+function dispatch(ev) {
+  const next = B.step(state, ev);
+  if (next === state) return;
+  const moved = next.screen !== state.screen;
+  state = next;
+  if (moved) enter(); else render();
+}
+
+// Keys reach this document, and the frame's too: a segment's page may take
+// the focus, and a key pressed then must still end item 9. Same origin, so
+// its window can be listened on.
+function onKey(e) {
+  e.preventDefault();
+  dispatch({ type: 'key', key: e.key, repeat: e.repeat });
+}
+addEventListener('keydown', onKey);
+frame.addEventListener('load', () => {
+  try { frame.contentWindow.addEventListener('keydown', onKey); } catch (e) { /* not ours */ }
+});
+
+// POST /state: on every change and every 5 s. The script counts aging time
+// only while the last report names an aging screen and is under 15 s old, so
+// a page that died stops the count by itself.
+function report() {
+  fetch('/state', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ screen: state.screen }) }).catch(() => {});
+}
+setInterval(report, 5000);
 
 // status.json: rewritten by ff1-burnin.sh every few seconds. A failed read
 // keeps the last one; the verdict turns red if it goes stale.
@@ -91,34 +143,66 @@ async function readStatus() {
       upClock = B.advanceUptime(upClock, status.sys && status.sys.uptime, mono());
     }
   } catch (e) { /* keep the last status */ }
+  render();
 }
-setInterval(readStatus, 3000);
 
+function hideAll() {
+  card.classList.add('hidden'); dot.classList.add('hidden'); canvas.classList.add('hidden');
+  frame.classList.add('hidden'); frame.src = 'about:blank';
+  video.classList.add('hidden'); video.pause(); video.removeAttribute('src'); video.load();
+  lastCard = '';
+}
+
+function enter() {
+  tok.cancel();
+  const t = tok = newToken();
+  hideAll();
+  report();
+  const s = state.screen, n = B.itemOf(s);
+  if (s === 'boot-aging') {
+    const id = setTimeout(() => { if (!t.cancelled) dispatch({ type: 'aged' }); }, (B.BOOT_AGING_SECONDS / FAST) * 1000);
+    t.cleanups.push(() => clearTimeout(id));
+    aging(t);
+  } else if (n === B.AGING_ITEM) {
+    aging(t);
+  } else if (n === B.HARDWARE_ITEM) {
+    hardware(t);
+  } else if (n === 8) {
+    blackGray(t);
+  } else if (n !== null) {
+    drawPattern(n);
+  } else {
+    // The QR, the menu, the aging summary: still cards. The panel's own rate
+    // is measured on the first one that stays up long enough.
+    render();
+    measureRefresh(t);
+  }
+}
+
+// --- cards --------------------------------------------------------------------
 const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+const boardId = () => (status && status.board) || '';
 function header(title, zh) {
-  const st = status || {};
   return `<h1>${esc(title)} <span class="zh">${esc(zh)}</span></h1>
-    <h2>${esc(st.board || 'FF1')} · ${esc(st.version || '')} · running ${B.hms(runningNow() ?? 0)}</h2>`;
+    <h2>${esc(boardId() || 'FF1')} · ${esc(status && status.version || '')}</h2>`;
 }
 // clip(s, n): one card line's worth of a detail string (the JSON keeps it all).
 const clip = (s, n) => { s = String(s ?? ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
-function checksTable() {
-  const rows = (status && status.checks || []).map(c =>
-    `<tr><td class="k">${esc(c.name)}</td><td class="k ${esc(c.status)}">${esc(c.status)}</td><td>${esc(clip(c.detail, 72))}</td></tr>`);
-  return `<table>${rows.join('') || '<tr><td>…</td></tr>'}</table>`;
-}
-function qrSvg() {
-  const qr = qrcode(0, 'L');
-  qr.addData(B.qrText(status, stats, runningNow(), stale()), 'Byte');
+function qrSvg(text) {
+  const qr = qrcode(0, 'M');
+  qr.addData(text, 'Byte');
   qr.make();
   return qr.createSvgTag({ cellSize: 4, margin: 0, scalable: true });
 }
+// showCard: only when the content changed, so a card redrawn on every status
+// read does not flicker.
+let lastCard = '';
 function showCard(html, cls) {
-  frame.classList.add('hidden'); video.classList.add('hidden'); dot.classList.add('hidden');
-  card.className = cls; card.innerHTML = html; card.classList.remove('hidden');
+  if (html + cls === lastCard) return;
+  lastCard = html + cls;
+  card.className = cls; card.innerHTML = html;
   fitCard();
 }
-
 // fitCard: the card fills the panel at 2.1vmin when it can, and shrinks its
 // text, a step at a time, until nothing is cut off (down to 1.2vmin).
 function fitCard() {
@@ -127,69 +211,184 @@ function fitCard() {
     if (card.scrollHeight <= card.clientHeight) return;
   }
 }
-
-async function checksPhase() {
-  for (;;) {
-    await readStatus();
-    if (status && status.checks_done_at) return;
-    // No status at all, or one that stopped updating: the script's sampler is
-    // not running. Say so in red rather than wait on a still screen.
-    if ((!status && stale() > 30 / FAST) || (status && stale() > B.LIMITS.staleSeconds)) {
-      showCard(header('No status from the factory test script', '出厂测试脚本没有状态') +
-        '<div>/status.json is missing or has stopped updating. Power-cycle and pick the entry again.</div>', 'bad');
-      await sleep(2);
-      continue;
-    }
-    showCard(header('Hardware test: unit checks', '硬件测试：单元检查') + `
-      <div>Brightness, speakers (listen: a low tone LEFT, then a high tone RIGHT), Bluetooth, Wi-Fi.</div>
-      <div class="zh">亮度、扬声器（请听：先左边低音，再右边高音）、蓝牙、Wi-Fi。</div>` + checksTable(), 'wait');
-    await sleep(2);
-  }
-}
-
-// The hardware result, held until the power is pulled; redrawn every few
-// seconds so the running time, the temperatures and the QR stay current.
-async function hardwareResult() {
-  for (;;) {
-    stats = B.latchStatus(stats, stale());
-    const v = B.verdict(status, stats, stale());
-    showCard(header(v.ok ? 'Hardware test PASSED' : 'Hardware test FAILED', v.ok ? '硬件测试通过' : '硬件测试失败') +
-      `<div class="row"><div>
-        ${v.ok ? '' : `<div><b>Why:</b> ${esc(clip(v.reasons.join(' · '), 160))}</div>`}
-        ${checksTable()}
-        <div>Scan the QR or photograph this screen, then pull the power. 请扫码或拍照，然后拔掉电源。</div>
-        <div>Results also in ${esc(status && status.where || '')}</div>
-      </div><div id="qr">${qrSvg()}</div></div>`, v.ok ? 'ok' : 'bad');
-    await sleep(5);
-  }
-}
-
-function tickDot() {
+function verdictNow() {
   stats = B.latchStatus(stats, stale());
-  const v = B.verdict(status, stats, stale());
+  return B.verdict(status, stats, stale());
+}
+const whyLine = v => (v.ok ? '' : `<div class="warn">FAILED 失败: ${esc(clip(v.reasons.join(' · '), 200))}</div>`);
+
+// render: the card of the state showing now, from the latest status. Called
+// on a state change that stays on one screen (the menu cursor) and after
+// every status read. Screens that are not cards draw themselves in enter().
+function render() {
+  const s = state.screen;
+  if (s === 'qr') return showCard(qrCard(), 'wait');
+  if (s === 'menu') return showCard(menuCard(), 'wait');
+  if (s === 'aging-summary') { const v = verdictNow(); return showCard(summaryCard(v), v.ok ? 'ok' : 'bad'); }
+  if (s === `item-${B.HARDWARE_ITEM}`) return hardwareCard();
+}
+
+function noStatusCard() {
+  // No status at all, or one that stopped updating: the script's sampler is
+  // not running. Say so rather than wait on a still screen.
+  return header('No status from the factory test script', '出厂测试脚本没有状态') +
+    '<div>/status.json is missing or has stopped updating. Power-cycle and pick the entry again.</div>' +
+    '<div class="zh">没有 /status.json 或已停止更新。请断电后重新选择启动项。</div>';
+}
+
+function qrCard() {
+  const id = boardId();
+  if (!id) return stale() > 30 / FAST ? noStatusCard() : header('Factory test', '出厂测试') + '<div>…</div>';
+  return header('Factory test: device ID', '出厂测试：设备 ID') + `
+    <div class="row"><div>
+      <div class="big">${esc(id)}</div>
+      ${B.DEVICE_ID_RE.test(id) ? '' : `<div class="warn">This ID is not of the form FF1-XXXXXXXX: the factory app will refuse it. Reinstall the unit.
+        此 ID 不符合 FF1-XXXXXXXX 格式，出厂检验 App 会拒绝。请重新安装系统。</div>`}
+      <div>Scan this code with the factory app, then press any key: 10 minutes of aging, then the test menu.</div>
+      <div class="zh">用出厂检验 App 扫描此码，然后按任意键：老化 10 分钟后进入测试菜单。</div>
+    </div><div id="qr">${qrSvg(B.idPayload(id))}</div></div>`;
+}
+
+function menuCard() {
+  const st = status || {};
+  const v = verdictNow();
+  const rows = B.ITEMS.map(it =>
+    `<li class="${it.n === state.cursor ? 'cur' : ''}">${it.n}. ${esc(it.en)} <span class="zh">${esc(it.zh)}</span></li>`);
+  return header('Factory test menu', '出厂测试菜单') + `
+    <div>↑ ↓ choose, Enter open. Any key returns from a test.　<span class="zh">↑ ↓ 选择，Enter 进入。测试中按任意键返回。</span></div>
+    <ol>${rows.join('')}</ol>
+    <div>Aging total 老化累计: ${B.hms(st.aging_total ?? 0)}</div>
+    ${whyLine(v)}`;
+}
+
+function summaryCard(v) {
+  const st = status || {};
+  const total = st.aging_total ?? 0;
+  return header('Aging', '老化测试') + `
+    <div class="row"><div>
+      <div>Total 累计</div><div class="big">${B.hms(total)}</div>
+      <div>This boot 本次开机: ${B.hms(st.aging_session ?? 0)}</div>
+      <div>${v.ok ? 'OK 正常' : ''}</div>${whyLine(v)}
+      <div>Scan this code with the factory app. Any key returns to the menu.</div>
+      <div class="zh">用出厂检验 App 扫描此码。按任意键返回菜单。</div>
+    </div><div id="qr">${boardId() ? qrSvg(B.agingPayload(boardId(), total)) : ''}</div></div>`;
+}
+
+// --- item 7: the hardware test ---------------------------------------------------
+// Opening it asks the script for a run under a new id and waits until
+// status.json reports that id done; keys are ignored until then (B.step's
+// busy). hw.failed fails open: with no answer the screen says so and a key
+// leaves, rather than hold the menu for good.
+const HARDWARE_MAX_SECONDS = 900; // a run takes about 2 min, 6 with a slow Wi-Fi card
+let hw = { id: '', failed: false };
+function hardware(t) {
+  hw = { id: Math.random().toString(36).slice(2, 12) || 'run', failed: false };
+  const started = mono();
+  fetch('/run/hardware', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: hw.id }) }).catch(() => {});
+  every(t, 1, () => {
+    const h = status && status.hardware || {};
+    if (h.id === hw.id && h.state === 'done') dispatch({ type: 'checks-done' });
+    else if (state.busy && (mono() - started > HARDWARE_MAX_SECONDS / FAST || stale() > B.LIMITS.staleSeconds)) {
+      hw.failed = true; dispatch({ type: 'checks-done' });
+    }
+    render();
+  });
+}
+function hardwareCard() {
+  const h = status && status.hardware || {};
+  const mine = h.id === hw.id;   // status may still hold the run before this one
+  const checks = mine ? status.checks || [] : [];
+  const rows = checks.map(c =>
+    `<tr><td class="k">${esc(c.name)}</td><td class="k ${esc(c.status)}">${esc(c.status)}</td><td>${esc(clip(c.detail, 72))}</td></tr>`);
+  const table = `<table>${rows.join('') || '<tr><td>…</td></tr>'}</table>`;
+  if (hw.failed) return showCard(noStatusCard() + '<div>Any key returns to the menu. 按任意键返回菜单。</div>', 'bad');
+  if (state.busy) {
+    return showCard(header('Hardware test: running', '硬件测试：进行中') + `
+      <div>Brightness, speakers (listen: a low tone LEFT, then a high tone RIGHT), Bluetooth, Wi-Fi. Keys do nothing until it ends.</div>
+      <div class="zh">亮度、扬声器（请听：先左边低音，再右边高音）、蓝牙、Wi-Fi。结束前按键无效。</div>` + table, 'wait');
+  }
+  const bad = checks.some(c => c.status === 'FAIL');
+  return showCard(header('Hardware test: result', '硬件测试：结果') + table + `
+    <div>Tick each line in the factory app, then press any key to return to the menu.</div>
+    <div class="zh">请在出厂检验 App 中逐项勾选，然后按任意键返回菜单。</div>
+    <div>Results also in ${esc(status && status.where || '')}</div>`, bad ? 'bad' : 'ok');
+}
+
+// --- items 1-6 and 8: the patterns ---------------------------------------------
+// Drawn at the panel's own resolution, never a scaled image.
+function sizeCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(window.innerWidth * dpr); canvas.height = Math.round(window.innerHeight * dpr);
+  canvas.classList.remove('hidden');
+  return canvas.getContext('2d');
+}
+function drawPattern(n) {
+  const ctx = sizeCanvas();
+  const p = B.pattern(n, canvas.width, canvas.height);
+  ctx.fillStyle = p.bg; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = p.fg; ctx.strokeStyle = p.fg; ctx.lineWidth = p.line;
+  if (p.box) {
+    // Four bars just outside the zone, so the zone itself stays clear.
+    const { x, y, w, h } = p.box, l = p.line;
+    ctx.fillRect(x - l, y - l, w + 2 * l, l); ctx.fillRect(x - l, y + h, w + 2 * l, l);
+    ctx.fillRect(x - l, y, l, h); ctx.fillRect(x + w, y, l, h);
+  }
+  ctx.font = `${p.labelPx}px "Noto Sans", sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  for (const c of p.circles) {
+    ctx.beginPath(); ctx.arc(c.cx, c.cy, c.r + p.line / 2, 0, 2 * Math.PI); ctx.stroke();
+    ctx.fillText(c.label, c.cx, c.cy + c.r + p.line + p.labelPx / 4);
+  }
+}
+function blackGray(t) {
+  const ctx = sizeCanvas();
+  const started = mono();
+  let shown = '';
+  every(t, 0.25, () => {
+    const color = B.blackGrayAt((mono() - started) * FAST);
+    if (color === shown) return;
+    shown = color; ctx.fillStyle = color; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  });
+}
+
+// --- aging: the load loop -------------------------------------------------------
+function tickDot() {
+  const v = verdictNow();
   dot.classList.toggle('bad', !v.ok);
   // The title carries the verdict too, for a test driving the page headless.
-  document.title = `FF1 factory ${MODE}: ${v.ok ? 'OK' : 'FAILED ' + v.reasons.join('; ')}`;
+  document.title = `FF1 factory ${state.screen}: ${v.ok ? 'OK' : 'FAILED ' + v.reasons.join('; ')}`;
   dot.querySelector('span').textContent = B.hms(runningNow() ?? 0);
 }
 setInterval(tickDot, 1000);
 
-// countFrames(seconds) -> frames drawn by this document after the warm-up.
+// measureRefresh(t): the panel's own rate, on a still card. It is what the
+// slides and the video are judged against; until it is known they are judged
+// against LIMITS.minFps. A card left before the measurement ends gives none.
+async function measureRefresh(t) {
+  if (stats.refresh) return;
+  const r = await countFrames(B.REFRESH_SECONDS, t);
+  if (!r.cut) stats = B.withRefresh(stats, r.frames / r.seconds);
+}
+
+// countFrames(seconds, t) -> frames drawn by this document after the warm-up.
 // The compositor draws this frame too, so a GPU too busy to keep up with the
 // segment shows here. The segment ends on a timer, not on a frame: a
 // compositor that stops drawing (a GPU hang) must end it with few frames,
-// which is red, not stall the load behind a moving running-time dot.
-function countFrames(seconds) {
+// which is red, not stall the load behind a moving running-time dot. cut is
+// true when the screen was left first: what was counted is then not judged.
+function countFrames(seconds, t) {
   return new Promise(resolve => {
     const start = performance.now(), warm = start + (B.WARMUP_SECONDS / FAST) * 1000, end = start + (seconds / FAST) * 1000;
     let frames = 0, done = false;
-    const step = t => {
+    const step = now => {
       if (done) return;
-      if (t >= warm && t < end) frames++;
+      if (now >= warm && now < end) frames++;
       requestAnimationFrame(step);
     };
     requestAnimationFrame(step);
-    setTimeout(() => { done = true; resolve({ frames, seconds: Math.max(0, end - warm) / 1000 }); }, end - start);
+    const finish = cut => { if (done) return; done = true; clearTimeout(timer); resolve({ frames, seconds: Math.max(0, end - warm) / 1000, cut }); };
+    const timer = setTimeout(() => finish(false), end - start);
+    t.gone.then(() => finish(true));
   });
 }
 
@@ -200,12 +399,12 @@ function srcFor(seg) {
   return seg.src + (seg.src.includes('?') ? '&' : '?') + 'seconds=' + Math.max(1, Math.floor(10 / FAST));
 }
 
-// frameReady(seg) -> true once seg.ready matches in the frame's document (same
-// origin: everything comes from the loopback server), false after
-// START_SECONDS.
-async function frameReady(seg) {
+// frameReady(seg, t) -> true once seg.ready matches in the frame's document
+// (same origin: everything comes from the loopback server), false after
+// START_SECONDS or when the screen was left.
+async function frameReady(seg, t) {
   const end = mono() + B.START_SECONDS / FAST;
-  while (mono() < end) {
+  while (mono() < end && !t.cancelled) {
     try {
       const doc = frame.contentDocument;
       if (doc && doc.location.pathname + doc.location.search === srcFor(seg) && doc.querySelector(seg.ready)) return true;
@@ -215,9 +414,12 @@ async function frameReady(seg) {
   return false;
 }
 
-// runSegment(seg, seconds, n): load segment n, for seconds.
-async function runSegment(seg, seconds, n) {
-  card.classList.add('hidden');
+// runSegment(seg, t, n): aging segment n, for its length or until the screen
+// is left. After every wait it stops, touching nothing, when t is cancelled:
+// hideAll() has already taken the frame and the clip, and a segment cut short
+// (boot aging's end, the key that ends item 9) is neither judged nor latched.
+async function runSegment(seg, t, n) {
+  const seconds = seg.seconds;
   dot.className = B.cornerFor(n); tickDot();
   if (seg.video) {
     frame.classList.add('hidden'); frame.src = 'about:blank';
@@ -227,7 +429,9 @@ async function runSegment(seg, seconds, n) {
     const started = await Promise.race([
       video.play().then(() => true, () => false),
       new Promise(r => setTimeout(() => r(false), (B.START_SECONDS / FAST) * 1000)),
+      t.gone,
     ]);
+    if (t.cancelled) return;
     if (!started) {
       video.pause(); video.removeAttribute('src'); video.load(); video.classList.add('hidden');
       stats = B.fail(stats, 'video did not start');
@@ -243,9 +447,10 @@ async function runSegment(seg, seconds, n) {
       if (video.currentTime === last) { if (++still >= 3) stalled = true; } else { still = 0; last = video.currentTime; }
     }, 1000 / FAST);
     const q0 = video.getVideoPlaybackQuality();
-    const r = await countFrames(seconds);
+    const r = await countFrames(seconds, t);
     const q1 = video.getVideoPlaybackQuality();
     clearInterval(watch); video.removeEventListener('error', onError);
+    if (r.cut) return;
     if (stalled) stats = B.fail(stats, 'video stalled');
     if (errored || video.error) stats = B.fail(stats, 'video error');
     video.pause(); video.removeAttribute('src'); video.load(); video.classList.add('hidden');
@@ -256,7 +461,9 @@ async function runSegment(seg, seconds, n) {
     frame.src = srcFor(seg); frame.classList.remove('hidden');
     // Frames drawn by this document prove nothing about the frame's content:
     // wait for the segment's own ready signal, or latch it as not loaded.
-    if (!(await frameReady(seg))) {
+    const ready = await frameReady(seg, t);
+    if (t.cancelled) return;
+    if (!ready) {
       frame.src = 'about:blank'; frame.classList.add('hidden');
       stats = B.fail(stats, `${seg.id} did not load`);
       return;
@@ -285,60 +492,39 @@ async function runSegment(seg, seconds, n) {
         }
       } catch (e) { /* frame gone */ }
     }, 1000 / FAST);
-    const r = await countFrames(seconds);
+    const r = await countFrames(seconds, t);
     clearInterval(collect);
+    if (r.cut) return;
     for (const f of pageFails) stats = B.fail(stats, `${seg.id}: ${f}`);
     frame.src = 'about:blank'; frame.classList.add('hidden');
     stats = B.recordSegment(stats, seg.id, r.frames, r.seconds, seg.judged);
   }
 }
 
-// The panel mode's clock: the unit's uptime (?fast= runs it FAST times as
-// fast from the page's start, so a bench run reaches the Panel Check). Until
-// the first status read, the page's own time: less than the uptime, so the
-// Panel Check is never early.
-let up0 = null;
-function panelClock() {
-  const up = uptimeNow() ?? mono();
-  if (up0 === null) up0 = up;
-  return up0 + (up - up0) * FAST;
-}
-
-async function panelMode() {
-  await readStatus();
-  if (panelClock() < B.PANEL_MIN_UPTIME) {
-    showCard(header('Factory panel check', '出厂面板检查') + `
-      <div>Load until the unit has been on 10 minutes, then black and gray until the power is pulled: record the Panel Check then.</div>
-      <div class="zh">先运行负载，开机满 10 分钟后进入黑灰画面，直到拔掉电源：届时进行 Panel Check 录像。</div>`, 'wait');
-    // The panel's own rate, measured on this still card, is what the slides
-    // and the video are judged against.
-    const r = await countFrames(B.START_CARD_SECONDS);
-    stats = B.withRefresh(stats, r.frames / r.seconds);
-    card.classList.add('hidden');
-    let n = 0;
-    load: for (;;) {
-      for (const seg of B.shuffled(B.SEGMENTS)) {
-        const s = B.loadSeconds(seg, panelClock());
-        if (s === 0) break load;
-        await runSegment(seg, s, n++);
-      }
+// aging(t): the load loop until the screen is left, every segment once per
+// round in a new random order. The corner moves on with every segment of this
+// page's life, across boot aging and item 9.
+let segmentCount = 0;
+async function aging(t) {
+  while (!t.cancelled) {
+    for (const seg of B.shuffled(B.SEGMENTS)) {
+      if (t.cancelled) return;
+      await runSegment(seg, t, segmentCount++);
     }
-    // What is left of the 10 minutes, on black.
-    await sleep(Math.max(0, B.PANEL_MIN_UPTIME - panelClock()));
   }
-  // The Panel Check until the power is pulled: nothing else on screen. A
-  // Chromium restart after the 10 minutes comes straight here.
-  card.classList.add('hidden'); video.classList.add('hidden'); dot.classList.add('hidden');
-  frame.src = B.PANEL.src; frame.classList.remove('hidden');
 }
 
 (async () => {
-  if (MODE === 'hardware') {
-    await checksPhase();
-    await hardwareResult();
-  } else {
-    await panelMode();
+  // The first status decides where the page starts (a Chromium restart after
+  // boot aging goes back to the menu). The script writes it within seconds;
+  // with none after 10 s the page starts at the QR, which says what is wrong.
+  for (let k = 0; k < 20 && !status; k++) {
+    await readStatus();
+    if (!status) await new Promise(r => setTimeout(r, 500));
   }
+  state = B.initialState(status);
+  enter();
+  setInterval(readStatus, 3000);
 })();
 </script>
 </body>
