@@ -49,7 +49,7 @@ BLUETOOTH="${FF_BLUETOOTH:-/sys/class/bluetooth}"
 UPTIME="${FF_UPTIME:-/proc/uptime}"
 MOUNT=/mnt/ff1-burnin
 BURNIN_PORT=8180     # loopback only; nothing else listens on this boot
-SCANS=10             # Wi-Fi scans in the one reading
+SCANS=3              # Wi-Fi scans in the reading: enough for a median, and 10 took over a minute
 SAMPLE_SECONDS=5
 KEEP_SESSIONS=20     # older session folders in LOG_ROOT are removed
 # The screens whose time counts as aging: boot aging and menu item 9. The
@@ -132,12 +132,15 @@ checks_json() {
 
 # wifi_line <reading.json>: one result line from a wifi-reading.sh record, per
 # band the access points seen and the strongest median. No access point at
-# all is a FAIL: a unit with both antenna leads off still sees none.
+# all is a FAIL: seeing one is the only proof of the antenna leads, so the
+# test station must keep a Wi-Fi hotspot in range. The line tells a card that
+# would not scan from a room with nothing in it.
 wifi_line() {
   jq -r '
     (.summary | group_by(.band) | map("\(.[0].band): \(length) APs, best \(map(.median_dbm) | max | floor) dBm") | join("; ")) as $bands
-    | if (.summary | length) == 0 then "== Wi-Fi      FAIL   no access point seen in \(.scans) scans"
-      else "== Wi-Fi      PASS   \($bands)" end' "$1" 2>/dev/null || echo "== Wi-Fi      FAIL   the reading could not be read"
+    | if (.summary | length) > 0 then "== Wi-Fi      PASS   \($bands)"
+      elif (.scans_taken // 0) > 0 then "== Wi-Fi      FAIL   no access point seen in \(.scans) scans: station needs a Wi-Fi hotspot in range, else check the antenna leads"
+      else "== Wi-Fi      FAIL   the Wi-Fi card took none of \(.scans) scans" end' "$1" 2>/dev/null || echo "== Wi-Fi      FAIL   the reading could not be read"
 }
 
 # temps -> "cpu gpu nvme" in whole °C, "null" for a sensor that is not there.
