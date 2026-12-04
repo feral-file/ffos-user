@@ -204,9 +204,28 @@ const ITEMS = [
   { n: 9, en: 'Aging', zh: '老化测试' },
 ];
 const HARDWARE_ITEM = 7, AGING_ITEM = 9;
-// Boot aging lasts this long, counted from its own start and not from the
-// unit's uptime, so a unit left on the QR screen still ages the full time.
+// The warm-up: the unit must have been on this long before the menu opens.
+// It is counted from the start of the session, when the QR first shows, so
+// the time a unit sits on the QR counts and boot aging only plays what is
+// left. bootAgingLeft(seconds the session has run) -> seconds still to play.
 const BOOT_AGING_SECONDS = 600;
+function bootAgingLeft(sessionSeconds) {
+  const run = typeof sessionSeconds === 'number' && sessionSeconds > 0 ? sessionSeconds : 0;
+  return Math.max(0, BOOT_AGING_SECONDS - run);
+}
+// The one way past the warm-up: the letters of SKIP_WORD typed in order, on
+// the QR or during boot aging. It is for whoever debugs a unit and is shown
+// on no screen: the line must not skip the warm-up, since the panel readings
+// that follow need a warm panel. typedAfter(typed, key) keeps the last keys;
+// isSkip(typed) says whether they spell the word.
+const SKIP_WORD = 'skip';
+function typedAfter(typed, key) {
+  if (typeof key !== 'string' || key.length !== 1) return '';
+  return (typed + key.toLowerCase()).slice(-SKIP_WORD.length);
+}
+function isSkip(typed) {
+  return typed === SKIP_WORD;
+}
 // The screens whose time counts as aging. ff1-burnin.sh keeps the same list
 // (AGING_SCREENS); the test compares the two.
 const AGING_SCREENS = ['boot-aging', `item-${AGING_ITEM}`];
@@ -218,13 +237,16 @@ function initialState(status) {
 }
 
 // step(state, event) -> the next state; the same object when nothing changes.
-//   { type: 'key', key, repeat }  a key went down
-//   { type: 'aged' }              boot aging has played BOOT_AGING_SECONDS
+//   { type: 'key', key, repeat, left }  a key went down; left is bootAgingLeft() now
+//   { type: 'aged' }              the warm-up is over
+//   { type: 'skip' }              SKIP_WORD was typed
 //   { type: 'checks-done' }       the unit checks of the open hardware test ended
 // Rules a later edit must keep:
 //   - a held key (auto-repeat) does nothing anywhere;
-//   - no key leaves boot aging, and none leaves the hardware test while its
-//     checks run (busy): the brightness check must put the panel back;
+//   - no key leaves boot aging (only SKIP_WORD does), and none leaves the
+//     hardware test while its checks run (busy): the brightness check must
+//     put the panel back;
+//   - the QR goes straight to the menu once the warm-up is already over;
 //   - every item returns to the menu with the cursor on the next one.
 function step(state, ev) {
   const menu = cursor => ({ screen: 'menu', cursor, busy: false });
@@ -232,9 +254,10 @@ function step(state, ev) {
   if (ev.type === 'checks-done') {
     return state.screen === `item-${HARDWARE_ITEM}` && state.busy ? { ...state, busy: false } : state;
   }
+  if (ev.type === 'skip') return state.screen === 'qr' || state.screen === 'boot-aging' ? menu(1) : state;
   if (ev.type !== 'key' || ev.repeat) return state;
   const s = state.screen;
-  if (s === 'qr') return { ...state, screen: 'boot-aging' };
+  if (s === 'qr') return ev.left === 0 ? menu(1) : { ...state, screen: 'boot-aging' };
   if (s === 'boot-aging') return state;
   if (s === 'menu') {
     if (ev.key === 'ArrowUp') return state.cursor > 1 ? { ...state, cursor: state.cursor - 1 } : state;
@@ -326,7 +349,7 @@ function agingPayload(deviceId, totalSeconds) {
 const api = {
   SLIDES_SECONDS, SEGMENTS, shuffled, START_SECONDS, REFRESH_SECONDS, WARMUP_SECONDS, LIMITS,
   emptyStats, fail, trackFreshness, staleFor, latchStatus, withRefresh, minFps, dropAllowance, recordSegment, recordVideo, verdict, hms, cornerFor, running, advanceUptime, uptimeAt,
-  ITEMS, HARDWARE_ITEM, AGING_ITEM, BOOT_AGING_SECONDS, AGING_SCREENS, initialState, step, itemOf,
+  ITEMS, HARDWARE_ITEM, AGING_ITEM, BOOT_AGING_SECONDS, bootAgingLeft, SKIP_WORD, typedAfter, isSkip, AGING_SCREENS, initialState, step, itemOf,
   GEOMETRY, pattern, BLACK_GRAY_SECONDS, blackGrayAt, DEVICE_ID_RE, idPayload, agingPayload,
 };
 if (typeof module !== 'undefined') module.exports = api;
