@@ -114,14 +114,18 @@ function dispatch(ev) {
 
 // Keys reach this document, and the frame's too: a segment's page may take
 // the focus, and a key pressed then must still end item 9. Same origin, so
-// its window can be listened on.
+// its window can be listened on. There the key is taken in the capture phase
+// and goes no further: the segment's page has key handlers of its own
+// (display-check stops its slides on Space), and a key this page ignores,
+// as in boot aging, must not reach them either.
 function onKey(e) {
   e.preventDefault();
+  e.stopImmediatePropagation();
   dispatch({ type: 'key', key: e.key, repeat: e.repeat });
 }
 addEventListener('keydown', onKey);
 frame.addEventListener('load', () => {
-  try { frame.contentWindow.addEventListener('keydown', onKey); } catch (e) { /* not ours */ }
+  try { frame.contentWindow.addEventListener('keydown', onKey, true); } catch (e) { /* not ours */ }
 });
 
 // POST /state: on every change and every 5 s. The script counts aging time
@@ -363,7 +367,8 @@ setInterval(tickDot, 1000);
 
 // measureRefresh(t): the panel's own rate, on a still card. It is what the
 // slides and the video are judged against; until it is known they are judged
-// against LIMITS.minFps. A card left before the measurement ends gives none.
+// against LIMITS.minFps. A card left before the measurement ends gives none,
+// so aging measures again before its first segment.
 async function measureRefresh(t) {
   if (stats.refresh) return;
   const r = await countFrames(B.REFRESH_SECONDS, t);
@@ -506,6 +511,10 @@ async function runSegment(seg, t, n) {
 // page's life, across boot aging and item 9.
 let segmentCount = 0;
 async function aging(t) {
+  // The QR may have been left before its measurement ended. A 30 Hz panel
+  // judged against the default 50 fps would latch a failure on a healthy
+  // unit, so the rate is measured here first, on the still black screen.
+  await measureRefresh(t);
   while (!t.cancelled) {
     for (const seg of B.shuffled(B.SEGMENTS)) {
       if (t.cancelled) return;

@@ -428,6 +428,11 @@ const indexHtml = fs.readFileSync(process.env.PAGE_DIR + '/index.html', 'utf8');
 const inline = indexHtml.match(/<script>([\s\S]*?)<\/script>/g).pop().replace(/<\/?script>/g, '');
 assert.ok(inline.includes('B.step('), 'the inline script was not found');
 new (require('vm').Script)(inline, { filename: 'index.html' });
+// Keys of the frame are taken before the segment's page sees them, and aging
+// never judges a segment before the panel's rate is measured.
+assert.ok(inline.includes("contentWindow.addEventListener('keydown', onKey, true)"), 'frame keys must be taken in the capture phase');
+assert.ok(/function onKey[^}]*stopImmediatePropagation/.test(inline), 'a key must not reach the segment page');
+assert.ok(/async function aging\(t\) \{[^}]*?await measureRefresh\(t\);\s*while/.test(inline), 'aging must measure the refresh rate first');
 // Each round is every load segment once, in an order that changes.
 const order = B.shuffled(B.SEGMENTS, () => 0).map(seg => seg.id);
 assert.deepStrictEqual([...order].sort(), B.SEGMENTS.map(seg => seg.id).sort());

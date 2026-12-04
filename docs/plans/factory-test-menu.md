@@ -197,7 +197,11 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
   `screen`, `aging_total`, `aging_session`, `boot_aging_done` and `hardware`.
 - **The panel's refresh rate**, which the slides and the clip are judged
   against, is measured on the first still card that stays up 8 s (the QR,
-  the menu); until then they are judged against 50 fps.
+  the menu). When none did, aging measures it on a black screen for 8 s
+  before its first segment, so no segment is judged against a guess.
+- **Keys never reach a segment's page.** The test page takes every key of
+  the frame in the capture phase: display-check's own key handler would
+  otherwise stop its slides on a key the test ignores.
 - **A Chromium restart resumes.** The page reads `status.json` first and
   goes to the menu when `boot_aging_done` is set, otherwise to the QR.
   `boot_aging_done` lives in `RUN_DIR` (RAM): each boot ages again. The
