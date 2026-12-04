@@ -170,6 +170,13 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
   a check is never cut mid-way (the brightness check must put the panel back
   to its level).
 - No QR on the result. A person reads the screen and ticks the phone.
+- **The station must have a Bluetooth device and a Wi-Fi hotspot in range.**
+  Detecting them is the only proof that the antenna leads are connected, so
+  the Bluetooth check fails when its discovery hears nothing and the Wi-Fi
+  check fails when no access point is seen. The running screen says so, and
+  each FAIL line names the requirement before the antenna lead. A beacon or a
+  phone with Bluetooth on, and any access point, are enough; no credentials
+  are needed. The Wi-Fi reading takes 3 scans.
 - The session folder and the copy to a results stick stay as they are.
 
 ### 4.5 Page and script
