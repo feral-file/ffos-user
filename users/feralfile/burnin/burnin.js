@@ -1,32 +1,24 @@
 // burnin.js: the logic of the factory test page (index.html), kept free of
-// the DOM so scripts/test-ff1-burnin.sh can run it in node. The page serves
-// two of the three factory boot entries: ?mode=panel (load until the unit has
-// been on PANEL_MIN_UPTIME, then the Panel Check's black/gray loop until the
-// power is pulled) and ?mode=hardware (the unit checks, then their result,
-// held). The third, the nine-point fields, is the display-check page alone.
+// the DOM so scripts/test-ff1-burnin.sh can run it in node. One boot entry
+// opens the page (docs/plans/factory-test-menu.md): the device QR, ten minutes
+// of aging, then a menu of nine tests that all return to the menu.
 //
 // The page is served by ff1-burnin.sh's loopback HTTP server, next to
 // /status.json, which the script rewrites every few seconds: the unit-check
-// results, and the system sample (temperatures, kernel errors, adapters,
-// Chromium restarts). The page adds what only it can measure: frame rate per
-// segment and the video's dropped frames. Everything here is a pure function
-// of those two inputs.
+// results, the aging total, and the system sample (temperatures, kernel
+// errors, adapters, Chromium restarts). The page adds what only it can
+// measure: frame rate per segment and the video's dropped frames. Everything
+// here is a pure function of its arguments.
 'use strict';
 
-// The load shown before the Panel Check, in a new random order each round.
-// slides is the display-check page's assembly set, whose slide lengths sum to
-// SLIDES_SECONDS (the test pins the sum).
+// "Aging" is this load loop, in a new random order each round (boot aging
+// and menu item 9). slides is the display-check page's assembly set, whose
+// slide lengths sum to SLIDES_SECONDS (the test pins the sum).
 const SLIDES_SECONDS = 102;
 // ready is a selector that matches in the segment's document only once its
 // test content runs: the display-check page has put a slide on its stage,
 // evolved has compiled its shaders and written the formula, p5 has made its
 // canvas. An error page or a work that failed to start matches nothing.
-// PANEL is the Panel Check of FF-Acceptance-Packing-Spec §1: black 15 s, gray
-// 15 s, looping until the power is pulled, nothing else on screen. It starts
-// once the unit has been on PANEL_MIN_UPTIME (the spec's 10 minutes, counted
-// from boot), cutting the load segment that is running then.
-const PANEL_MIN_UPTIME = 600;
-const PANEL = { id: 'panel', src: '/display-check/index.html?set=panel', ready: '#stage > *' };
 const SEGMENTS = [
   { id: 'slides', seconds: SLIDES_SECONDS, src: '/display-check/index.html', ready: '#stage > *', judged: true },
   { id: 'evolved', seconds: 60, src: '/burnin/load/evolved/index.html', ready: '#overlay:not(:empty)', judged: false },
@@ -34,13 +26,13 @@ const SEGMENTS = [
   { id: 'video', seconds: 60, video: '/burnin/load/clip-4k60-hevc10.mp4', judged: true },
 ];
 // A segment that is not ready, or a clip that has not started playing, within
-// this long is a failure; the pass moves on to the next segment.
+// this long is a failure; the loop moves on to the next segment.
 const START_SECONDS = 15;
 const CLIP_FPS = 60;          // the clip's frame rate
-const START_CARD_SECONDS = 8; // the card that opens the panel mode; the panel rate is measured on it
+const REFRESH_SECONDS = 8;    // the panel rate is measured for this long on a still card (the QR, the menu)
 const WARMUP_SECONDS = 3;     // frames of a segment's first seconds are not judged
 
-// Red, once any of these is crossed, until the power is pulled. The WebGL
+// Red, once any of these is crossed, for the rest of this boot. The WebGL
 // works are GPU-bound at 4K and may run below the panel rate on a healthy
 // unit, so their frame rate is shown but never judged (judged: false above).
 const LIMITS = {
@@ -107,16 +99,6 @@ function shuffled(list, rand = Math.random) {
   return out;
 }
 
-// loadSeconds(seg, uptimeSeconds) -> how long seg runs when it starts now: its
-// own length, cut at PANEL_MIN_UPTIME, so the Panel Check starts on time. 0
-// when less than MIN_LOAD_SECONDS is left: a segment that short has too few
-// frames after the warm-up to judge, and the page waits out the rest.
-const MIN_LOAD_SECONDS = 15;
-function loadSeconds(seg, uptimeSeconds) {
-  const left = Math.min(seg.seconds, PANEL_MIN_UPTIME - uptimeSeconds);
-  return left < MIN_LOAD_SECONDS ? 0 : left;
-}
-
 // fail(stats, reason) -> stats with reason latched for the rest of the session.
 function fail(stats, reason) {
   return { ...stats, bad: addBad(stats.bad, reason) };
@@ -149,14 +131,14 @@ function addBad(bad, reason) {
 }
 
 // verdict(status, stats, staleSeconds) -> { ok, reasons }: red if anything has
-// failed this session. status may be null (not read yet); staleSeconds is
+// failed this session. This is the verdict of aging and of the system under
+// it (frame rate, faults, temperatures, adapters). The unit checks of menu
+// item 7 are not part of it: their result has its own screen, a person ticks
+// it, and a failed Wi-Fi reading must not turn a clean aging run red. status may be null (not read yet); staleSeconds is
 // staleFor() of the reads so far (0 when unknown).
 function verdict(status, stats, staleSeconds = 0) {
   const reasons = [...stats.bad];
   if (!status) return { ok: reasons.length === 0, reasons };
-  for (const c of status.checks || []) {
-    if (c.status === 'FAIL') reasons.push(`${c.name} FAIL`);
-  }
   const s = status.sys || {};
   if (s.kernel_errors > 0) reasons.push(`kernel errors ${s.kernel_errors}`);
   if (s.restarts > 0) reasons.push(`Chromium restarts ${s.restarts}`);
@@ -177,57 +159,7 @@ function hms(seconds) {
   return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-// qrText(status, stats, runningSeconds, staleSeconds) -> what a phone shows
-// when it scans the QR: plain text a person reads as is (a phone camera shows
-// a text QR as text; a data: URL page is refused by both iOS and Android, so
-// an HTML report is not an option). The first line is the verdict, so a scan
-// answers "pass or fail" at a glance; the lines after it are the details
-// (checks, load, temperatures, faults). Within QR_MAX_BYTES, so the code stays one a phone reads from
-// across a bench (the test checks a worst case).
-const QR_MAX_BYTES = 600;
-function qrText(status, stats, runningSeconds, staleSeconds = 0) {
-  const st = status || {};
-  const s = st.sys || {};
-  const v = verdict(status, stats, staleSeconds);
-  const n = x => (x === null || x === undefined ? '-' : x);
-  const fps = id => (stats.fps[id] === undefined ? '-' : stats.fps[id].toFixed(1));
-  const lines = [
-    `FF1 ${ascii(st.mode || 'factory')} test ${v.ok ? 'OK' : 'FAILED'}`,
-    `${n(st.board)} ${n(st.version)}`,
-    `Ran ${runningSeconds === null || runningSeconds === undefined ? '-' : hms(runningSeconds)}`,
-    ...((st.checks || []).length ? [st.checks.map(c => `${c.name} ${c.status}`).join(', ')] : []),
-    // The load lines only once a load segment has run (the panel mode).
-    ...(Object.keys(stats.fps).length ? [
-      'Worst fps: ' + SEGMENTS.map(seg => `${seg.id} ${fps(seg.id)}`).join(', '),
-      `Video dropped ${stats.dropped}/${stats.decoded}, panel ${stats.refresh ? stats.refresh.toFixed(1) + ' Hz' : '-'}`,
-    ] : []),
-    `Max C: CPU ${n(s.cpu_max)}, GPU ${n(s.gpu_max)}, NVMe ${n(s.nvme_max)}`,
-    `Kernel errors ${n(s.kernel_errors)}, Chromium restarts ${n(s.restarts)}`,
-    `Wi-Fi ${n(s.wifi)}, Bluetooth ${n(s.bt)}`,
-  ].map(l => ascii(l).slice(0, 80));
-  // The reasons go in one by one while the text stays within budget; the
-  // rest are cut (the page title carries them all).
-  let out = lines.join('\n');
-  for (const r of v.reasons) {
-    const next = `${out}\n- ${ascii(r).slice(0, 60)}`;
-    if (byteLength(next) > QR_MAX_BYTES) break;
-    out = next;
-  }
-  return out;
-}
-
-// ascii(s): the text in plain ASCII ("96 °C" -> "96 C"). The vendored
-// encoder writes one byte per character, which only ASCII survives on every
-// phone reader.
-function ascii(s) {
-  return String(s).replace(/°/g, '').replace(/[^\x20-\x7e]/g, '?');
-}
-
-function byteLength(s) {
-  return typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(s).length : s.length;
-}
-
-// The corner the status dot sits in for load segment n: it moves every
+// The corner the status dot sits in for aging segment n: it moves every
 // segment, so no pixel holds the same content for long.
 const CORNERS = ['top-left', 'top-right', 'bottom-right', 'bottom-left'];
 function cornerFor(pass) {
@@ -257,9 +189,145 @@ function running(status, uptimeNow) {
   return Math.max(0, uptimeNow - status.started_uptime);
 }
 
+// --- the flow -----------------------------------------------------------------
+// The menu. Numbers and names are the same as in the phone app
+// (ff-factory-qc docs/spec.md §5.2): change both together.
+const ITEMS = [
+  { n: 1, en: 'White: edge light leak', zh: '白场：屏边漏光' },
+  { n: 2, en: 'White: center point', zh: '白场：中心点亮度' },
+  { n: 3, en: 'White: box', zh: '白场：方框' },
+  { n: 4, en: 'White: nine points', zh: '白场：九点均匀度' },
+  { n: 5, en: 'Black: light leak', zh: '黑场：漏光压白' },
+  { n: 6, en: 'Black: box', zh: '黑场：方框' },
+  { n: 7, en: 'Hardware test', zh: '硬件测试' },
+  { n: 8, en: 'Black/gray loop', zh: '黑灰循环' },
+  { n: 9, en: 'Aging', zh: '老化测试' },
+];
+const HARDWARE_ITEM = 7, AGING_ITEM = 9;
+// Boot aging lasts this long, counted from its own start and not from the
+// unit's uptime, so a unit left on the QR screen still ages the full time.
+const BOOT_AGING_SECONDS = 600;
+// The screens whose time counts as aging. ff1-burnin.sh keeps the same list
+// (AGING_SCREENS); the test compares the two.
+const AGING_SCREENS = ['boot-aging', `item-${AGING_ITEM}`];
+
+// initialState(status) -> where the page starts. A Chromium restart after
+// boot aging goes back to the menu; before it, or with no status, to the QR.
+function initialState(status) {
+  return { screen: status && status.boot_aging_done ? 'menu' : 'qr', cursor: 1, busy: false };
+}
+
+// step(state, event) -> the next state; the same object when nothing changes.
+//   { type: 'key', key, repeat }  a key went down
+//   { type: 'aged' }              boot aging has played BOOT_AGING_SECONDS
+//   { type: 'checks-done' }       the unit checks of the open hardware test ended
+// Rules a later edit must keep:
+//   - a held key (auto-repeat) does nothing anywhere;
+//   - no key leaves boot aging, and none leaves the hardware test while its
+//     checks run (busy): the brightness check must put the panel back;
+//   - every item returns to the menu with the cursor on the next one.
+function step(state, ev) {
+  const menu = cursor => ({ screen: 'menu', cursor, busy: false });
+  if (ev.type === 'aged') return state.screen === 'boot-aging' ? menu(1) : state;
+  if (ev.type === 'checks-done') {
+    return state.screen === `item-${HARDWARE_ITEM}` && state.busy ? { ...state, busy: false } : state;
+  }
+  if (ev.type !== 'key' || ev.repeat) return state;
+  const s = state.screen;
+  if (s === 'qr') return { ...state, screen: 'boot-aging' };
+  if (s === 'boot-aging') return state;
+  if (s === 'menu') {
+    if (ev.key === 'ArrowUp') return state.cursor > 1 ? { ...state, cursor: state.cursor - 1 } : state;
+    if (ev.key === 'ArrowDown') return state.cursor < ITEMS.length ? { ...state, cursor: state.cursor + 1 } : state;
+    if (ev.key === 'Enter') return { ...state, screen: `item-${state.cursor}`, busy: state.cursor === HARDWARE_ITEM };
+    return state;
+  }
+  if (s === 'aging-summary') return menu(Math.min(AGING_ITEM + 1, ITEMS.length));
+  const n = itemOf(s);
+  if (n === null || state.busy) return state;
+  if (n === AGING_ITEM) return { ...state, screen: 'aging-summary' };
+  return menu(Math.min(n + 1, ITEMS.length));
+}
+
+// itemOf('item-4') -> 4; null for any other screen.
+function itemOf(screen) {
+  const m = /^item-([1-9])$/.exec(screen);
+  return m ? Number(m[1]) : null;
+}
+
+// --- the patterns ---------------------------------------------------------------
+// Fractions of the panel, so another panel needs no change. The two the bench
+// may tune (plan R2, R3) are DIAMETER and LINE.
+const GEOMETRY = {
+  CENTERS: [0.1, 0.5, 0.9], // circle centers, of the width and of the height (the line's nine-point sheet)
+  DIAMETER: 0.12,           // of the shorter side: the luminance meter's aperture
+  ZONE: 0.8,                // the box: Zone A of FF Acceptance & Packing Spec §2
+  LINE: 2,                  // px, circle outline and box line
+  LABEL: 0.02,              // label height, of the shorter side
+};
+
+// pattern(n, width, height) -> what item n draws on a width × height panel, in
+// panel pixels, or null for an item that is not a pattern (7, 8, 9):
+//   { bg, fg, line, labelPx,
+//     circles: [{ label, cx, cy, r }],   r is the clear radius: the outline goes outside it
+//     box: { x, y, w, h } | null }       the clear zone: the line goes just outside it
+// A measured field carries no text; only the nine-point labels, under their circles.
+function pattern(n, width, height) {
+  const side = Math.min(width, height);
+  const point = k => {
+    const row = Math.floor(k / 3), col = k % 3;
+    return {
+      label: `P${k + 1}`,
+      cx: Math.round(GEOMETRY.CENTERS[col] * width),
+      cy: Math.round(GEOMETRY.CENTERS[row] * height),
+      r: (GEOMETRY.DIAMETER * side) / 2,
+    };
+  };
+  const zone = () => {
+    const w = Math.round(GEOMETRY.ZONE * width), h = Math.round(GEOMETRY.ZONE * height);
+    return { x: Math.round((width - w) / 2), y: Math.round((height - h) / 2), w, h };
+  };
+  const base = { line: GEOMETRY.LINE, labelPx: Math.round(GEOMETRY.LABEL * side), circles: [], box: null };
+  const white = { ...base, bg: '#fff', fg: '#000' }, black = { ...base, bg: '#000', fg: '#fff' };
+  switch (n) {
+    case 1: return white;
+    case 2: return { ...white, circles: [point(4)] };
+    case 3: return { ...white, box: zone() };
+    case 4: return { ...white, circles: [0, 1, 2, 3, 4, 5, 6, 7, 8].map(point) };
+    case 5: return black;
+    case 6: return { ...black, box: zone() };
+    default: return null;
+  }
+}
+
+// blackGrayAt(seconds) -> the field of item 8 that many seconds after it
+// opened: black (0,0,0) 15 s, gray (128,128,128) 15 s, looping (FF Panel
+// Check, acceptance spec §1).
+const BLACK_GRAY_SECONDS = 15;
+function blackGrayAt(seconds) {
+  return Math.floor(Math.max(0, seconds) / BLACK_GRAY_SECONDS) % 2 === 0 ? 'rgb(0,0,0)' : 'rgb(128,128,128)';
+}
+
+// --- the two QR codes -----------------------------------------------------------
+// Plain text, "|" separated, version first. The phone app parses exactly
+// these (ff-factory-qc docs/spec.md §4) and refuses anything else, so the
+// device ID's form is part of the contract: ffos auto-install.sh writes
+// FF1- and 8 characters of 0-9 A-Z as the hostname. A unit whose hostname is
+// not of that form (no MAC address at install) is told so on the QR screen.
+const DEVICE_ID_RE = /^FF1-[0-9A-Z]{8}$/;
+function idPayload(deviceId) {
+  return `FFT1|id|${deviceId}`;
+}
+// The device ID lets the phone refuse a scan from the unit next to it.
+function agingPayload(deviceId, totalSeconds) {
+  return `FFT1|aging|${deviceId}|${Math.max(0, Math.floor(totalSeconds))}`;
+}
+
 const api = {
-  SLIDES_SECONDS, SEGMENTS, PANEL, PANEL_MIN_UPTIME, shuffled, loadSeconds, START_SECONDS, START_CARD_SECONDS, WARMUP_SECONDS, LIMITS, QR_MAX_BYTES,
-  emptyStats, fail, trackFreshness, staleFor, latchStatus, withRefresh, minFps, dropAllowance, recordSegment, recordVideo, verdict, hms, qrText, cornerFor, running, advanceUptime, uptimeAt,
+  SLIDES_SECONDS, SEGMENTS, shuffled, START_SECONDS, REFRESH_SECONDS, WARMUP_SECONDS, LIMITS,
+  emptyStats, fail, trackFreshness, staleFor, latchStatus, withRefresh, minFps, dropAllowance, recordSegment, recordVideo, verdict, hms, cornerFor, running, advanceUptime, uptimeAt,
+  ITEMS, HARDWARE_ITEM, AGING_ITEM, BOOT_AGING_SECONDS, AGING_SCREENS, initialState, step, itemOf,
+  GEOMETRY, pattern, BLACK_GRAY_SECONDS, blackGrayAt, DEVICE_ID_RE, idPayload, agingPayload,
 };
 if (typeof module !== 'undefined') module.exports = api;
 else window.Burnin = api;

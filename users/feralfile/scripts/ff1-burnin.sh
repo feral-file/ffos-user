@@ -1,46 +1,42 @@
 #!/usr/bin/env bash
-# ff1-burnin.sh: the factory tests of an installed FF1 (docs/plans/
-# factory-burnin.md). An engineer holds a key at power-on and picks one of the
-# three factory entries in the boot menu. ffos boots each into
-# ff1-burnin.target, where ff1-burnin.service runs this as root on tty1; the
-# entry's ff1.factory= word picks the test. The kiosk, controld, the watchdog
-# and the updaters never start.
+# ff1-burnin.sh: the factory test of an installed FF1 (docs/plans/
+# factory-test-menu.md; the boot isolation is docs/plans/factory-burnin.md).
+# An engineer holds a key at power-on and picks the factory entry in the boot
+# menu. ffos boots it into ff1-burnin.target, where ff1-burnin.service runs
+# this as root on tty1. The kiosk, controld, the watchdog and the updaters
+# never start.
 #
-#   ff1.factory=panel     load (display-check slides, WebGL works, a 4K HEVC
-#                         clip) until the unit has been on 10 minutes, then
-#                         the Panel Check's black/gray loop until the power is
-#                         pulled. Also the long power-on run.
-#   ff1.factory=hardware  the unit checks once: unit-checks.sh (brightness
-#                         over DDC/CI, a tone on each speaker, a Bluetooth
-#                         discovery), then wifi-reading.sh; the result is held
-#                         on screen.
-#   ff1.factory=fields    the display-check page's fields set: the nine-point
-#                         chart, then white, gray, black, red, green, blue,
-#                         one per key press.
-# A boot set saved before the three entries (restored by a factory reset)
-# has one entry with no ff1.factory= word: it runs the panel test.
+# One flow, shown by the page (burnin/index.html): the device QR, ten minutes
+# of aging, then a menu of nine tests. An older saved boot set (restored by a
+# factory reset) still has three entries with an ff1.factory= word; nothing
+# here reads the word, so all three open the same menu.
 #
 # Processes, all ended by pulling the power:
-#   - a loopback HTTP server (127.0.0.1:BURNIN_PORT) for the test page
-#     (/home/feralfile/burnin), the display-check page and /status.json. It is
-#     HTTP, not file://, because Chromium's fetch() and the WebGL works'
-#     shader loading refuse file:// URLs;
+#   - the loopback HTTP server (ff1-burnin-server.py, 127.0.0.1:BURNIN_PORT)
+#     for the test page (/home/feralfile/burnin), the display-check page and
+#     /status.json. It is HTTP, not file://, because Chromium's fetch() and
+#     the WebGL works' shader loading refuse file:// URLs. The page tells it
+#     which screen it shows (RUN_DIR/screen) and asks for the unit checks
+#     (RUN_DIR/hardware.request);
 #   - the screen: the page in cage, restarted whenever Chromium exits (each
 #     restart is counted, and turns the verdict red);
-#   - panel and hardware: the sampler. Every SAMPLE_SECONDS it writes
-#     status.json from the checks' results and the system sample
-#     (temperatures, kernel errors since the session started, adapters
-#     present, Chromium restarts); every minute it copies it to the session
-#     folder as last.json, the record of a run whose screen shows nothing;
-#   - hardware: the unit checks, once.
+#   - the sampler. Every SAMPLE_SECONDS it writes status.json from the
+#     checks' results and the system sample (temperatures, kernel errors
+#     since the session started, adapters present, Chromium restarts), and
+#     adds the time since its last sample to the aging total while the page
+#     reports an aging screen; every minute it copies status.json to the
+#     session folder as last.json;
+#   - this shell: waits for hardware.request and runs the unit checks
+#     (unit-checks.sh: brightness over DDC/CI, a tone on each speaker, a
+#     Bluetooth discovery; then wifi-reading.sh), once per request.
 #
-# Results go to /var/log/ff1-burnin/<session>-<mode>/ (the @log subvolume,
-# outside the root rollback). The hardware test then copies the session
-# folder to a FAT/exFAT USB stick when one is plugged in and unmounts it, so
-# pulling the power later never cuts a mounted stick. Nothing here writes the
-# owner state, NetworkManager's connections, or anything a normal boot reads.
-# The next boot is a normal one, because the entries are reached only through
-# the menu.
+# Results go to /var/log/ff1-burnin/<session>/ (the @log subvolume, outside
+# the root rollback), and the aging total to /var/log/ff1-burnin/aging_seconds.
+# Each run of the unit checks then copies the session folder to a FAT/exFAT
+# USB stick when one is plugged in and unmounts it, so pulling the power later
+# never cuts a mounted stick. Nothing here writes the owner state,
+# NetworkManager's connections, or anything a normal boot reads. The next boot
+# is a normal one, because the entry is reached only through the menu.
 set -uo pipefail
 
 SCRIPTS="${FF_SCRIPTS:-/home/feralfile/scripts}"
@@ -51,13 +47,20 @@ HWMON="${FF_HWMON:-/sys/class/hwmon}"
 NET="${FF_NET:-/sys/class/net}"
 BLUETOOTH="${FF_BLUETOOTH:-/sys/class/bluetooth}"
 UPTIME="${FF_UPTIME:-/proc/uptime}"
-CMDLINE="${FF_CMDLINE:-/proc/cmdline}"
 MOUNT=/mnt/ff1-burnin
 BURNIN_PORT=8180     # loopback only; nothing else listens on this boot
 SCANS=10             # Wi-Fi scans in the one reading
 SAMPLE_SECONDS=5
-CHECKS_DELAY=10      # seconds between the screen starting and the checks
 KEEP_SESSIONS=20     # older session folders in LOG_ROOT are removed
+# The screens whose time counts as aging: boot aging and menu item 9. The
+# page keeps the same list (burnin.js AGING_SCREENS); the test compares them.
+AGING_SCREENS="boot-aging item-9"
+# A screen report older than this proves nothing: the page may have died. The
+# page reports every 5 s. Also the most one sample may add to the aging total,
+# for the same reason: a sampler held up for a minute cannot know the page
+# aged all of it.
+REPORT_FRESH=15
+AGING_SAVE_SECONDS=30 # the aging total goes to disk this often: a power pull loses at most this
 
 # Kernel lines that mean a hardware or driver fault: an amdgpu ring timeout
 # or GPU reset, an amdgpu VM page fault, an NVMe timeout or reset, a machine
@@ -174,25 +177,6 @@ kernel_errors() {
 # kernel_cursor -> the journal cursor of the newest kernel line now.
 kernel_cursor() { journalctl -k -q -n 0 --show-cursor 2>/dev/null | sed -n 's/^-- cursor: //p'; }
 
-# factory_mode <cmdline file> -> panel, hardware or fields, from the entry's
-# ff1.factory= word; panel when there is none (an older saved boot set).
-factory_mode() {
-  local w
-  for w in $(cat "$1" 2>/dev/null); do
-    case "$w" in ff1.factory=hardware) echo hardware; return ;; ff1.factory=fields) echo fields; return ;; esac
-  done
-  echo panel
-}
-
-# page_url <mode> -> what the screen shows.
-page_url() {
-  case "$1" in
-    hardware) echo "http://127.0.0.1:$BURNIN_PORT/burnin/index.html?mode=hardware" ;;
-    fields) echo "http://127.0.0.1:$BURNIN_PORT/display-check/index.html?set=fields" ;;
-    *) echo "http://127.0.0.1:$BURNIN_PORT/burnin/index.html?mode=panel" ;;
-  esac
-}
-
 # max <a> <b>: the larger, where "null" means no reading.
 max() {
   if [ "$1" = null ]; then echo "$2"
@@ -200,28 +184,80 @@ max() {
   else echo "$2"; fi
 }
 
+# read_count <file> -> the whole number in it, 0 when it is missing or is
+# anything else (a file cut by a full disk must not stop the test).
+read_count() {
+  local v
+  v=$(cat "$1" 2>/dev/null)
+  case "$v" in '' | *[!0-9]*) echo 0 ;; *) echo "$((10#$v))" ;; esac
+}
+
+# write_whole <file> <text>: written next to it, then renamed, so no reader
+# and no power pull ever sees half of it; then synced, because the test ends
+# with a power pull and btrfs would otherwise hold the rename up to 30 s.
+write_whole() {
+  printf '%s\n' "$2" >"$1.tmp" && mv -f "$1.tmp" "$1" || return 1
+  sync -f "$1" 2>/dev/null || true
+}
+
+uptime_now() { cut -d. -f1 "$UPTIME" 2>/dev/null || echo 0; }
+
+# screen_now <uptime> -> the screen the page reported (ff1-burnin-server.py
+# writes "<screen> <uptime at the report>"), or nothing when there is no
+# report or it is REPORT_FRESH old. Both uptimes come from the same file, so
+# a stepped wall clock changes nothing.
+screen_now() {
+  local screen at
+  [ -r "$RUN_DIR/screen" ] || return 0
+  read -r screen at <"$RUN_DIR/screen" || return 0
+  case "$at" in '' | *[!0-9]*) return 0 ;; esac
+  [ "$(($1 - at))" -lt "$REPORT_FRESH" ] && [ "$(($1 - at))" -ge 0 ] && echo "$screen"
+  return 0
+}
+
+# aging_step <screen> <seconds since the last sample> -> the seconds this
+# sample adds to the aging total: the time since the last sample while the
+# page shows an aging screen, at most REPORT_FRESH; nothing otherwise.
+aging_step() {
+  case " $AGING_SCREENS " in *" $1 "*) ;; *) echo 0; return ;; esac
+  if [ "$2" -le 0 ]; then echo 0
+  elif [ "$2" -gt "$REPORT_FRESH" ]; then echo "$REPORT_FRESH"
+  else echo "$2"; fi
+}
+
+# hardware_json <id> <state> <run> <result lines>: the unit checks' run as the
+# page reads it, in one file so the id and the results always match.
+hardware_json() {
+  checks_json "$4" | jq --arg id "$1" --arg state "$2" --argjson run "$3" '{id: $id, state: $state, run: $run, checks: .}' >"$RUN_DIR/hardware.json.tmp" &&
+    mv -f "$RUN_DIR/hardware.json.tmp" "$RUN_DIR/hardware.json"
+}
+
 # status_json <cpu> <gpu> <nvme> <cpu_max> <gpu_max> <nvme_max> <kernel "n\tlast">
-# <wifi> <bt> (adapter_state): one status.json. The rest comes from the globals and from the
-# files in RUN_DIR the checks write: checks.json, checks_done_at, where,
-# restarts. uptime is seconds since boot (monotonic): the page times the
-# session and the Panel Check's 10 minutes of power-on with it, never with the
-# wall clock, which timesyncd may step.
+# <wifi> <bt> (adapter_state) <screen>: one status.json. The rest comes from
+# the globals (AGING_TOTAL and AGING_SESSION are the sampler's) and from the
+# files in RUN_DIR: hardware.json, where, restarts, boot_aging_done. uptime is
+# seconds since boot (monotonic): the page times the session with it, never
+# with the wall clock, which timesyncd may step.
 status_json() {
   jq -n \
     --arg board "$BOARD" --arg version "$VERSION" --argjson started "$STARTED_AT" \
-    --argjson checks "$(cat "$RUN_DIR/checks.json" 2>/dev/null || echo '[]')" \
-    --argjson checks_done "$(cat "$RUN_DIR/checks_done_at" 2>/dev/null || echo null)" \
+    --argjson hardware "$(cat "$RUN_DIR/hardware.json" 2>/dev/null || echo null)" \
     --argjson started_up "${STARTED_UPTIME:-null}" \
-    --arg mode "${MODE:-}" --arg where "$(cat "$RUN_DIR/where" 2>/dev/null)" \
+    --arg where "$(cat "$RUN_DIR/where" 2>/dev/null)" \
     --argjson cpu "$1" --argjson gpu "$2" --argjson nvme "$3" \
     --argjson cpu_max "$4" --argjson gpu_max "$5" --argjson nvme_max "$6" \
     --argjson kerr "${7%%$'\t'*}" --arg klast "${7#*$'\t'}" \
-    --arg wifi "$8" --arg bt "$9" \
+    --arg wifi "$8" --arg bt "$9" --arg screen "${10:-}" \
+    --argjson aging_total "${AGING_TOTAL:-0}" --argjson aging_session "${AGING_SESSION:-0}" \
+    --argjson aged "$([ -e "$RUN_DIR/boot_aging_done" ] && echo true || echo false)" \
     --argjson restarts "$(cat "$RUN_DIR/restarts" 2>/dev/null || echo 0)" \
     --argjson uptime "$(cut -d. -f1 "$UPTIME" 2>/dev/null || echo null)" '
-    {board: $board, version: $version, mode: $mode, started_at: $started, updated_at: (now | floor),
+    {board: $board, version: $version, started_at: $started, updated_at: (now | floor),
      started_uptime: $started_up,
-     checks: $checks, checks_done_at: $checks_done, where: $where,
+     screen: (if $screen == "" then null else $screen end),
+     aging_total: $aging_total, aging_session: $aging_session, boot_aging_done: $aged,
+     hardware: (if $hardware == null then {id: null, state: "idle", run: 0} else ($hardware | del(.checks)) end),
+     checks: ($hardware.checks? // []), where: $where,
      sys: {cpu: $cpu, gpu: $gpu, nvme: $nvme, cpu_max: $cpu_max, gpu_max: $gpu_max, nvme_max: $nvme_max,
            kernel_errors: $kerr, last_error: (if $klast == "" then null else $klast end),
            wifi: $wifi, bt: $bt, restarts: $restarts, uptime: $uptime}}'
@@ -240,15 +276,32 @@ adapter_state() {
 }
 
 # sample_loop: status.json every SAMPLE_SECONDS (written whole, then renamed,
-# so the page never reads half a file), last.json every minute.
+# so the page never reads half a file), last.json every minute, and the aging
+# accounting. The aging total is the seconds the load loop has been on screen
+# across all boots of this unit: read once here, grown by aging_step, and
+# saved every AGING_SAVE_SECONDS. This loop is its only writer.
 sample_loop() {
   local tick=0 cpu gpu nvme cpu_max=null gpu_max=null nvme_max=null ke=$'0\t' wifi=unseen bt=unseen
+  local up last_up screen add saved
+  AGING_TOTAL=$(read_count "$AGING_FILE") AGING_SESSION=0
+  saved=$AGING_TOTAL last_up=$(uptime_now)
   while true; do
+    up=$(uptime_now); screen=$(screen_now "$up")
+    add=$(aging_step "$screen" "$((up - last_up))"); last_up=$up
+    AGING_TOTAL=$((AGING_TOTAL + add)) AGING_SESSION=$((AGING_SESSION + add))
+    # Saved on the interval, and at once when aging has just stopped: the
+    # total on the summary screen is then already on disk.
+    if { ((tick % (AGING_SAVE_SECONDS / SAMPLE_SECONDS) == 0)) || [ "$add" = 0 ]; } && [ "$AGING_TOTAL" != "$saved" ]; then
+      write_whole "$AGING_FILE" "$AGING_TOTAL" 2>/dev/null && saved=$AGING_TOTAL
+    fi
+    # Past boot aging once the page shows anything after it. Kept in RUN_DIR
+    # (RAM): a Chromium restart resumes at the menu, and every boot ages again.
+    case "$screen" in '' | qr | boot-aging) ;; *) : >"$RUN_DIR/boot_aging_done" ;; esac
     read -r cpu gpu nvme < <(temps)
     cpu_max=$(max "$cpu" "$cpu_max"); gpu_max=$(max "$gpu" "$gpu_max"); nvme_max=$(max "$nvme" "$nvme_max")
     ((tick % 6 == 0)) && ke=$(kernel_errors "$KERNEL_CURSOR")
     wifi=$(adapter_state "$wifi" "$NET/wl*"); bt=$(adapter_state "$bt" "$BLUETOOTH/hci*")
-    status_json "$cpu" "$gpu" "$nvme" "$cpu_max" "$gpu_max" "$nvme_max" "$ke" "$wifi" "$bt" >"$WWW/status.json.tmp" &&
+    status_json "$cpu" "$gpu" "$nvme" "$cpu_max" "$gpu_max" "$nvme_max" "$ke" "$wifi" "$bt" "$screen" >"$WWW/status.json.tmp" &&
       mv -f "$WWW/status.json.tmp" "$WWW/status.json"
     # Copied and renamed, as status.json is: cp -f would truncate last.json in
     # place, and a power pull or a full disk could leave it empty.
@@ -257,6 +310,47 @@ sample_loop() {
     tick=$((tick + 1))
     sleep "$SAMPLE_SECONDS"
   done
+}
+
+# take_request -> the id of a pending hardware.request, which it removes;
+# fails when there is none. The id is the page's (ff1-burnin-server.py lets
+# only a-z0-9 through); it is cut to that again here because it goes into JSON
+# and a file name.
+take_request() {
+  local id
+  [ -f "$RUN_DIR/hardware.request" ] || return 1
+  id=$(tr -cd 'a-z0-9' <"$RUN_DIR/hardware.request" | head -c 32)
+  rm -f "$RUN_DIR/hardware.request"
+  echo "${id:-run}"
+}
+
+# run_hardware <id>: one run of the unit checks (menu item 7), as the page
+# asked. Each result line reaches the page as it is printed, not at the end;
+# state "done" under the page's id is what lets a key leave the result. The
+# page ignores keys until then, so a run is never cut mid-way: the brightness
+# check must put the panel back to its level.
+run_hardware() {
+  local id=$1 n line progress="" lines out saved wifi iface copied
+  n=$(($(read_count "$RUN_DIR/hardware.runs") + 1)); echo "$n" >"$RUN_DIR/hardware.runs"
+  hardware_json "$id" running "$n" ""
+  bash "$SCRIPTS/unit-checks.sh" record "r$n" -o "$RESULTS" 2>&1 | tee "$RESULTS/unit-checks.r$n.log" |
+    while IFS= read -r line; do
+      case "$line" in "== "*) progress+="$line"$'\n'; hardware_json "$id" running "$n" "$progress" ;; esac
+    done
+  lines=$(result_lines "$(cat "$RESULTS/unit-checks.r$n.log" 2>/dev/null)")
+  hardware_json "$id" running "$n" "$lines"
+  if iface=$(wait_for_wifi); then
+    out=$(bash "$SCRIPTS/wifi-reading.sh" record "r$n" -n "$SCANS" -o "$RESULTS" 2>&1) || true
+    printf '%s\n' "$out" >"$RESULTS/wifi-reading.r$n.log"
+    saved=$(sed -n 's/^saved //p' <<<"$out")
+    if [ -n "$saved" ]; then wifi=$(wifi_line "$saved"); else wifi="== Wi-Fi      FAIL   the reading on $iface did not finish"; fi
+  else
+    wifi="== Wi-Fi      FAIL   no Wi-Fi interface came up in 60 s (M.2 card, antenna leads)"
+  fi
+  sync
+  copied=$(copy_to_stick "$RESULTS")
+  if [ -n "$copied" ]; then echo "$RESULTS and $copied" >"$RUN_DIR/where"; else echo "$RESULTS" >"$RUN_DIR/where"; fi
+  hardware_json "$id" "done" "$n" "$lines"$'\n'"$wifi"
 }
 
 # The page in cage, until Chromium exits. The flags are the kiosk's
@@ -268,7 +362,7 @@ FEATURES="UseOzonePlatform,VaapiVideoDecoder,VaapiIgnoreDriverChecks,Vulkan,Defa
 screen_once() {
   rm -rf "$RUN_DIR/chromium"
   [ -f "$RUN_DIR/chromium.log" ] && mv -f "$RUN_DIR/chromium.log" "$RUN_DIR/chromium.log.1"
-  cage -s -- chromium "$(page_url "$MODE")" \
+  cage -s -- chromium "http://127.0.0.1:$BURNIN_PORT/burnin/index.html" \
     --no-sandbox \
     --kiosk \
     --no-first-run \
@@ -304,15 +398,15 @@ wait_for_port() {
 # Sourced (scripts/test-ff1-burnin.sh), only the functions load.
 [ "${BASH_SOURCE[0]}" = "$0" ] || return 0
 
-MODE=$(factory_mode "$CMDLINE")
 STARTED_AT=$(date +%s)
 STARTED_UPTIME=$(cut -d. -f1 "$UPTIME" 2>/dev/null)
 KERNEL_CURSOR=$(kernel_cursor)
 BOARD=$(cat /etc/hostname 2>/dev/null || echo FF1)
 VERSION=$(jq -r '.version // empty' "$HOME_DIR/ff1-config.json" 2>/dev/null)
-SESSION=$(date -d "@$STARTED_AT" '+%Y%m%d-%H%M%S')-$MODE
+SESSION=$(date -d "@$STARTED_AT" '+%Y%m%d-%H%M%S')
 WWW="$RUN_DIR/www"
 RESULTS="$LOG_ROOT/$SESSION"
+AGING_FILE="$LOG_ROOT/aging_seconds"
 
 if [ ! -r "$HOME_DIR/burnin/index.html" ]; then
   clear
@@ -321,49 +415,24 @@ if [ ! -r "$HOME_DIR/burnin/index.html" ]; then
 fi
 
 mkdir -p "$RUN_DIR" "$WWW"
-rm -f "$RUN_DIR/checks.json" "$RUN_DIR/checks_done_at"
+# Nothing of a run before this one (the service restarted): the page's report
+# and a request are only good for the script that was there to take them.
+rm -f "$RUN_DIR/hardware.json" "$RUN_DIR/hardware.request" "$RUN_DIR/hardware.runs" "$RUN_DIR/screen"
 ln -sfn "$HOME_DIR/burnin" "$WWW/burnin"
 ln -sfn "$HOME_DIR/display-check" "$WWW/display-check"
 export XDG_RUNTIME_DIR="$RUN_DIR" LIBSEAT_BACKEND="${LIBSEAT_BACKEND:-seatd}"
 
-python3 -m http.server "$BURNIN_PORT" --bind 127.0.0.1 --directory "$WWW" >/dev/null 2>&1 &
-# The fields are a chart and plain colors stepped by hand: nothing to sample
-# or record.
-if [ "$MODE" != fields ]; then
-  prune_sessions "$LOG_ROOT" "$((KEEP_SESSIONS - 1))"
-  mkdir -p "$RESULTS"
-  echo "$RESULTS" >"$RUN_DIR/where"
-  sample_loop &
-fi
+prune_sessions "$LOG_ROOT" "$((KEEP_SESSIONS - 1))"
+mkdir -p "$RESULTS"
+echo "$RESULTS" >"$RUN_DIR/where"
+python3 "$SCRIPTS/ff1-burnin-server.py" --port "$BURNIN_PORT" --www "$WWW" --run-dir "$RUN_DIR" --uptime "$UPTIME" >/dev/null 2>&1 &
+sample_loop &
 wait_for_port "$BURNIN_PORT"
 screen_loop &
 
-if [ "$MODE" = hardware ]; then
-  # Give cage its modeset first: the brightness check talks to the panel over
-  # the HDMI cable, and the tones play through its HDMI audio.
-  sleep "$CHECKS_DELAY"
-  # Each result line reaches the page as it is printed, not at the end.
-  bash "$SCRIPTS/unit-checks.sh" record r1 -o "$RESULTS" 2>&1 | tee "$RESULTS/unit-checks.log" |
-    while IFS= read -r line; do
-      case "$line" in "== "*) progress+="$line"$'\n'; checks_json "$progress" >"$RUN_DIR/checks.json" ;; esac
-    done
-  lines=$(result_lines "$(cat "$RESULTS/unit-checks.log")")
-  checks_json "$lines" >"$RUN_DIR/checks.json"
-  if iface=$(wait_for_wifi); then
-    out=$(bash "$SCRIPTS/wifi-reading.sh" record r1 -n "$SCANS" -o "$RESULTS" 2>&1) || true
-    printf '%s\n' "$out" >"$RESULTS/wifi-reading.log"
-    saved=$(sed -n 's/^saved //p' <<<"$out")
-    if [ -n "$saved" ]; then wifi=$(wifi_line "$saved"); else wifi="== Wi-Fi      FAIL   the reading on $iface did not finish"; fi
-  else
-    wifi="== Wi-Fi      FAIL   no Wi-Fi interface came up in 60 s (M.2 card, antenna leads)"
-  fi
-  checks_json "$lines"$'\n'"$wifi" >"$RUN_DIR/checks.json"
-  sync
-  copied=$(copy_to_stick "$RESULTS")
-  [ -n "$copied" ] && echo "$RESULTS and $copied" >"$RUN_DIR/where"
-  date +%s >"$RUN_DIR/checks_done_at"
-fi
-
-# The server, the screen and (panel, hardware) the sampler run until the
-# power is pulled.
-wait
+# The server, the screen and the sampler run until the power is pulled; this
+# shell runs the unit checks whenever the page asks (menu item 7).
+while true; do
+  if id=$(take_request); then run_hardware "$id"; fi
+  sleep 1
+done
