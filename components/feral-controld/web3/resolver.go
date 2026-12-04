@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,6 +47,18 @@ var DefaultEndpoints = Endpoints{
 // the second node has not seen yet would fail the confirmation.
 const pinDepth = 3
 
+// maxHeadSpread is how far apart two nodes' heads may be when they are the
+// only two that answered, before the pin is refused. Real lag between public
+// nodes is a block or two; 64 also keeps the lower pin well inside the 128
+// blocks of state a non-archive node keeps, so the higher node can still
+// serve it.
+const maxHeadSpread = 64
+
+// defaultHeadBudget bounds the head survey that picks the pin (see pin). A
+// reachable node answers eth_chainId and eth_blockNumber well inside it; a
+// blocked one would otherwise hold the read for DefaultRequestTimeout.
+const defaultHeadBudget = 3 * time.Second
+
 // endpointCooldown is how long an endpoint that failed is moved to the back
 // of its chain's list.
 const endpointCooldown = time.Minute
@@ -74,8 +87,9 @@ var errWrongChain = errors.New("web3: endpoint is on another chain")
 // one cannot tell a lying node from an honest one by checking the bytes. What
 // it does instead:
 //
-//   - the whole read is pinned to one block, taken pinDepth below the first
-//     node's head, so every node is asked the same question;
+//   - the whole read is pinned to one block, taken pinDepth below the median
+//     of the heads every node reports, so every node is asked the same
+//     question and no single node chooses it (see pin);
 //   - once a node has answered, the next node in the list is asked the same
 //     call at the same block. If it answers and the bytes differ, the read
 //     fails with ErrDisagree rather than picking one.
@@ -85,7 +99,9 @@ var errWrongChain = errors.New("web3: endpoint is on another chain")
 // would make every work on the device hostage to the second host being up,
 // which is the failure feral-file#3599 exists to end. So the residual risk is
 // a single node lying while the others are unreachable, and that is stated in
-// docs/web3.md rather than hidden.
+// docs/web3.md rather than hidden. "Unreachable" means it: a reachable honest
+// node cannot be silenced by a lying node's head, because the pin is not that
+// node's to choose (round 6 review, F19).
 type Resolver struct {
 	chains map[uint64]*chainReader
 	logger *zap.Logger
@@ -113,6 +129,7 @@ func NewResolver(endpoints Endpoints, client *http.Client, logger *zap.Logger) *
 			// the budget in milliseconds rather than seconds, as c.now
 			// lets one move the cooldown clock.
 			confirmBudget: defaultConfirmBudget,
+			headBudget:    defaultHeadBudget,
 		}
 	}
 	return r
@@ -156,6 +173,8 @@ type chainReader struct {
 	now       func() time.Time
 	// confirmBudget bounds confirm (see defaultConfirmBudget).
 	confirmBudget time.Duration
+	// headBudget bounds the head survey (see defaultHeadBudget).
+	headBudget time.Duration
 
 	mu      sync.Mutex
 	cooling map[string]time.Time // endpoint -> until; guarded by mu
@@ -164,10 +183,13 @@ type chainReader struct {
 // read tries this chain's nodes in order until one answers, then asks the
 // next one that can for the same call at the same block.
 func (c *chainReader) read(ctx context.Context, req Request) (*Work, error) {
+	order, block, err := c.pin(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var last error
-	order := c.order()
 	for i, ep := range order {
-		work, err := c.readFrom(ctx, ep, req)
+		work, err := c.readFrom(ctx, ep, req, block)
 		if err == nil {
 			if err := c.confirm(ctx, order[i+1:], work); err != nil {
 				return nil, err
@@ -335,21 +357,127 @@ func shortDigest(b []byte) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// readFrom reads the work from one node: check the chain, pin the block, ask
-// resolveMode(), then make the call.
-func (c *chainReader) readFrom(ctx context.Context, endpoint string, req Request) (*Work, error) {
-	caller := &RPCCaller{Endpoint: endpoint, Client: c.client}
-	if err := c.checkChain(ctx, caller, endpoint); err != nil {
-		return nil, err
+// pin surveys every node's head in parallel and picks the block the whole read
+// is asked at: pinDepth below the lower median of the heads that came back. It
+// returns the nodes that answered, in preference order — the only ones worth
+// reading from or confirming with.
+//
+// Why the median and not the first node's head: when the first node chose
+// the pin, a lying node that reported a head far above the chain (or far
+// below what an honest non-archive node still holds) put the read at a block
+// no honest node could serve, and confirm reads "header not found" as no
+// opinion — so one reachable liar manufactured the "every other node is
+// unreachable" condition it needs to be believed (round 6 review, F19). With
+// three or more answers, one lying head sits at an end of the sorted list
+// and the lower median lies between two honest heads. With exactly two there
+// is no majority: the lower head is taken, and if the two are further apart
+// than maxHeadSpread the read is refused with ErrDisagree — one of them is
+// lying, or far out of sync, and there is no telling which. With one, that
+// node's head is the pin: the residual risk docs/web3.md states.
+//
+// A node that fails the survey is cooled like any failed read. The survey
+// has its own budget (headBudget), so a blocked node costs that, not a whole
+// request timeout. Nodes already cooling are left out of the survey while at
+// least two ready nodes answer, so a known-bad node stops costing every read
+// a headBudget (round 7 local review, F1). Fewer than two is where one liar
+// could stand alone — every honest node merely cooling off a transient
+// failure — so the cooling nodes are surveyed too before the pin is taken.
+func (c *chainReader) pin(ctx context.Context) ([]string, *big.Int, error) {
+	ready, cooling := c.split()
+	if len(ready)+len(cooling) == 0 {
+		return nil, nil, fmt.Errorf("web3: chain eip155:%d has no endpoint", c.chain)
 	}
-	head, err := caller.BlockNumber(ctx)
-	if err != nil {
-		return nil, err
+	live, heads, last := c.survey(ctx, ready)
+	if len(live) < 2 && len(cooling) > 0 && ctx.Err() == nil {
+		more, moreHeads, err := c.survey(ctx, cooling)
+		live, heads = append(live, more...), append(heads, moreHeads...)
+		if err != nil {
+			last = err
+		}
 	}
-	block := new(big.Int).Sub(head, big.NewInt(pinDepth))
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	if len(live) == 0 {
+		return nil, nil, fmt.Errorf("web3: every eip155:%d endpoint failed: %w", c.chain, last)
+	}
+
+	sorted := append([]*big.Int(nil), heads...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Cmp(sorted[j]) < 0 })
+	if len(sorted) == 2 {
+		spread := new(big.Int).Sub(sorted[1], sorted[0])
+		if spread.Cmp(big.NewInt(maxHeadSpread)) > 0 {
+			c.logger.Error("web3: the only two nodes disagree on the chain head; the work is not shown",
+				zap.Uint64("chain", c.chain), zap.Strings("endpoints", live),
+				zap.String("low", sorted[0].String()), zap.String("high", sorted[1].String()))
+			return nil, nil, fmt.Errorf("%w: the two reachable eip155:%d nodes report heads %s and %s, more than %d blocks apart",
+				ErrDisagree, c.chain, sorted[0], sorted[1], maxHeadSpread)
+		}
+	}
+	block := new(big.Int).Sub(sorted[(len(sorted)-1)/2], big.NewInt(pinDepth))
 	if block.Sign() < 0 {
 		block.SetInt64(0)
 	}
+	return live, block, nil
+}
+
+// survey asks each of eps for its chain id and head, in parallel and within
+// headBudget, and returns the nodes that answered (in the order given) with
+// their heads. A node that fails is cooled; the last failure is returned so
+// an all-failed read can say why.
+func (c *chainReader) survey(ctx context.Context, eps []string) ([]string, []*big.Int, error) {
+	if len(eps) == 0 {
+		return nil, nil, nil
+	}
+	sctx, cancel := context.WithTimeout(ctx, c.headBudget)
+	defer cancel()
+	type answer struct {
+		head *big.Int
+		err  error
+	}
+	answers := make([]answer, len(eps))
+	var wg sync.WaitGroup
+	for i, ep := range eps {
+		wg.Add(1)
+		go func(i int, ep string) {
+			defer wg.Done()
+			caller := &RPCCaller{Endpoint: ep, Client: c.client}
+			if err := c.checkChain(sctx, caller, ep); err != nil {
+				answers[i].err = err
+				return
+			}
+			answers[i].head, answers[i].err = caller.BlockNumber(sctx)
+		}(i, ep)
+	}
+	wg.Wait()
+	// The caller gave up: every answer still in flight failed on that, not on
+	// its node, so nothing is cooled — the same rule read() keeps (round 7
+	// local review, pass 2 F1). Covers both surveys pin makes.
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+
+	var live []string
+	var heads []*big.Int
+	var last error
+	for i, ep := range eps {
+		if a := answers[i]; a.err != nil {
+			c.logger.Warn("web3: endpoint did not report its head; leaving it out of this read",
+				zap.Uint64("chain", c.chain), zap.String("endpoint", ep), zap.Error(a.err))
+			c.cool(ep)
+			last = a.err
+			continue
+		}
+		live = append(live, ep)
+		heads = append(heads, answers[i].head)
+	}
+	return live, heads, last
+}
+
+// readFrom reads the work from one node at block: ask resolveMode(), then
+// make the call. The node's chain was checked when pin surveyed it.
+func (c *chainReader) readFrom(ctx context.Context, endpoint string, req Request, block *big.Int) (*Work, error) {
+	caller := &RPCCaller{Endpoint: endpoint, Client: c.client}
 	mode, err := resolveMode(ctx, caller, req.Contract, block)
 	if err != nil {
 		return nil, err
@@ -425,13 +553,14 @@ func resolveMode(ctx context.Context, caller Caller, contract string, block *big
 	}
 }
 
-// order lists endpoints in preference order with cooling ones moved to the
-// back, so a node that just failed is still tried when nothing else is left.
-func (c *chainReader) order() []string {
+// split partitions the endpoints into those ready to be asked and those
+// cooling after a failure, each in configured order. pin surveys the ready
+// ones first and the cooling ones only when too few ready ones answer, so a
+// node that just failed is still tried when nothing else is left.
+func (c *chainReader) split() (ready, cooling []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
-	var ready, cooling []string
 	for _, ep := range c.endpoints {
 		if until, ok := c.cooling[ep]; ok && now.Before(until) {
 			cooling = append(cooling, ep)
@@ -439,7 +568,7 @@ func (c *chainReader) order() []string {
 		}
 		ready = append(ready, ep)
 	}
-	return append(ready, cooling...)
+	return ready, cooling
 }
 
 func (c *chainReader) cool(ep string) {

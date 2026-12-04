@@ -33,9 +33,23 @@ so the node's.
 
 The device does the two things that are available without a content address, and no more:
 
-- **One pinned block per read.** The block is the first node's head less three, and every
-  call of that read — `resolveMode()`, the work itself, and the confirming node's — is made
-  at it. Two nodes are asked the same question or the comparison below would mean nothing.
+- **One pinned block per read, chosen by no single node.** Before each read every node of the
+  chain is asked its head, in parallel (`chainReader.pin`, its own 3 s budget,
+  `defaultHeadBudget`); the block is the **lower median** of the heads that came back, less
+  three. Every call of that read — `resolveMode()`, the work itself, and the confirming
+  node's — is made at it, and only the nodes that answered the survey are read from or
+  asked to confirm. When the first node chose the pin, a lying node could report a head far
+  from the chain's, put the read at a block no honest node could serve, and have every
+  honest node's "header not found" read as no opinion — silencing nodes that were reachable
+  all along (feralfile-bot F19). With three or more answers one lying head cannot move the
+  lower median outside the honest ones. With exactly two there is no majority: the lower head
+  is taken, and heads more than 64 blocks apart (`maxHeadSpread`) fail the read with
+  `ErrDisagree`, because one of the two is lying or far out of sync and nothing says which.
+  64 keeps the lower pin well inside the 128 blocks of state a non-archive node holds.
+  Nodes already cooling after a failure are left out of the survey while two ready nodes
+  answer, so a known-bad node does not cost every read the survey budget; with fewer than two
+  ready answers the cooling nodes are surveyed too, because that is where one liar could
+  otherwise stand alone.
 - **A second node's opinion where one answers.** Once a node has answered, the next node in
   the chain's list is asked the identical call at the identical block. Matching bytes mark
   the work `Confirmed`. **Differing bytes fail the read with `ErrDisagree`** — there is
@@ -68,7 +82,8 @@ chain miss its own opening. Spending the budget serves the work unconfirmed, the
 as "no second node answered"; the log's `budget_spent` tells the two apart.
 
 **So the residual risk is a single node lying while every other node for that chain is
-unreachable.** It is stated here rather than hidden. The mitigations available are Feral
+unreachable** — unreachable in fact, not made to look so by the liar's head (see the pin
+above). It is stated here rather than hidden. The mitigations available are Feral
 File's own node being first in the list, and the operator pointing `web3.chains` at a node
 they run.
 

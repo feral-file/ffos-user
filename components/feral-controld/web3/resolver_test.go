@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -75,6 +76,12 @@ func (n *node) serve(t *testing.T) string {
 			var tag string
 			_ = json.Unmarshal(req.Params[1], &tag)
 			n.lastBlock.Store(tag)
+			// A real node has not seen a block above its own head, and says
+			// so with an RPC error rather than a revert.
+			if b, err := strconv.ParseUint(strings.TrimPrefix(tag, "0x"), 16, 64); err == nil && b > n.head {
+				_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}}`)
+				return
+			}
 			for sel, res := range n.answers {
 				if strings.HasPrefix(call.Data, sel) {
 					reply(res)
@@ -127,8 +134,8 @@ func TestResolveReadsAWorkAndConfirmsItWithASecondNode(t *testing.T) {
 	if !work.Confirmed {
 		t.Fatal("Confirmed = false, want a second node's agreement")
 	}
-	if work.Block != "97" { // 100 - pinDepth
-		t.Fatalf("Block = %q, want 97 (the first node's head less the pin depth)", work.Block)
+	if work.Block != "97" { // min(100, 104) - pinDepth: two nodes, the lower head
+		t.Fatalf("Block = %q, want 97 (the lower of two heads less the pin depth)", work.Block)
 	}
 	// Both nodes must be asked the same block, or two honest nodes could
 	// legitimately differ and the comparison would mean nothing.
@@ -496,10 +503,24 @@ func TestResolveFailsWhenNodesDisagreeOnTheResolveMode(t *testing.T) {
 func TestConfirmBudgetServesUnconfirmedAndStopsAsking(t *testing.T) {
 	const want = "<!DOCTYPE html><html>a work</html>"
 	first := &node{chainID: 1, head: 100, answers: map[string]string{artpieceSelector: abiBytes(want)}}
-	// The blocked node answers nothing until the test ends; release lets its
-	// handler return so Close does not wait on it (cleanups run last-first).
+	// The blocked node reports its head to the survey that picks the pin (so
+	// it is one of the nodes confirm asks), then answers no eth_call until
+	// the test ends; release lets its handler return so Close does not wait
+	// on it (cleanups run last-first).
 	release := make(chan struct{})
-	blocked := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "eth_chainId":
+			_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x1"}`)
+			return
+		case "eth_blockNumber":
+			_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x64"}`)
+			return
+		}
 		select {
 		case <-r.Context().Done():
 		case <-release:
@@ -507,14 +528,10 @@ func TestConfirmBudgetServesUnconfirmedAndStopsAsking(t *testing.T) {
 	}))
 	t.Cleanup(blocked.Close)
 	t.Cleanup(func() { close(release) })
-	var lateCalls atomic.Int64
-	late := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		lateCalls.Add(1)
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	t.Cleanup(late.Close)
+	// late is healthy: if confirm reached it, it would be asked eth_call.
+	late := &node{chainID: 1, head: 100, answers: map[string]string{artpieceSelector: abiBytes(want)}}
 
-	r := resolverOver(t, 1, first.serve(t), blocked.URL, late.URL)
+	r := resolverOver(t, 1, first.serve(t), blocked.URL, late.serve(t))
 	web3.SetConfirmBudgetForTest(r, 50*time.Millisecond)
 
 	start := time.Now()
@@ -528,7 +545,187 @@ func TestConfirmBudgetServesUnconfirmedAndStopsAsking(t *testing.T) {
 	if string(work.Body) != want || work.Confirmed {
 		t.Fatalf("work = %q confirmed=%v, want the first node's bytes, unconfirmed", work.Body, work.Confirmed)
 	}
-	if n := lateCalls.Load(); n != 0 {
-		t.Fatalf("a node after the spent budget was asked %d times", n)
+	if n := late.calls.Load(); n != 0 {
+		t.Fatalf("a node after the spent budget was asked %d eth_calls", n)
+	}
+}
+
+// A lying node used to choose the pin: it reported a head far from the real
+// chain, the read was pinned there, every honest node answered "header not
+// found" for that block, and confirm read that as no opinion — so the liar's
+// fabricated bytes were served while honest nodes were reachable the whole
+// time (round 6 review, F19). The pin is now the lower median of every
+// node's head, which one lying head cannot move outside the honest ones.
+// covers: a head far above the chain · a head far below it · the liar first
+// in the list or not.
+func TestALyingHeadCannotSilenceReachableHonestNodes(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		liarHead  uint64
+		liarFirst bool
+		// wantDisagree: the liar answers at the honest pin, so an honest
+		// node is asked the same call and the bytes differ. Otherwise the
+		// liar cannot serve the pin (it is below its claimed head), is
+		// passed over, and the honest work is read and confirmed.
+		wantDisagree bool
+		// wantBlock is the lower median of {100, 101, liar} less pinDepth.
+		wantBlock string
+	}{
+		{"head far above, liar first", 1_000_000, true, true, ""},
+		{"head far below, liar first", 5, true, false, "97"},
+		{"head far above, liar last", 1_000_000, false, false, "98"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			liar := &node{chainID: 1, head: tc.liarHead, answers: map[string]string{artpieceSelector: abiBytes("fabricated")}}
+			a := &node{chainID: 1, head: 100, answers: map[string]string{artpieceSelector: abiBytes("the work")}}
+			b := &node{chainID: 1, head: 101, answers: map[string]string{artpieceSelector: abiBytes("the work")}}
+			urls := []string{a.serve(t), b.serve(t)}
+			if tc.liarFirst {
+				urls = append([]string{liar.serve(t)}, urls...)
+			} else {
+				urls = append(urls, liar.serve(t))
+			}
+			r := resolverOver(t, 1, urls...)
+
+			work, err := r.Resolve(context.Background(), web3.Request{Contract: testContract, ChainID: 1, Path: "artpiece"})
+			if err == nil && string(work.Body) == "fabricated" {
+				t.Fatalf("served the liar's bytes (confirmed=%v, block %s)", work.Confirmed, work.Block)
+			}
+			if tc.wantDisagree {
+				if !errors.Is(err, web3.ErrDisagree) {
+					t.Fatalf("Resolve err = %v, want ErrDisagree", err)
+				}
+			} else if err != nil || !work.Confirmed || work.Block != tc.wantBlock {
+				t.Fatalf("Resolve = %+v, %v; want the honest work at block %s, confirmed", work, err, tc.wantBlock)
+			}
+			if b.calls.Load() == 0 && a.calls.Load() == 0 {
+				t.Fatal("no honest node was asked, so the test proves nothing")
+			}
+		})
+	}
+}
+
+// With only two nodes there is no majority to take a median from. Heads
+// further apart than maxHeadSpread mean one of them is lying or far out of
+// sync, and there is no telling which: refuse rather than believe either.
+func TestTwoNodesFarApartOnTheHeadAreRefused(t *testing.T) {
+	liar := &node{chainID: 1, head: 1_000_000, answers: map[string]string{artpieceSelector: abiBytes("fabricated")}}
+	honest := &node{chainID: 1, head: 100, answers: map[string]string{artpieceSelector: abiBytes("the work")}}
+	r := resolverOver(t, 1, liar.serve(t), honest.serve(t))
+
+	_, err := r.Resolve(context.Background(), web3.Request{Contract: testContract, ChainID: 1, Path: "artpiece"})
+	if !errors.Is(err, web3.ErrDisagree) {
+		t.Fatalf("Resolve err = %v, want ErrDisagree", err)
+	}
+}
+
+// A node that never answers the head survey is left out of the read and the
+// survey's own budget bounds it, so the work is still read from the others.
+func TestABlockedNodeDoesNotHoldTheHeadSurvey(t *testing.T) {
+	const want = "the work"
+	release := make(chan struct{})
+	blocked := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(blocked.Close)
+	t.Cleanup(func() { close(release) })
+	good := &node{chainID: 1, head: 100, answers: map[string]string{artpieceSelector: abiBytes(want)}}
+	r := resolverOver(t, 1, blocked.URL, good.serve(t))
+	web3.SetHeadBudgetForTest(r, 50*time.Millisecond)
+
+	start := time.Now()
+	work, err := r.Resolve(context.Background(), web3.Request{Contract: testContract, ChainID: 1, Path: "artpiece"})
+	if err != nil || string(work.Body) != want {
+		t.Fatalf("Resolve = %v, %v; want %q", work, err, want)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("Resolve took %v; the head budget did not bound it", elapsed)
+	}
+}
+
+// A node already cooling is not surveyed while two ready nodes answer, so a
+// known-bad node stops costing every read a head budget (round 7 local
+// review, F1). Fewer than two ready answers is where a liar could stand
+// alone, so then the cooling nodes are surveyed too and F19 stays closed.
+// covers: two ready answer (cooling skipped) · only the liar is ready
+// (cooling surveyed, the liar is outvoted).
+func TestTheHeadSurveySkipsCoolingNodesOnlyWhileTwoReadyOnesAnswer(t *testing.T) {
+	t.Run("two ready nodes answer", func(t *testing.T) {
+		a := &node{chainID: 1, head: 100, answers: map[string]string{artpieceSelector: abiBytes("the work")}}
+		b := &node{chainID: 1, head: 100, answers: map[string]string{artpieceSelector: abiBytes("the work")}}
+		var coolingHits atomic.Int64
+		cooling := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			coolingHits.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(cooling.Close)
+		r := resolverOver(t, 1, a.serve(t), b.serve(t), cooling.URL)
+		web3.CoolForTest(r, 1, cooling.URL)
+
+		work, err := r.Resolve(context.Background(), web3.Request{Contract: testContract, ChainID: 1, Path: "artpiece"})
+		if err != nil || !work.Confirmed {
+			t.Fatalf("Resolve = %v, %v; want the work, confirmed", work, err)
+		}
+		if n := coolingHits.Load(); n != 0 {
+			t.Fatalf("the cooling node was asked %d times", n)
+		}
+	})
+	t.Run("only the liar is ready", func(t *testing.T) {
+		liar := &node{chainID: 1, head: 1_000_000, answers: map[string]string{artpieceSelector: abiBytes("fabricated")}}
+		a := &node{chainID: 1, head: 100, answers: map[string]string{artpieceSelector: abiBytes("the work")}}
+		b := &node{chainID: 1, head: 101, answers: map[string]string{artpieceSelector: abiBytes("the work")}}
+		aURL, bURL := a.serve(t), b.serve(t)
+		r := resolverOver(t, 1, liar.serve(t), aURL, bURL)
+		web3.CoolForTest(r, 1, aURL)
+		web3.CoolForTest(r, 1, bURL)
+
+		work, err := r.Resolve(context.Background(), web3.Request{Contract: testContract, ChainID: 1, Path: "artpiece"})
+		if err == nil && string(work.Body) == "fabricated" {
+			t.Fatalf("served the liar's bytes (confirmed=%v, block %s)", work.Confirmed, work.Block)
+		}
+		if !errors.Is(err, web3.ErrDisagree) {
+			t.Fatalf("Resolve err = %v, want ErrDisagree: the cooling honest nodes must be surveyed and asked", err)
+		}
+	})
+}
+
+// A caller that gives up mid-survey is not the nodes' failure: every answer
+// still in flight failed on the caller's context, so none of those nodes is
+// cooled (round 7 local review, pass 2 F1) — the rule read() already keeps.
+func TestACanceledSurveyCoolsNoNode(t *testing.T) {
+	release := make(chan struct{})
+	arrived := make(chan struct{}, 2)
+	slow := func() *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			arrived <- struct{}{}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	a, b := slow(), slow()
+	t.Cleanup(func() { close(release) })
+	r := resolverOver(t, 1, a.URL, b.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-arrived
+		<-arrived
+		cancel()
+	}()
+	_, err := r.Resolve(ctx, web3.Request{Contract: testContract, ChainID: 1, Path: "artpiece"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Resolve err = %v, want context.Canceled", err)
+	}
+	for _, ep := range []string{a.URL, b.URL} {
+		if web3.IsCoolingForTest(r, 1, ep) {
+			t.Fatalf("%s was cooled for the caller's own cancellation", ep)
+		}
 	}
 }
