@@ -371,7 +371,7 @@
                 "index": {
                   "type": "integer",
                   "minimum": 0,
-                  "maximum": 4096
+                  "maximum": 10000
                 },
                 "context": {
                   "enum": [
@@ -392,7 +392,7 @@
                 },
                 "activationTimes": {
                   "type": "array",
-                  "maxItems": 4096,
+                  "maxItems": 10000,
                   "items": {
                     "anyOf": [
                       {
@@ -425,7 +425,7 @@
               "properties": {
                 "items": {
                   "type": "array",
-                  "maxItems": 4096,
+                  "maxItems": 10000,
                   "items": {
                     "$ref": "#/$defs/item"
                   }
@@ -441,7 +441,7 @@
                 },
                 "activationTimes": {
                   "type": "array",
-                  "maxItems": 4096,
+                  "maxItems": 10000,
                   "items": {
                     "anyOf": [
                       {
@@ -475,7 +475,7 @@
                 "index": {
                   "type": "integer",
                   "minimum": 0,
-                  "maximum": 4096
+                  "maximum": 10000
                 }
               },
               "required": [
@@ -1152,7 +1152,7 @@
                 "index": {
                   "type": "integer",
                   "minimum": 0,
-                  "maximum": 4096
+                  "maximum": 10000
                 },
                 "playlistUrl": {
                   "type": "string",
@@ -1161,7 +1161,7 @@
                 },
                 "activationTimes": {
                   "type": "array",
-                  "maxItems": 4096,
+                  "maxItems": 10000,
                   "items": {
                     "anyOf": [
                       {
@@ -1229,7 +1229,7 @@
                 "index": {
                   "type": "integer",
                   "minimum": 0,
-                  "maximum": 4096
+                  "maximum": 10000
                 },
                 "playlistUrl": {
                   "type": "string",
@@ -1238,7 +1238,7 @@
                 },
                 "activationTimes": {
                   "type": "array",
-                  "maxItems": 4096,
+                  "maxItems": 10000,
                   "items": {
                     "anyOf": [
                       {
@@ -1541,7 +1541,7 @@
         },
         "order": {
           "type": "array",
-          "maxItems": 4096,
+          "maxItems": 10000,
           "items": {
             "type": "integer",
             "minimum": 0
@@ -1619,7 +1619,7 @@
                 "itemCount": {
                   "type": "integer",
                   "minimum": 0,
-                  "maximum": 4096
+                  "maximum": 10000
                 }
               },
               "required": [
@@ -1797,7 +1797,7 @@
         "index": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 4095
+          "maximum": 9999
         },
         "item": {
           "$ref": "#/$defs/item"
@@ -2055,7 +2055,7 @@
       "properties": {
         "items": {
           "type": "array",
-          "maxItems": 4096,
+          "maxItems": 10000,
           "items": {
             "$ref": "#/$defs/item"
           }
@@ -2112,12 +2112,12 @@
         "itemCount": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 4096
+          "maximum": 10000
         },
         "bytes": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 1048576
+          "maximum": 16777216
         }
       },
       "required": [
@@ -2289,7 +2289,24 @@
           "minLength": 1
         },
         "maxFrameBytes": {
-          "const": 4194304
+          "const": 25165824
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "playlistItems": {
+              "const": 10000
+            },
+            "playlistBytes": {
+              "const": 16777216
+            }
+          },
+          "required": [
+            "playlistItems",
+            "playlistBytes"
+          ],
+          "additionalProperties": false,
+          "description": "The largest playlist the host casts. A caller enforces and advertises these."
         },
         "receiptWindow": {
           "const": 1024
@@ -2308,6 +2325,7 @@
         "version",
         "instance",
         "maxFrameBytes",
+        "limits",
         "receiptWindow",
         "capabilities",
         "snapshot"
@@ -2328,16 +2346,6 @@
                 "required": [
                   "playlistRef",
                   "presentedPlaylistRef"
-                ]
-              }
-            }
-          },
-          "else": {
-            "properties": {
-              "snapshot": {
-                "required": [
-                  "playlist",
-                  "presentedPlaylist"
                 ]
               }
             }
@@ -2381,7 +2389,7 @@
         "index": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 4095
+          "maximum": 9999
         },
         "playedAtMs": {
           "type": "integer"

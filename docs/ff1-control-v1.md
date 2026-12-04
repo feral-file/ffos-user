@@ -1406,12 +1406,17 @@ claims or headers changes; a JWE `zip` header is still `bad_envelope`.
   bytes: a signer covers the document, never its compressed form. The
   command then runs, and is forwarded to the player, exactly as the same
   request with `dp1_call` would.
-- The inflated document is capped at 2,359,296 bytes (2.25 MiB, today's
-  effective plaintext limit above; ffos-user `dp1.MaxInflatedInlineBytes`).
-  Compression makes an inline cast of that size cheap to carry; it does not
-  make a larger one possible, because the device's status push carries every
-  item and fails above the relay's 4 MiB message bound. A larger playlist goes
-  by URL. The cap is revisited only once status stops carrying the full list.
+- The inflated document is capped at `control.limits.inlineBytes` (§11): the
+  byte cap of the device's player, at most 16 MiB (ffos-user
+  `dp1.MaxInflatedInlineBytes`, also the URL fetch and signature-check
+  limit). It is 16,777,216 on firmware with feral-file#3597 step 3 and
+  1,048,576 on the firmware before it, whose player took no more; firmware
+  that lists `dp1_call_gz` but no `limits` inflates up to 2,359,296 bytes.
+  What bounds an inline cast in practice is the sealed envelope above: the
+  compressed, base64 value must fit it, whatever the document's size. A
+  10,000-item playlist of about 9 MB compresses to between 0.8 MB (one
+  series) and 2.2 MB (mixed works) of base64. A playlist that does not fit
+  goes by URL.
 - Refused: both `dp1_call` and `dp1_call_gz`; a value that is not a
   non-empty string, not strict standard base64, not gzip, truncated, over
   the cap, or not a JSON object; and `dp1_call_gz` on a plaintext request,
@@ -1603,8 +1608,12 @@ reply rather than `bad_envelope`.
   only (it receives no notifications and may not send `setStatusForm` or
   `getPlaylistItems`).
   `control.limits` is the playlist sizes this device accepts:
+  `{"playlistItems":10000,"playlistBytes":16777216,"inlineBytes":16777216}`
+  on this firmware, and
   `{"playlistItems":4096,"playlistBytes":1048576,"inlineBytes":1048576}`
-  on this firmware. `playlistItems` and `playlistBytes` are the player's
+  on the firmware before feral-file#3597 step 3 (and on this one until its
+  player has reported: the device advertises what the player itself
+  reports, never more). `playlistItems` and `playlistBytes` are the player's
   caps on one playlist (its item count, and its size as compact JSON as
   the player serializes it, so a sender's own count can differ slightly
   near the edge); `inlineBytes` is the largest document a sender should

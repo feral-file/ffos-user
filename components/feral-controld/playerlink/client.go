@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -33,6 +34,12 @@ type Client struct {
 	instance     string
 	generation   uint64
 	capabilities []string
+	// frameLimit is what this connection may send: the player's maxFrameBytes
+	// from hello, within MaxFrameBytes. Protected by lane.
+	frameLimit int
+	// limits is what the player last reported in hello, or ReleasedLimits. It
+	// is read from other goroutines (the advertised status), hence atomic.
+	limits atomic.Pointer[PlayerLimits]
 	// versions overrides what hello offers. Nil means offeredVersions; tests
 	// set it to speak as a released, version 1 only, controld.
 	versions []int
@@ -50,6 +57,39 @@ type Hello struct {
 	Instance     string   `json:"instance"`
 	Snapshot     Snapshot `json:"snapshot"`
 	Capabilities []string `json:"capabilities"`
+	// MaxFrameBytes and Limits are what the player accepts (feral-file#3597
+	// step 3). A player that predates step 3 reports a 4 MiB frame and no
+	// limits; see frameLimitOf and limitsOf.
+	MaxFrameBytes int           `json:"maxFrameBytes"`
+	Limits        *PlayerLimits `json:"limits"`
+}
+
+// frameLimitOf is what a connection may send to the player that answered
+// hello: its limit, never above this build's own.
+func frameLimitOf(hello Hello) int {
+	if hello.MaxFrameBytes <= 0 {
+		return ReleasedFrameBytes
+	}
+	return min(hello.MaxFrameBytes, MaxFrameBytes)
+}
+
+// limitsOf is the player's caps, or the released ones when it reports none
+// or nonsense.
+func limitsOf(hello Hello) PlayerLimits {
+	if hello.Limits == nil || hello.Limits.PlaylistItems <= 0 || hello.Limits.PlaylistBytes <= 0 {
+		return ReleasedLimits
+	}
+	return *hello.Limits
+}
+
+// Limits returns the playlist caps of the player this client last negotiated
+// with, and the released caps before any negotiation: until the player says
+// otherwise, nothing larger may be promised to a sender.
+func (c *Client) Limits() PlayerLimits {
+	if limits := c.limits.Load(); limits != nil {
+		return *limits
+	}
+	return ReleasedLimits
 }
 
 // Preconditions binds a mutation to the state on which the caller made its
@@ -140,6 +180,9 @@ func (c *Client) exchangeAll(ctx context.Context, method string, all []any, resu
 		}
 		c.instance, c.generation = hello.Instance, hello.Snapshot.Generation
 		c.capabilities = hello.Capabilities
+		c.frameLimit = frameLimitOf(hello)
+		limits := limitsOf(hello)
+		c.limits.Store(&limits)
 	}
 	if expected != nil && expected.RequiredCapability != "" && !slices.Contains(c.capabilities, expected.RequiredCapability) {
 		return &RemoteError{Code: "unsupported", Message: "native player lacks " + expected.RequiredCapability}
@@ -170,8 +213,24 @@ func (c *Client) exchangeAll(ctx context.Context, method string, all []any, resu
 		}
 		requests = append(requests, request)
 	}
+	// Encode every request before writing any: one the player's frame limit
+	// cannot carry is refused with nothing on the wire, so the connection, and
+	// any input it holds, survives.
+	bodies := make([][]byte, 0, len(requests))
 	for _, request := range requests {
-		if err := WriteFrame(connection, request); err != nil {
+		body, err := marshalFrame(request)
+		if err != nil {
+			return fmt.Errorf("native player write: %w", err)
+		}
+		// Over the player's frame, or over this build's own: either way a
+		// known refusal with nothing written, so the connection survives.
+		if len(body) > c.frameLimit || len(body) > MaxFrameBytes {
+			return ErrRequestTooLarge
+		}
+		bodies = append(bodies, body)
+	}
+	for _, body := range bodies {
+		if err := writeFrame(connection, body); err != nil {
 			return fmt.Errorf("native player write: %w", err)
 		}
 	}
@@ -232,6 +291,10 @@ func (c *Client) Close() error {
 // race, answered with a complete reply; closing the connection for it would
 // force a renegotiation and, on a connection that holds input, release it.
 func keepsConnection(err error) bool {
+	// Refused locally before anything was written.
+	if errors.Is(err, ErrRequestTooLarge) {
+		return true
+	}
 	var remote *RemoteError
 	return errors.As(err, &remote) && remote.Code == "unknown_playlist"
 }

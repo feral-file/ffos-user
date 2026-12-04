@@ -595,13 +595,37 @@ func TestStatusLimits(t *testing.T) {
 	}
 }
 
-// InlineBytes is the player's byte cap, which must not exceed what the
-// compressed inline form can inflate to: advertising more would invite a
-// document the device refuses after the sender compressed it.
+// InlineBytes never exceeds what the device inflates, and the two packages
+// agree on that ceiling.
 func TestLimitsInlineWithinInflateCap(t *testing.T) {
+	if MaxInlineBytes != dp1.MaxInflatedInlineBytes {
+		t.Fatalf("MaxInlineBytes %d != dp1.MaxInflatedInlineBytes %d", MaxInlineBytes, dp1.MaxInflatedInlineBytes)
+	}
 	l := CurrentLimits()
 	if l.InlineBytes > dp1.MaxInflatedInlineBytes || l.InlineBytes > l.PlaylistBytes {
 		t.Fatalf("inlineBytes %d exceeds inflate cap %d or playlist cap %d", l.InlineBytes, dp1.MaxInflatedInlineBytes, l.PlaylistBytes)
+	}
+}
+
+// The advertised limits are the player's: released caps until it reports,
+// its own afterwards, and inlineBytes held to the inflate ceiling.
+func TestCurrentLimitsFollowThePlayer(t *testing.T) {
+	t.Cleanup(func() { playerLimits.Store(nil) })
+	playerLimits.Store(nil)
+	if got := CurrentLimits(); got != (Limits{PlaylistItems: 4096, PlaylistBytes: 1 << 20, InlineBytes: 1 << 20}) {
+		t.Fatalf("before a player reports: %+v", got)
+	}
+	SetPlayerLimits(func() (int, int) { return 10000, 16 << 20 })
+	if got := CurrentLimits(); got != (Limits{PlaylistItems: 10000, PlaylistBytes: 16 << 20, InlineBytes: 16 << 20}) {
+		t.Fatalf("a step 3 player: %+v", got)
+	}
+	SetPlayerLimits(func() (int, int) { return 50000, 64 << 20 })
+	if got := CurrentLimits(); got.InlineBytes != MaxInlineBytes || got.PlaylistBytes != 64<<20 {
+		t.Fatalf("inlineBytes must stop at the inflate ceiling: %+v", got)
+	}
+	SetPlayerLimits(func() (int, int) { return 0, 0 })
+	if got := CurrentLimits(); got.PlaylistItems != 4096 || got.PlaylistBytes != 1<<20 {
+		t.Fatalf("a player that reports nothing keeps the released caps: %+v", got)
 	}
 }
 

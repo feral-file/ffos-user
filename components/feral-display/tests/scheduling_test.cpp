@@ -63,7 +63,7 @@ int main(){
       p.import_legacy({{"contentPolicy",nullptr},{"boot_playlist",playlist()},
                        {"castInfo",{{"playlist",playlist("mature")},{"index",0}}},
                        {"dp1_scheduled_tasks",{{"atMs",5000}}}});
-      check(p.desired() && p.state()["playlist"]["items"][0]["contentRating"]=="general" && p.state()["schedule"].is_null(),
+      check(p.desired() && p.document(p.state()["playlist"])["items"][0]["contentRating"]=="general" && p.state()["schedule"].is_null(),
             "A blocked cast falls back to the boot playlist and a broken schedule is dropped");
       const auto idle_db=(directory/"migrate-blocked-idle.sqlite").string();
       ff::Store idle_store(idle_db); ff::Playback idle(idle_store);
@@ -326,7 +326,7 @@ int main(){
       p.command("playback.update",refresh);
       check(!p.visible()&&!p.desired(),"Future refresh retires blocked outgoing work immediately");
       check(p.snapshot()["waitingSource"]["playlist"]["items"]==refresh["items"],"Retired plan exposes a durable refresh source");
-      check(p.state()["boot"]["playlist"]["items"]==refresh["items"] &&
+      check(p.document(p.state()["boot"]["playlist"])["items"]==refresh["items"] &&
             p.state()["boot"]["activationTimes"]==refresh["activationTimes"],"Boot retains the refreshed full plan");
       p.system_boot("second");
       check(!p.desired(),"Boot before activation cannot restore retired artwork");
@@ -357,7 +357,7 @@ int main(){
       p.command("schedule.set",{{"playlist",playlist()},{"atMs",4000}});
       p.tick(2,2000);check(p.desired()->item["source"]=="https://example.org/morning","Host must execute timed cohort");
       check(!p.state()["schedule"].is_null(),"Cohort progression must retain a later accepted scheduled cast");
-      check(p.state()["boot"]["playlist"]==planned,"Boot intent must retain complete source");
+      check(p.document(p.state()["boot"]["playlist"])==planned,"Boot intent must retain complete source");
     }
     {
       ff::Store store(path);ff::Playback p(store);p.tick(1,3000);
@@ -374,7 +374,7 @@ int main(){
       check(p.desired()->id==current,"Replaying awake intent must preserve the artwork occurrence");
       p.command("playback.replace",{{"playlist",playlist()},{"onlyIfNoPlaylist",true}});
       check(p.generation()==generation&&p.desired()->id==current,"Conditional fallback must not reset recovered playback");
-      auto full=p.state()["cohortPlan"]["playlist"];
+      auto full=p.document(p.state()["cohortPlan"]["playlist"]);
       auto url="https://example.org/timed-playlist";
       p.command("playback.replace",{{"playlist",full},{"playlistUrl",url},{"activationTimes",{2000,3000}}});
       auto retained=p.desired()->id;

@@ -35,8 +35,12 @@ results and structured errors without claiming JSON-RPC wire compatibility.
 
 The reply has `v`, the same string `id`, and either `result` or `error`.
 The hello result includes the selected `version`, random runtime `instance`,
-`maxFrameBytes`, bounded `receiptWindow`, capability names and a complete state
-snapshot. The host selects the highest version in `versions` that it supports,
+`maxFrameBytes` (24 MiB), `limits` (the largest playlist the host casts:
+`{"playlistItems":10000,"playlistBytes":16777216}`), bounded `receiptWindow`,
+capability names and a complete state snapshot. A caller sends no frame over
+`maxFrameBytes`, and enforces and advertises `limits`; a host that reports
+none (before feral-file#3597 step 3) takes 4,096 items and 1 MiB in a 4 MiB
+frame. The host selects the highest version in `versions` that it supports,
 1 or 2, and returns it as `version`; unknown numbers are skipped. An incompatible version returns `version_mismatch`. Send hello before
 other methods. `client` is a stable logical name used to namespace retry keys;
 it is not an authentication credential. Repeated hello is permitted for
@@ -123,12 +127,17 @@ Playback cancellation is an explicit `playback.cancel` operation, fenced to the
 current instance/generation; it stops the cast and advances its generation.
 
 At most eight clients are admitted. Each input buffer is bounded to one maximum
-frame plus its prefix; each output buffer to 8 MiB. A peer whose input buffer
+frame plus its prefix; each output buffer to two maximum frames. A peer whose input buffer
 is full is not disconnected: the host stops reading, and the peer waits on its
 own socket until requests are handled (back-pressure). One pass of the loop
 reads, and separately writes, at most 4 MiB per client, until the socket would
 block. A loop handles at most eight requests per client before returning to
-presentation. A peer that shuts down its side after sending still has its
+presentation. A frame of 256 KiB or more is parsed, and the playlist of a
+`playback.replace`, `schedule.set` or `boot.set` validated, on a worker thread;
+the loop then runs the command. Later frames of that connection wait behind
+it, so replies keep their order, and other connections are served meanwhile.
+A request means the same at any size: the order of its checks, its error and
+its receipt do not depend on which side of that threshold its frame fell. A peer that shuts down its side after sending still has its
 buffered requests handled and their replies written before the host closes
 the connection. Handshake, incomplete
 frame and stalled output each have a five-second absolute monotonic deadline;
@@ -318,9 +327,17 @@ pending and retries no sooner than five seconds later. The device displays a
 scheduling failure and controld carries the outcome in its additive runtime
 status. A new subscription always includes the latest outcome.
 
-The playlist admission limits are 1 MiB, 4,096 items and 64 KiB per item. Sources
-are at most 16 KiB. History retains at most 100 entries and 1 MiB. Durable writes
-are transactional and bounded to 4 MiB. These explicit limits are transport/
+The playlist admission limits are 16 MiB, 10,000 items and 64 KiB per item, as
+reported in hello. A version 1 snapshot (hello, `state.get`, `health.get`,
+`state.subscribe` and its events) carries the playlists inline only while they
+fit the 4 MiB frame a released version 1 peer reads; past that it carries the
+version 2 references instead, since an inline one could not be read at all. A version 1 connection, whose snapshots carry every
+playlist whole in frames its released peer caps at 4 MiB, is held to the
+earlier 1 MiB and 4,096 items for what it casts. Sources are at most 16 KiB.
+History retains at most 100 entries and 1 MiB. Durable writes are
+transactional; the saved state is bounded to 4 MiB, not counting playlist
+documents over 1 MiB or 4,096 items, which are stored once each beside it
+(`include/ff/store.hpp`). These explicit limits are transport/
 resource policy, not claims that an entry document makes software offline-ready.
 
 ## Input event forms

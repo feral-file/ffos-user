@@ -976,6 +976,12 @@ func initializeApp(
 	// Native player shares one ordered command lane across consumers.
 	nativePlayer := playerlink.New(playerlink.SocketPath())
 	nativeCommands := &playercontrol.Native{Player: nativePlayer, Logger: logger}
+	// The playlist caps advertised to senders are the player's own, read from
+	// its hello on this connection (feral-file#3597 step 3).
+	control.SetPlayerLimits(func() (int, int) {
+		limits := nativePlayer.Limits()
+		return limits.PlaylistItems, limits.PlaylistBytes
+	})
 	go func() { <-context.Done(); _ = nativePlayer.Close() }()
 
 	// DeviceStatus
