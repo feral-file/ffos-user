@@ -131,14 +131,14 @@ function addBad(bad, reason) {
 }
 
 // verdict(status, stats, staleSeconds) -> { ok, reasons }: red if anything has
-// failed this session. status may be null (not read yet); staleSeconds is
+// failed this session. This is the verdict of aging and of the system under
+// it (frame rate, faults, temperatures, adapters). The unit checks of menu
+// item 7 are not part of it: their result has its own screen, a person ticks
+// it, and a failed Wi-Fi reading must not turn a clean aging run red. status may be null (not read yet); staleSeconds is
 // staleFor() of the reads so far (0 when unknown).
 function verdict(status, stats, staleSeconds = 0) {
   const reasons = [...stats.bad];
   if (!status) return { ok: reasons.length === 0, reasons };
-  for (const c of status.checks || []) {
-    if (c.status === 'FAIL') reasons.push(`${c.name} FAIL`);
-  }
   const s = status.sys || {};
   if (s.kernel_errors > 0) reasons.push(`kernel errors ${s.kernel_errors}`);
   if (s.restarts > 0) reasons.push(`Chromium restarts ${s.restarts}`);

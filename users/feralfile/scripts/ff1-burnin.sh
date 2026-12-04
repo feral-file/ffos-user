@@ -193,8 +193,12 @@ read_count() {
 }
 
 # write_whole <file> <text>: written next to it, then renamed, so no reader
-# and no power pull ever sees half of it.
-write_whole() { printf '%s\n' "$2" >"$1.tmp" && mv -f "$1.tmp" "$1"; }
+# and no power pull ever sees half of it; then synced, because the test ends
+# with a power pull and btrfs would otherwise hold the rename up to 30 s.
+write_whole() {
+  printf '%s\n' "$2" >"$1.tmp" && mv -f "$1.tmp" "$1" || return 1
+  sync -f "$1" 2>/dev/null || true
+}
 
 uptime_now() { cut -d. -f1 "$UPTIME" 2>/dev/null || echo 0; }
 

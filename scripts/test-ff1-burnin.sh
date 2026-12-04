@@ -164,6 +164,40 @@ echo "abc123" >"$RUN_DIR/hardware.request"
 printf '../x"; rm\n' >"$RUN_DIR/hardware.request"
 [ "$(take_request)" = xrm ] || fail "take_request must cut the id to a-z0-9"
 
+# run_hardware: one run per request, reported under the page's id. "done"
+# under that id is what lets a key leave item 7, so a wrong id here is 15
+# minutes of dead keys on every hardware test.
+(
+  SCRIPTS="$tmp_dir/stubs" RESULTS="$tmp_dir/hw"; mkdir -p "$SCRIPTS" "$RESULTS"
+  cat >"$SCRIPTS/unit-checks.sh" <<'STUB'
+echo "host label=$2 unit checks"
+printf '== %-10s %-6s %s\n' Brightness PASS "50 -> 80 -> 50" Speakers PLAYED "" Bluetooth FAIL "no adapter"
+echo "-- 蓝牙 失败"
+exit 1
+STUB
+  cat >"$SCRIPTS/wifi-reading.sh" <<'STUB'
+echo '{"scans": 10, "summary": [{"band": "5GHz", "median_dbm": -50}]}' >"$6/wifi-$2.json"
+echo "saved $6/wifi-$2.json"
+STUB
+  wait_for_wifi() { echo wlan0; }
+  copy_to_stick() { :; }
+  run_hardware abc123
+  got=$(jq -c '[.id, .state, .run, (.checks | map(.name + " " + .status))]' "$RUN_DIR/hardware.json")
+  [ "$got" = '["abc123","done",1,["Brightness PASS","Speakers PLAYED","Bluetooth FAIL","Wi-Fi PASS"]]' ] || fail "run_hardware: $got"
+  [ "$(cat "$RUN_DIR/where")" = "$RESULTS" ] || fail "run_hardware must say where the results are"
+  # Opening item 7 again runs again, under the new id, with its own logs.
+  run_hardware def456
+  [ "$(jq -c '[.id, .state, .run]' "$RUN_DIR/hardware.json")" = '["def456","done",2]' ] || fail "run_hardware second run"
+  [ -s "$RESULTS/unit-checks.r1.log" ] && [ -s "$RESULTS/unit-checks.r2.log" ] && [ -s "$RESULTS/wifi-reading.r2.log" ] || fail "run_hardware must keep each run's logs"
+  # No Wi-Fi interface: a FAIL line, and the run still ends.
+  wait_for_wifi() { return 1; }
+  run_hardware ghi789
+  [ "$(jq -c '[.id, .state, (.checks[-1] | .name + " " + .status)]' "$RUN_DIR/hardware.json")" = '["ghi789","done","Wi-Fi FAIL"]' ] || fail "run_hardware with no Wi-Fi"
+) || exit 1
+rm -f "$RUN_DIR/hardware.json" "$RUN_DIR/hardware.runs"
+# The trigger loop: the main shell takes each request and runs it.
+grep -Fq 'if id=$(take_request); then run_hardware "$id"; fi' "$burnin" || fail "the main loop must run the unit checks on request"
+
 # --- aging accounting -----------------------------------------------------------
 # read_count: a whole number, 0 for anything else.
 echo 86400 >"$tmp_dir/n"; [ "$(read_count "$tmp_dir/n")" = 86400 ] || fail "read_count"
@@ -315,7 +349,9 @@ const red = (patch, want) => {
   const v = B.verdict(st, s);
   assert.strictEqual(v.ok, false, want); assert.ok(v.reasons.some(r => r.startsWith(want)), `${want}: ${v.reasons}`);
 };
-red(st => { st.checks[2].status = 'FAIL'; }, 'Wi-Fi FAIL');
+// The unit checks (menu item 7) are not part of the aging verdict.
+const hwFail = JSON.parse(JSON.stringify(good)); hwFail.checks[2].status = 'FAIL';
+assert.strictEqual(B.verdict(hwFail, s).ok, true, 'a failed unit check does not turn aging red');
 red(st => { st.sys.kernel_errors = 1; }, 'kernel errors');
 red(st => { st.sys.restarts = 1; }, 'Chromium restarts');
 red(st => { st.sys.bt = 'lost'; }, 'Bluetooth adapter gone');
@@ -325,9 +361,6 @@ assert.strictEqual(B.verdict(unseen, s).ok, true);
 red(st => { st.sys.cpu_max = 95; }, 'CPU');
 red(st => { st.sys.nvme_max = 80; }, 'NVMe');
 
-// SKIP and PLAYED are not failures.
-const skip = JSON.parse(JSON.stringify(good)); skip.checks[0].status = 'SKIP';
-assert.strictEqual(B.verdict(skip, s).ok, true);
 
 // Frame rate: judged segments latch red below the limit, the WebGL works never.
 s = B.recordSegment(s, 'evolved', 20 * 57, 57, false);
@@ -390,6 +423,11 @@ assert.deepStrictEqual(sf.bad, ['slides did not load', 'slides 30.0 fps']);
 assert.ok(B.SEGMENTS.every(seg => seg.video || seg.ready), 'every frame segment has a ready selector');
 
 const indexHtml = fs.readFileSync(process.env.PAGE_DIR + '/index.html', 'utf8');
+// The page's own script parses: a syntax error there is a black panel at the
+// factory, and nothing else in CI loads it.
+const inline = indexHtml.match(/<script>([\s\S]*?)<\/script>/g).pop().replace(/<\/?script>/g, '');
+assert.ok(inline.includes('B.step('), 'the inline script was not found');
+new (require('vm').Script)(inline, { filename: 'index.html' });
 // Each round is every load segment once, in an order that changes.
 const order = B.shuffled(B.SEGMENTS, () => 0).map(seg => seg.id);
 assert.deepStrictEqual([...order].sort(), B.SEGMENTS.map(seg => seg.id).sort());

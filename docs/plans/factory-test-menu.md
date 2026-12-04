@@ -154,7 +154,9 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
   `/var/log/ff1-burnin/aging_seconds`, written whole then renamed, every
   30 s. A power pull loses at most 30 s.
 - **Aging summary** (item 9, after the key): the total as `h:mm:ss`, this
-  session's part, the latched verdict, and the QR
+  session's part, the latched verdict (of aging and the system under it:
+  frame rate, kernel faults, temperatures, adapters, restarts; the hardware
+  test's result is not part of it), and the QR
   `FFT1|aging|<deviceID>|<total seconds>`. The device ID in the code lets
   the phone refuse a scan from the unit next to it.
 - There is no minimum aging time.
