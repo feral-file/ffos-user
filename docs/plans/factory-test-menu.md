@@ -23,8 +23,8 @@ rule here.
 
 **Decisions made by the product owner (Brandon, 2026-12-04).** Not open:
 
-1. One flow: device QR, any key, ten minutes of aging, then the menu; every
-   item returns to the menu on any key.
+1. One flow: device QR, any key, aging until the unit has been on ten
+   minutes, then the menu; every item returns to the menu on any key.
 2. The nine items, their order and what each shows, as in §4.2.
 3. The nine points are circles P1–P9 as on the line's sheet (centers at
    10/50/90 %), not the crosses at 1/6, 1/2, 5/6.
@@ -41,7 +41,8 @@ before building on these if they look wrong:
 
 - "The aging video" is the existing load loop, not a new ten-minute file
   (the 12 MB budget).
-- Boot aging cannot be skipped by a key and runs again on every boot.
+- The warm-up runs again on every boot. Its only skip is typing `skip`
+  (§4.3), shown on no screen.
 - The aging total counts boot aging too.
 - The QR payload format `FFT1|…`.
 - The cursor moves to the next item after a return.
@@ -94,14 +95,14 @@ unit to the phone: two QR codes (the device ID, the aging total).
 ### 4.1 Flow
 
 ```
-boot entry → device QR → (any key) → aging, 10 min → (automatic) → menu
+boot entry → device QR → (any key) → aging, until 10 min on → (automatic) → menu
 menu → item N → (any key) → menu, cursor on item N+1
 ```
 
 | Screen | Shows | Leaves on |
 |---|---|---|
 | Device QR | QR `FFT1\|id\|<deviceID>`, the device ID as text, the image version | any key |
-| Boot aging | the load loop (§4.3) | 600 s of aging played; keys ignored |
+| Boot aging | the load loop (§4.3) | the unit on for 600 s since the QR first showed; keys ignored, `skip` typed opens the menu |
 | Menu | items 1–9, device ID, version, aging total | Up/Down move, Enter opens |
 
 A held key (auto-repeat) is ignored everywhere, as the fields set does today.
@@ -147,8 +148,15 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
   today. No new video is added; the asset budget stays.
 - The corner dot stays: green or latched red, the running time in it, a
   different corner each segment.
-- **Boot aging** runs for 600 s counted from its own start, not from uptime,
-  so a unit left on the QR screen still ages the full ten minutes.
+- **The warm-up is ten minutes of the unit being on** (owner, 2026-12-04),
+  counted from the start of the session, when the QR first shows. Boot aging
+  plays what is left of it after the key on the QR; a unit that sat on the QR
+  for the ten minutes goes straight to the menu. The count is the session's,
+  so a Chromium restart does not start it again.
+- **Skipping the warm-up.** Typing the letters `skip` on the QR or during
+  boot aging opens the menu at once. It is for whoever debugs a unit and is
+  shown on no screen: the panel readings need a warm panel, so the line does
+  not use it.
 - **Aging total** is the seconds the load loop has been on screen across all
   boots of this unit, boot aging included. It is kept in
   `/var/log/ff1-burnin/aging_seconds`, written whole then renamed, every
@@ -259,7 +267,10 @@ menu.
 
 **Bench (first article):**
 
-1. Boot entry → QR → key → 10 minutes → menu, with no key able to skip.
+1. Boot entry → QR → key → menu at 10 minutes from the QR first showing,
+   with no single key able to skip; a QR left up 10 minutes goes straight to
+   the menu; typing `skip` opens it at once; killing Chromium mid boot aging
+   plays only the remainder.
 2. Every item opens and returns; the cursor moves on.
 3. The box measures 1536 px and sits centered; circles sit at 10/50/90 %.
 4. Item 7 run twice gives two results; the panel returns to its brightness.
