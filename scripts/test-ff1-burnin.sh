@@ -75,17 +75,24 @@ fi
 # shellcheck source=/dev/null
 source "$burnin"
 
-# wifi_line: per band, APs and the best median; none seen is a FAIL.
+# wifi_line: the verdict is the card (it took a scan); the access points seen
+# are reported, per band with the best median, and never decide.
 cat >"$tmp_dir/ok.json" <<'JSON'
-{"scans": 10, "summary": [
+{"scans": 3, "scans_taken": 3, "summary": [
   {"band": "2.4GHz", "median_dbm": -61.5}, {"band": "2.4GHz", "median_dbm": -48},
   {"band": "5GHz", "median_dbm": -70}]}
 JSON
 got=$(wifi_line "$tmp_dir/ok.json")
 [ "$got" = "== Wi-Fi      PASS   2.4GHz: 2 APs, best -48 dBm; 5GHz: 1 APs, best -70 dBm" ] || fail "wifi_line ok: '$got'"
-echo '{"scans": 10, "summary": []}' >"$tmp_dir/none.json"
+# An empty room is not a faulty unit.
+echo '{"scans": 3, "scans_taken": 2, "summary": []}' >"$tmp_dir/none.json"
 got=$(wifi_line "$tmp_dir/none.json")
-[ "$got" = "== Wi-Fi      FAIL   no access point seen in 10 scans" ] || fail "wifi_line none: '$got'"
+[ "$got" = "== Wi-Fi      PASS   the card scans (2 of 3); no access point nearby, so the antenna leads are not proven by this run" ] || fail "wifi_line none: '$got'"
+# A card that takes no scan is.
+echo '{"scans": 3, "scans_taken": 0, "summary": []}' >"$tmp_dir/dead.json"
+got=$(wifi_line "$tmp_dir/dead.json")
+[ "$got" = "== Wi-Fi      FAIL   the Wi-Fi card took none of 3 scans" ] || fail "wifi_line dead: '$got'"
+grep -Eq '^SCANS=3 ' "$burnin" || fail "the factory reading must take 3 scans"
 got=$(wifi_line "$tmp_dir/missing.json")
 [[ "$got" == "== Wi-Fi      FAIL"* ]] || fail "wifi_line missing file: '$got'"
 

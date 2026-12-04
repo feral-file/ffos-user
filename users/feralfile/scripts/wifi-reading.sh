@@ -65,6 +65,8 @@ bss_table() {
   done
 }
 
+SCANS_TAKEN=0 # scan requests the card accepted (OK, or FAIL-BUSY: one is running)
+
 # scan_once <sample_index> -> TSV lines: sample bssid freq band dbm ssid
 #
 # Only access points this scan saw. wpa_supplicant keeps entries from earlier
@@ -72,9 +74,12 @@ bss_table() {
 # shows it arrived after the scan was requested. FAIL-BUSY means a scan is
 # already running; its results land after that point too.
 scan_once() {
-  local i=$1 t0 elapsed fresh bssid freq level ssid
+  local i=$1 t0 elapsed fresh bssid freq level ssid reply
   t0=$(date +%s)
-  wpa scan >/dev/null || true
+  # Whether the card took the request is counted apart from what the scan
+  # saw: with no access point in range it is the only sign the radio works.
+  reply=$(wpa scan 2>/dev/null || true)
+  case "$reply" in OK* | FAIL-BUSY*) SCANS_TAKEN=$((SCANS_TAKEN + 1)) ;; esac
   while :; do
     sleep 1
     elapsed=$(($(date +%s) - t0))
@@ -162,11 +167,11 @@ record() {
   path="$out_dir/wifi-$host-$label-$stamp.json"
   jq -n \
     --arg label "$label" --argjson serial "$serial" --arg host "$host" --arg mac "$mac" \
-    --arg iface "$IFACE" --argjson scans "$scans" --argjson link "$lk" \
+    --arg iface "$IFACE" --argjson scans "$scans" --argjson taken "$SCANS_TAKEN" --argjson link "$lk" \
     --rawfile summary "$SUMMARY" --rawfile samples "$SAMPLES" '
     def tsv: split("\n") | map(select(length > 0) | split("\t"));
     {label: $label, serial: $serial, recorded_at: (now | todate), hostname: $host, wifi_mac: $mac,
-     iface: $iface, scans: $scans, link: $link,
+     iface: $iface, scans: $scans, scans_taken: $taken, link: $link,
      summary: ($summary | tsv | map({band: .[0], freq: (.[1] | tonumber), ssid: .[2], bssid: .[3],
        n: (.[4] | tonumber), median_dbm: (.[5] | tonumber), min_dbm: (.[6] | tonumber), max_dbm: (.[7] | tonumber)})),
      samples: ($samples | tsv | map({sample: (.[0] | tonumber), bssid: .[1], freq: (.[2] | tonumber),
