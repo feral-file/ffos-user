@@ -218,7 +218,8 @@ expect "no PulseAudio" '^== Speakers +FAIL +no PulseAudio server answers' "$out"
 out=$(FF_TEST_SINK=alsa_output.hdmi-stereo FF_TEST_PACAT=broken check speakers) && fail "a failed playback counted as played"
 expect "failed playback" '^== Speakers +FAIL +the tone could not be played' "$out"
 
-# --- bluetooth: what a discovery heard, strongest first.
+# --- bluetooth: the verdict is the radio (adapter there, discovering); what it
+# heard is reported, strongest first, and never decides.
 
 adapter='"/org/bluez/hci0":{"org.bluez.Adapter1":{"Address":{"type":"s","data":"3C:3B:AD:00:00:01"},"Powered":{"type":"b","data":true}}}'
 printf '{"type":"a{oa{sa{sv}}}","data":[{"/org/bluez":{"org.bluez.AgentManager1":{}},%s}]}\n' "$adapter" > "$tmp_dir/bluez.adapter"
@@ -226,8 +227,11 @@ printf '{"type":"a{oa{sa{sv}}}","data":[{"/org/bluez":{"org.bluez.AgentManager1"
 dev() { # dev <path> <address> <props>
   printf '"%s":{"org.bluez.Device1":{"Address":{"type":"s","data":"%s"}%s}}' "$1" "$2" "$3"
 }
+# The adapter as a running discovery shows it.
+scanning=${adapter/'"Powered"'/'"Discovering":{"type":"b","data":true},"Powered"'}
+printf '{"type":"a{oa{sa{sv}}}","data":[{%s}]}\n' "$scanning" > "$tmp_dir/bluez.quiet"
 # Two heard now, one remembered from before (no RSSI), one on another adapter.
-printf '{"type":"a{oa{sa{sv}}}","data":[{%s,%s,%s,%s,%s}]}\n' "$adapter" \
+printf '{"type":"a{oa{sa{sv}}}","data":[{%s,%s,%s,%s,%s}]}\n' "$scanning" \
   "$(dev /org/bluez/hci0/dev_A AA:00:00:00:00:01 ',"RSSI":{"type":"n","data":-71}')" \
   "$(dev /org/bluez/hci0/dev_B AA:00:00:00:00:02 ',"RSSI":{"type":"n","data":-48},"Name":{"type":"s","data":"phone"}')" \
   "$(dev /org/bluez/hci0/dev_C AA:00:00:00:00:03 '')" \
@@ -266,11 +270,17 @@ expect "bluetooth without busctl" '^== Bluetooth +SKIP +busctl is not on this im
 bluez_stubs
 out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=heard check bluetooth) || fail "a discovery that heard devices did not pass:
 $out"
-expect "bluetooth pass" '^== Bluetooth +PASS +2 devices heard in 12 s, strongest -48 dBm \(top: -48 -71\) on 3C:3B:AD:00:00:01' "$out"
+expect "bluetooth pass" '^== Bluetooth +PASS +adapter 3C:3B:AD:00:00:01 works; 2 devices heard in 12 s, strongest -48 dBm \(top: -48 -71\)' "$out"
 [ "$(cat "$tmp_dir/discovery.log")" = "/org/bluez/hci0 12" ] || fail "the discovery ran on the wrong adapter or window"
 
-out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=adapter check bluetooth) && fail "a discovery that heard nothing passed"
-expect "nothing heard" '^== Bluetooth +FAIL +nothing heard in 12 s.*second antenna lead' "$out"
+# An empty room is not a faulty unit: the radio ran, so it passes, and says
+# what this run could not prove.
+out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=quiet check bluetooth) || fail "a working adapter in an empty room did not pass:
+$out"
+expect "nothing heard" '^== Bluetooth +PASS +adapter 3C:3B:AD:00:00:01 works \(discovery ran 12 s\); no device nearby, so the antenna lead is not proven' "$out"
+# The call returned but the adapter never discovered: the radio is the fault.
+out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=adapter check bluetooth) && fail "an adapter that was not discovering passed"
+expect "not discovering" '^== Bluetooth +FAIL +the adapter 3C:3B:AD:00:00:01 took the discovery but was not discovering' "$out"
 out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=refused check bluetooth) && fail "a refused discovery passed"
 expect "refused discovery" '^== Bluetooth +FAIL .*would not run a discovery \(StartDiscovery: errno 113\)' "$out"
 out=$(FF_TEST_BLUEZ=none FF_TEST_DISCOVERY=heard check bluetooth) && fail "a missing adapter passed"
