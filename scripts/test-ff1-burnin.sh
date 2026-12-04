@@ -487,7 +487,30 @@ assert.strictEqual(B.initialState({ boot_aging_done: true }).screen, 'menu');
 const qr0 = B.initialState(null);
 assert.strictEqual(B.step(qr0, key('a', true)), qr0, 'a held key is ignored on the QR');
 for (const k of ['a', ' ', 'Enter', 'Escape', 'ArrowUp', 'F5']) assert.strictEqual(B.step(qr0, key(k)).screen, 'boot-aging', `any key: ${k}`);
-// Boot aging: no key leaves it; only its own 600 s do.
+// The warm-up counts from the session's start: a QR left up for the ten
+// minutes goes straight to the menu, and boot aging plays only what is left.
+assert.strictEqual(B.bootAgingLeft(0), 600);
+assert.strictEqual(B.bootAgingLeft(250.5), 349.5);
+assert.strictEqual(B.bootAgingLeft(600), 0);
+assert.strictEqual(B.bootAgingLeft(9999), 0);
+for (const bad of [null, undefined, NaN, -5, '700']) assert.strictEqual(B.bootAgingLeft(bad), 600, `unknown session time: ${bad}`);
+assert.strictEqual(B.step(qr0, { ...key(' '), left: 12 }).screen, 'boot-aging');
+assert.deepStrictEqual(B.step(qr0, { ...key(' '), left: 0 }), { screen: 'menu', cursor: 1, busy: false });
+assert.strictEqual(B.step(qr0, { ...key(' ', true), left: 0 }), qr0, 'a held key is ignored on a warm QR too');
+// The skip word, typed in order, is the one way past the warm-up.
+const type = (...keys) => keys.reduce(B.typedAfter, '');
+assert.strictEqual(B.SKIP_WORD, 'skip');
+assert.ok(B.isSkip(type('s', 'k', 'i', 'p')) && B.isSkip(type('x', 'S', 'K', 'I', 'P')) && B.isSkip(type('s', 's', 'k', 'i', 'p')));
+for (const keys of [['s', 'k', 'i'], ['s', 'k', 'Enter', 'i', 'p'], ['s', 'k', 'Shift', 'i', 'p'], ['p', 'i', 'k', 's'], ['s', 'k', 'i', 'p', 'x'], []]) {
+  assert.ok(!B.isSkip(type(...keys)), `not the skip word: ${keys}`);
+}
+const skipped = { screen: 'menu', cursor: 1, busy: false };
+assert.deepStrictEqual(B.step(qr0, { type: 'skip' }), skipped);
+assert.deepStrictEqual(B.step(B.step(qr0, key(' ')), { type: 'skip' }), skipped);
+for (const st of [skipped, { screen: 'item-7', cursor: 7, busy: true }, { screen: 'item-9', cursor: 9, busy: false }, { screen: 'aging-summary', cursor: 9, busy: false }]) {
+  assert.strictEqual(B.step(st, { type: 'skip' }), st, `skip means nothing on ${st.screen}`);
+}
+// Boot aging: no key leaves it; only the end of the warm-up does.
 const ba = B.step(qr0, key(' '));
 for (const k of ['a', 'Enter', 'Escape', 'ArrowDown', 'q']) assert.strictEqual(B.step(ba, key(k)), ba, `no key skips boot aging: ${k}`);
 assert.strictEqual(B.step(ba, { type: 'checks-done' }), ba);
@@ -584,7 +607,11 @@ assert.strictEqual((indexHtml.match(/qrSvg\(/g) || []).length, 3, 'two QR codes 
 assert.ok(!('qrText' in B), 'the hardware result carries no QR text');
 // The page never reads a key itself: every key goes through B.step.
 assert.strictEqual((indexHtml.match(/e\.key/g) || []).length, 1, 'keys are read in one place');
-assert.ok(indexHtml.includes("dispatch({ type: 'key', key: e.key, repeat: e.repeat })"));
+assert.ok(indexHtml.includes("const ev = { type: 'key', key: e.key, repeat: e.repeat };"));
+// The warm-up is the session's time, not the time boot aging has played, and
+// the skip word is on no screen.
+assert.ok(indexHtml.includes('(warmupLeft() / FAST) * 1000') && indexHtml.includes('dispatch({ ...ev, left: warmupLeft() })'));
+assert.ok(indexHtml.includes("dispatch({ type: 'skip' })") && (indexHtml.match(/skip/gi) || []).length === 3, 'the skip word is on no card: only the .SKIP result class and the one line that reads it');
 NODE
 
 echo "test-ff1-burnin: ok"

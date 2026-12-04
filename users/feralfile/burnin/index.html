@@ -4,7 +4,7 @@
   by ff1-burnin.sh's loopback server at http://127.0.0.1:8180/burnin/. One
   boot entry opens it:
 
-    device QR  -> any key ->  boot aging, 10 min  ->  menu
+    device QR  -> any key ->  boot aging, until the unit has been on 10 min  ->  menu
     menu  -> Enter ->  item N  -> any key ->  menu, cursor on item N+1
 
   The states and their transitions are B.step in burnin.js (tested in node);
@@ -84,6 +84,15 @@ const stale = () => B.staleFor(fresh, mono());
 let upClock = null;
 const uptimeNow = () => B.uptimeAt(upClock, mono());
 const runningNow = () => B.running(status, uptimeNow());
+// Seconds of warm-up left (burnin.js bootAgingLeft). The session's own time,
+// so a Chromium restart does not start the ten minutes again; the page's own
+// time while no status has been read, and under ?fast=.
+const loaded = mono();
+const warmupLeft = () => {
+  const run = runningNow();
+  return B.bootAgingLeft(FAST > 1 || run === null ? (mono() - loaded) * FAST : run);
+};
+let typed = '';
 
 // --- the state and its one screen -------------------------------------------
 // state is B.step's; tok belongs to the screen showing now. Leaving a screen
@@ -121,7 +130,10 @@ function dispatch(ev) {
 function onKey(e) {
   e.preventDefault();
   e.stopImmediatePropagation();
-  dispatch({ type: 'key', key: e.key, repeat: e.repeat });
+  const ev = { type: 'key', key: e.key, repeat: e.repeat };
+  if (!ev.repeat) typed = B.typedAfter(typed, ev.key);
+  if (B.isSkip(typed)) { typed = ''; dispatch({ type: 'skip' }); return; }
+  dispatch({ ...ev, left: warmupLeft() });
 }
 addEventListener('keydown', onKey);
 frame.addEventListener('load', () => {
@@ -164,7 +176,7 @@ function enter() {
   report();
   const s = state.screen, n = B.itemOf(s);
   if (s === 'boot-aging') {
-    const id = setTimeout(() => { if (!t.cancelled) dispatch({ type: 'aged' }); }, (B.BOOT_AGING_SECONDS / FAST) * 1000);
+    const id = setTimeout(() => { if (!t.cancelled) dispatch({ type: 'aged' }); }, (warmupLeft() / FAST) * 1000);
     t.cleanups.push(() => clearTimeout(id));
     aging(t);
   } else if (n === B.AGING_ITEM) {
@@ -248,8 +260,8 @@ function qrCard() {
       <div class="big">${esc(id)}</div>
       ${B.DEVICE_ID_RE.test(id) ? '' : `<div class="warn">This ID is not of the form FF1-XXXXXXXX: the factory app will refuse it. Reinstall the unit.
         此 ID 不符合 FF1-XXXXXXXX 格式，出厂检验 App 会拒绝。请重新安装系统。</div>`}
-      <div>Scan this code with the factory app, then press any key: 10 minutes of aging, then the test menu.</div>
-      <div class="zh">用出厂检验 App 扫描此码，然后按任意键：老化 10 分钟后进入测试菜单。</div>
+      <div>Scan this code with the factory app, then press any key. The test menu opens once the unit has been on for 10 minutes; aging plays until then.</div>
+      <div class="zh">用出厂检验 App 扫描此码，然后按任意键。开机满 10 分钟后进入测试菜单，之前播放老化画面。</div>
     </div><div id="qr">${qrSvg(B.idPayload(id))}</div></div>`;
 }
 
