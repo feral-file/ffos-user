@@ -50,6 +50,12 @@ UPTIME="${FF_UPTIME:-/proc/uptime}"
 MOUNT=/mnt/ff1-burnin
 BURNIN_PORT=8180     # loopback only; nothing else listens on this boot
 SCANS=3              # Wi-Fi scans in the reading: enough for a median, and 10 took over a minute
+# The weakest strongest-access-point a band may read and pass. At Senda on
+# 2026-12-04 a unit with its antenna shut in the aluminum box read -72 dBm on
+# both bands and could not hold a link; the same unit with the antenna outside
+# read -36 to -56. Provisional until the station has its own access point at
+# a fixed distance; set it then from known-good units, less a margin.
+WIFI_FLOOR_DBM=-65
 SAMPLE_SECONDS=5
 KEEP_SESSIONS=20     # older session folders in LOG_ROOT are removed
 # The screens whose time counts as aging: boot aging and menu item 9. The
@@ -131,16 +137,23 @@ checks_json() {
 }
 
 # wifi_line <reading.json>: one result line from a wifi-reading.sh record, per
-# band the access points seen and the strongest median. No access point at
-# all is a FAIL: seeing one is the only proof of the antenna leads, so the
-# test station must keep a Wi-Fi hotspot in range. The line tells a card that
-# would not scan from a room with nothing in it.
+# band the access points seen and the strongest median. Each band has to hear
+# one access point at WIFI_FLOOR_DBM or stronger: a unit whose antenna is
+# shut in the metal box, or is the wrong part, still hears the station's
+# hotspot, only 20 dB down, and passed on "something was seen". So the test
+# station keeps a dual-band access point close by. No access point at all
+# tells a card that would not scan from a room with nothing in it.
 wifi_line() {
-  jq -r '
-    (.summary | group_by(.band) | map("\(.[0].band): \(length) APs, best \(map(.median_dbm) | max | floor) dBm") | join("; ")) as $bands
-    | if (.summary | length) > 0 then "== Wi-Fi      PASS   \($bands)"
-      elif (.scans_taken // 0) > 0 then "== Wi-Fi      FAIL   no access point seen in \(.scans) scans: station needs a Wi-Fi hotspot in range, else check the antenna leads"
-      else "== Wi-Fi      FAIL   the Wi-Fi card took none of \(.scans) scans" end' "$1" 2>/dev/null || echo "== Wi-Fi      FAIL   the reading could not be read"
+  jq -r --argjson floor "$WIFI_FLOOR_DBM" '
+    . as $r
+    | ($r.summary | group_by(.band) | map("\(.[0].band): \(length) APs, best \(map(.median_dbm) | max | floor) dBm") | join("; ")) as $bands
+    | [("2.4GHz", "5GHz") as $b
+        | ([$r.summary[] | select(.band == $b) | .median_dbm] | max) as $m
+        | if $m == null then "\($b) heard nothing" elif $m < $floor then "\($b) best \($m | floor) dBm" else empty end] as $weak
+    | if ($r.summary | length) > 0 and ($weak | length) == 0 then "== Wi-Fi      PASS   \($bands)"
+      elif ($r.summary | length) > 0 then "== Wi-Fi      FAIL   too weak, each band needs \($floor) dBm or stronger: \($weak | join(", ")). Check the antenna and where it sits (\($bands))"
+      elif ($r.scans_taken // 0) > 0 then "== Wi-Fi      FAIL   no access point seen in \($r.scans) scans: station needs a Wi-Fi hotspot in range, else check the antenna leads"
+      else "== Wi-Fi      FAIL   the Wi-Fi card took none of \($r.scans) scans" end' "$1" 2>/dev/null || echo "== Wi-Fi      FAIL   the reading could not be read"
 }
 
 # temps -> "cpu gpu nvme" in whole °C, "null" for a sensor that is not there.
