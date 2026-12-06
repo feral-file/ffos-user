@@ -22,7 +22,11 @@ async function limits() {
         return {texture: gl.getParameter(gl.MAX_TEXTURE_SIZE), renderbuffer: gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
                 cube: gl.getParameter(gl.MAX_CUBE_MAP_TEXTURE_SIZE), viewport: Array.from(gl.getParameter(gl.MAX_VIEWPORT_DIMS)),
                 units: gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS), version: gl.getParameter(gl.VERSION),
-                name: gl.getParameter.name, arity: gl.getParameter.length};
+                name: gl.getParameter.name, arity: gl.getParameter.length,
+                // Every spelling the browser converts to the same GLenum.
+                spellings: [String(gl.MAX_TEXTURE_SIZE), new Number(gl.MAX_TEXTURE_SIZE), gl.MAX_TEXTURE_SIZE + 2 ** 32,
+                            {valueOf: () => gl.MAX_TEXTURE_SIZE}].map(pname => gl.getParameter(pname)),
+                noArgument: (() => { try { gl.getParameter(); return 'returned'; } catch (error) { return error.name; } })()};
       };
       return {webgl: read('webgl'), webgl2: read('webgl2')};
     })()`,
@@ -48,7 +52,9 @@ try {
       for (const limit of ['texture', 'renderbuffer', 'cube'])
         assert.equal(seen[kind][limit], Math.min(real[kind][limit], ceiling), `${kind} ${limit}`);
       // Everything the script does not name reads as the GPU reports it.
-      for (const untouched of ['viewport', 'units', 'version', 'name', 'arity'])
+      for (const spelled of seen[kind].spellings)
+        assert.equal(spelled, Math.min(real[kind].texture, ceiling), `${kind} texture by another spelling`);
+      for (const untouched of ['viewport', 'units', 'version', 'name', 'arity', 'noArgument'])
         assert.deepEqual(seen[kind][untouched], real[kind][untouched], `${kind} ${untouched}`);
     }
   };

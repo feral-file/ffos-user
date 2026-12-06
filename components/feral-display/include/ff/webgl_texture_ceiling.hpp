@@ -19,8 +19,11 @@ inline constexpr char webgl_texture_ceiling[] = R"JS((() => {
     const real = proto.getParameter;
     const {getParameter} = {
       getParameter(pname) {
-        const value = real.call(this, pname);
-        return limited.has(pname) && typeof value === 'number' ? Math.min(value, ceiling) : value;
+        const value = real.apply(this, arguments);
+        // The browser converts its argument to a GLenum first, so "3379" and
+        // a boxed number name the same limit. A number came back, so that
+        // conversion succeeded; repeat it for the lookup.
+        return typeof value === 'number' && limited.has(pname >>> 0) ? Math.min(value, ceiling) : value;
       },
     };
     Object.defineProperty(proto, 'getParameter',
