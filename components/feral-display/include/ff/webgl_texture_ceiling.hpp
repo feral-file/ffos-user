@@ -13,6 +13,9 @@ inline constexpr char webgl_texture_ceiling[] = R"JS((() => {
   const ceiling = 8192;
   // MAX_TEXTURE_SIZE, MAX_RENDERBUFFER_SIZE, MAX_CUBE_MAP_TEXTURE_SIZE
   const limited = new Set([0x0D33, 0x84E8, 0x851C]);
+  // Held now: a work may replace Function.prototype.call or Set.prototype.has.
+  const apply = Reflect.apply;
+  const has = Set.prototype.has;
   for (const name of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
     const proto = globalThis[name] && globalThis[name].prototype;
     if (!proto) continue;
@@ -20,14 +23,14 @@ inline constexpr char webgl_texture_ceiling[] = R"JS((() => {
     const {getParameter} = {
       getParameter(pname) {
         // No argument: the browser's own error.
-        if (arguments.length === 0) return real.call(this);
+        if (arguments.length === 0) return apply(real, this, []);
         // The browser converts its argument to a GLenum, so "3379" and a
         // boxed number name the same limit. Convert once, here, and hand the
         // browser the result: an object whose valueOf changes between calls
         // must not be asked twice.
         const name = pname >>> 0;
-        const value = real.call(this, name);
-        return typeof value === 'number' && limited.has(name) ? Math.min(value, ceiling) : value;
+        const value = apply(real, this, [name]);
+        return typeof value === 'number' && value > ceiling && apply(has, limited, [name]) ? ceiling : value;
       },
     };
     Object.defineProperty(proto, 'getParameter',

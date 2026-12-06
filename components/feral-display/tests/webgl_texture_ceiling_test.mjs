@@ -30,7 +30,13 @@ async function limits() {
                 wrongReceiver: (() => { try { gl.getParameter.call({}, gl.MAX_TEXTURE_SIZE); return 'returned'; } catch (error) { return error.name; } })(),
                 // An argument that converts differently each time is converted once.
                 once: (() => { let asked = 0; const value = gl.getParameter({valueOf() { if (asked++) throw new Error('asked twice'); return gl.MAX_TEXTURE_SIZE; }}); return value; })(),
-                otherFirst: (() => { let asked = 0; return gl.getParameter({valueOf: () => asked++ ? gl.MAX_TEXTURE_SIZE : gl.MAX_TEXTURE_IMAGE_UNITS}); })()};
+                otherFirst: (() => { let asked = 0; return gl.getParameter({valueOf: () => asked++ ? gl.MAX_TEXTURE_SIZE : gl.MAX_TEXTURE_IMAGE_UNITS}); })(),
+                // A lost context answers null, and null must stay null.
+                lost: (() => { const dead = document.createElement('canvas').getContext(kind); dead.getExtension('WEBGL_lose_context').loseContext(); return dead.getParameter(dead.MAX_TEXTURE_SIZE); })(),
+                // The work replaces the builtins the wrapper could have leaned on.
+                tampered: (() => { const saved = [Function.prototype.call, Set.prototype.has, Math.min];
+                  Function.prototype.call = () => { throw new Error('call'); }; Set.prototype.has = () => false; Math.min = () => -1;
+                  try { return gl.getParameter(gl.MAX_TEXTURE_SIZE); } finally { [Function.prototype.call, Set.prototype.has, Math.min] = saved; } })()};
       };
       return {webgl: read('webgl'), webgl2: read('webgl2')};
     })()`,
@@ -60,6 +66,8 @@ try {
         assert.equal(spelled, Math.min(real[kind].texture, ceiling), `${kind} texture by another spelling`);
       assert.equal(seen[kind].once, Math.min(real[kind].texture, ceiling), `${kind} texture by a one-shot object`);
       assert.equal(seen[kind].otherFirst, real[kind].units, `${kind} a query that names another limit first`);
+      assert.equal(seen[kind].lost, null, `${kind} on a lost context`);
+      assert.equal(seen[kind].tampered, Math.min(real[kind].texture, ceiling), `${kind} texture after the work replaced builtins`);
       for (const untouched of ['viewport', 'units', 'version', 'name', 'arity', 'noArgument', 'wrongReceiver'])
         assert.deepEqual(seen[kind][untouched], real[kind][untouched], `${kind} ${untouched}`);
     }
