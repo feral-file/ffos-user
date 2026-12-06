@@ -26,7 +26,11 @@ async function limits() {
                 // Every spelling the browser converts to the same GLenum.
                 spellings: [String(gl.MAX_TEXTURE_SIZE), new Number(gl.MAX_TEXTURE_SIZE), gl.MAX_TEXTURE_SIZE + 2 ** 32,
                             {valueOf: () => gl.MAX_TEXTURE_SIZE}].map(pname => gl.getParameter(pname)),
-                noArgument: (() => { try { gl.getParameter(); return 'returned'; } catch (error) { return error.name; } })()};
+                noArgument: (() => { try { gl.getParameter(); return 'returned'; } catch (error) { return error.name; } })(),
+                wrongReceiver: (() => { try { gl.getParameter.call({}, gl.MAX_TEXTURE_SIZE); return 'returned'; } catch (error) { return error.name; } })(),
+                // An argument that converts differently each time is converted once.
+                once: (() => { let asked = 0; const value = gl.getParameter({valueOf() { if (asked++) throw new Error('asked twice'); return gl.MAX_TEXTURE_SIZE; }}); return value; })(),
+                otherFirst: (() => { let asked = 0; return gl.getParameter({valueOf: () => asked++ ? gl.MAX_TEXTURE_SIZE : gl.MAX_TEXTURE_IMAGE_UNITS}); })()};
       };
       return {webgl: read('webgl'), webgl2: read('webgl2')};
     })()`,
@@ -54,7 +58,9 @@ try {
       // Everything the script does not name reads as the GPU reports it.
       for (const spelled of seen[kind].spellings)
         assert.equal(spelled, Math.min(real[kind].texture, ceiling), `${kind} texture by another spelling`);
-      for (const untouched of ['viewport', 'units', 'version', 'name', 'arity', 'noArgument'])
+      assert.equal(seen[kind].once, Math.min(real[kind].texture, ceiling), `${kind} texture by a one-shot object`);
+      assert.equal(seen[kind].otherFirst, real[kind].units, `${kind} a query that names another limit first`);
+      for (const untouched of ['viewport', 'units', 'version', 'name', 'arity', 'noArgument', 'wrongReceiver'])
         assert.deepEqual(seen[kind][untouched], real[kind][untouched], `${kind} ${untouched}`);
     }
   };
