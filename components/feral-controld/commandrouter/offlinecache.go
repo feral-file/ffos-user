@@ -681,6 +681,29 @@ type offlineDownload struct {
 	items []dp1playlist.PlaylistItem
 }
 
+// downloadQueue flattens an ordered plan into the download priority: first one
+// work for every position (an item, or a series' representative), then the
+// remaining editions, both in plan order. The queue is cut at a ceiling, and
+// without this one large series would take the whole budget and leave a later
+// day, or a second series of the same day, with nothing to play offline.
+//
+// Every edition is queued whatever the series playback mode, which only decides
+// what is displayed (docs/api-design.md).
+func downloadQueue(ordered dp1.CastPlan) []dp1playlist.PlaylistItem {
+	queue := make([]dp1playlist.PlaylistItem, 0, len(ordered.Segments))
+	var rest []dp1playlist.PlaylistItem
+	for _, seg := range ordered.Segments {
+		// Full leads each series with its representative.
+		items := dp1.CastPlan{Segments: []dp1.CastSegment{seg}}.Full()
+		if len(items) == 0 {
+			continue
+		}
+		queue = append(queue, items[0])
+		rest = append(rest, items[1:]...)
+	}
+	return append(queue, rest...)
+}
+
 // resolveOfflineCachePlaylist resolves a download request. Unlike a display it
 // reaches past the due items: upcoming days (and, for a single-item download,
 // past ones, so any listed source can be named) are expanded too, so the
@@ -752,9 +775,7 @@ func (h *handler) resolveOfflineCachePlaylist(ctx context.Context, args map[stri
 			resolved.editions[playlist.Items[i].ID] = seg.Group.Answer
 		}
 	}
-	// Full: every edition, whatever the series playback mode, which only
-	// decides what is displayed (docs/api-design.md).
-	resolved.items = ordered.Full()
+	resolved.items = downloadQueue(ordered)
 	return resolved, nil
 }
 

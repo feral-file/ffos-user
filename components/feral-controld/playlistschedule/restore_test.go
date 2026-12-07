@@ -85,6 +85,8 @@ func TestInlineScheduleSourceSurvivesRestart(t *testing.T) {
 
 	first := playlistschedule.NewWithStore(context.Background(), hostOwnedPlayer{}, wrapper.NewClock(), nil, store, zap.NewNop())
 	first.SetRefreshSource("daily", playlistschedule.Source{StaticDocument: doc, ContentContext: "curated"})
+	// A refresh pass commits after every accepted send.
+	first.Commit()
 	first.Stop()
 
 	second := playlistschedule.NewWithStore(context.Background(), hostOwnedPlayer{}, wrapper.NewClock(), nil, store, zap.NewNop())

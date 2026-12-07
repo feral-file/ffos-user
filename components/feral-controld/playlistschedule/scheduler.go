@@ -751,7 +751,10 @@ func (s *scheduler) restorePersisted() {
 }
 
 func (s *scheduler) persistLocked() {
-	if s.store == nil {
+	// Under a host-owned schedule there is no cache here to persist, and the
+	// store belongs to SetRefreshSource alone: a Commit after a refresh must
+	// not wipe the inline document it keeps.
+	if s.store == nil || s.hostOwnsSchedule() {
 		return
 	}
 	var err error
