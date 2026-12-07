@@ -24,6 +24,14 @@
 <style>
   html, body { margin: 0; height: 100%; background: #000; color: #fff; overflow: hidden;
     font-family: "Noto Sans", "Noto Sans CJK SC", sans-serif; cursor: none; }
+  /* The pointer never shows during a test, mouse or no mouse (owner,
+     2026-12-07). cursor: none alone stops at an iframe: the display-check
+     slides and the WebGL works set their own. This clear layer over
+     everything takes every pointer event, so the page under it, iframes
+     included, never sees the pointer, and nothing on the line is clicked by
+     accident either; the test is driven by keys only. ff1-burnin.sh hides
+     cage's own pointer, before the page is up. */
+  #shield { position: fixed; inset: 0; z-index: 2147483647; cursor: none; background: transparent; }
   #frame, #pattern { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: #000; }
   video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
   .hidden { display: none !important; }
@@ -64,6 +72,7 @@
 <video id="video" class="hidden" muted loop playsinline></video>
 <div id="dot" class="hidden"><i></i><span></span></div>
 <div id="card" class="wait"></div>
+<div id="shield"></div>
 <script src="qrcode.js"></script>
 <script src="burnin.js"></script>
 <script>
@@ -323,8 +332,8 @@ function hardwareCard() {
     return showCard(header('Hardware test: running', '硬件测试：进行中') + `
       <div>Brightness, speakers (listen: a low tone LEFT, then a high tone RIGHT, then 20 s of music with no buzz or rattle), Bluetooth, Wi-Fi. Keys do nothing until it ends.</div>
       <div class="zh">亮度、扬声器（请听：先左边低音，再右边高音，然后 20 秒音乐，不能有杂音或震动声）、蓝牙、Wi-Fi。结束前按键无效。</div>
-      <div>The station must have a Bluetooth device and a Wi-Fi hotspot in range: detecting them is what proves the antennas. Without them Bluetooth and Wi-Fi fail.</div>
-      <div class="zh">测试工位必须有可被搜到的蓝牙设备和 Wi-Fi 热点：搜到它们才能证明天线可靠。没有时蓝牙和 Wi-Fi 会判为失败。</div>` + table, 'wait');
+      <div>The unit must sit at the station's marked position, under its access point FF-QC (on, both bands), with a Bluetooth device within 3 m: how strongly they are heard is what proves the antennas. Anywhere else, or with another hotspot, Wi-Fi and Bluetooth fail.</div>
+      <div class="zh">机器必须放在测试工位的标记位置，在 FF-QC 接入点（已开启、双频）正下方，3 米内要有蓝牙设备：收到的信号强度才能证明天线可靠。放在其他位置或用别的热点，Wi-Fi 和蓝牙会判为失败。</div>` + table, 'wait');
   }
   const bad = checks.some(c => c.status === 'FAIL');
   return showCard(header('Hardware test: result', '硬件测试：结果') + table + `
