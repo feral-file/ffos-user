@@ -52,16 +52,17 @@ BURNIN_PORT=8180     # loopback only; nothing else listens on this boot
 SCANS=3              # Wi-Fi scans in the reading: enough for a median, and 10 took over a minute
 # The Wi-Fi bar: on each band the test station's own access point has to be
 # heard at that band's floor or stronger. The station keeps one dual-band
-# access point named WIFI_STATION_SSID about 3 m from the unit under test, in
-# the same room. The floors are what an FF1 reads at that station, less 10 dB
+# access point named WIFI_STATION_SSID on the ceiling above the assembly line,
+# and the unit is tested at the marked position under it: 14 dB is lost by
+# the far end of the line. The floors are what an FF1 reads at that station, less 10 dB
 # (a reading wanders that much between scans): the art panel has to hear what
 # an FF1 hears. At Senda on 2026-12-04 a panel with its antenna shut in the
 # aluminum rear box read -72 dBm on both bands, 24 dB under the FF1 beside
-# it, and passed on "an access point was seen". The numbers here are from
-# that room and are set again when the station is built.
+# it, and passed on "an access point was seen". At the marked position an FF1
+# read -26 dBm on both bands (Senda, 2026-12-07).
 WIFI_STATION_SSID="FF-QC"
-WIFI_FLOOR_24_DBM=-50
-WIFI_FLOOR_5_DBM=-56
+WIFI_FLOOR_24_DBM=-36
+WIFI_FLOOR_5_DBM=-36
 SAMPLE_SECONDS=5
 KEEP_SESSIONS=20     # older session folders in LOG_ROOT are removed
 # The screens whose time counts as aging: boot aging and menu item 9. The
