@@ -2,6 +2,7 @@ package refresher
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -831,7 +832,19 @@ func (r *refresher) processPlayingPlaylist(forceCast bool) (err error) {
 		}
 	case schedulerSource.DynamicPlaylist != nil:
 		kind = "dynamic playlist"
-		playlist, err = r.dp1.ProcessDynamicPlaylist(r.context, *schedulerSource.DynamicPlaylist, false)
+		var hydrated *dp1.Playlist
+		if hydrated, err = r.dp1.HydrateDynamicPlaylist(r.context, *schedulerSource.DynamicPlaylist); err == nil {
+			playlist = r.resolveSeries(hydrated, nil, r.currentlyDisplayedItems(playerStatus),
+				r.contentDisplayFilter(schedulerSource.ContentContext, contextUnknown || legacySchedulerSource))
+		}
+	case len(schedulerSource.StaticDocument) > 0:
+		kind = "inline playlist"
+		var decoded dp1.Playlist
+		if err = r.json.Unmarshal(schedulerSource.StaticDocument, &decoded); err == nil {
+			decoded.Verification = schedulerSource.Verdict
+			playlist = r.resolveSeries(&decoded, schedulerSource.StaticDocument, r.currentlyDisplayedItems(playerStatus),
+				r.contentDisplayFilter(schedulerSource.ContentContext, contextUnknown))
+		}
 	}
 	if err != nil {
 		// The source cannot be re-resolved, so this pass will neither project
@@ -1673,46 +1686,6 @@ func (r *refresher) resyncKioskReplayScopeToCurrentDisplay() {
 	}
 }
 
-// fromOfflineCacheSegments converts offlinecache's own SeriesSegment mirror
-// type back into dp1.CastSegment, for loadCachedPlaylistForURL below to
-// build a dp1.CastPlan and call its existing Narrow(deviceMode). Duplicated
-// from commandrouter's identical helper (offlinecache.go's
-// toOfflineCacheSegments/fromOfflineCacheSegments) rather than shared, for
-// the same reason this package already carries its own
-// loadCachedPlaylistForURL/resolveDisplayedPlaylist copies — see
-// AGENTS.md's service-boundary guidance. Keep the two in sync.
-func fromOfflineCacheSegments(segments []offlinecache.SeriesSegment) []dp1.CastSegment {
-	out := make([]dp1.CastSegment, 0, len(segments))
-	for _, seg := range segments {
-		if seg.Item != nil {
-			item := *seg.Item
-			out = append(out, dp1.CastSegment{Item: &item})
-			continue
-		}
-		group := seg.Group
-		var documentMode *dp1.SeriesPlaybackMode
-		if group.DocumentMode != nil {
-			mode := dp1.SeriesPlaybackMode(*group.DocumentMode)
-			documentMode = &mode
-		}
-		out = append(out, dp1.CastSegment{
-			Group: &dp1.ResolvedSeriesGroup{
-				Key: dp1.SeriesGroupKey{
-					Chain:    group.Key.Chain,
-					Address:  group.Key.Address,
-					SeriesID: dp1playlist.SeriesID(group.Key.SeriesID),
-				},
-				DocumentMode:   documentMode,
-				Representative: group.Representative,
-				Editions:       group.Editions,
-				Resolved:       group.Resolved,
-				ArtworkModel:   dp1.SeriesArtworkModel(group.ArtworkModel),
-			},
-		})
-	}
-	return out
-}
-
 // narrowedPlaylistFromURL fetches url and narrows any seriesRegistry item it
 // carries by the device's current series-playback override — the same
 // dp1.CastPlan.Narrow logic a live display already applies — instead of the
@@ -1721,11 +1694,6 @@ func fromOfflineCacheSegments(segments []offlinecache.SeriesSegment) []dp1.CastS
 // resync on this LIVE-reachable path was re-expanding a series back to full
 // after an earlier display had narrowed it, and resolveDisplayedPlaylist's own
 // replay-scope resolve had the identical gap).
-//
-// Deliberately NOT ProcessPlaylistURLForCast: that variant caps at
-// CAST_PLAYLIST_ITEMS_LIMIT, which this resync path must not newly start
-// truncating — it resyncs whatever is already playing, however large, the
-// same uncapped contract ProcessPlaylistURL always had.
 //
 // currentlyDisplayed is narrowStable's seed source — see that method's doc.
 // May be nil (no player status in hand at this call site); narrowStable
@@ -1741,13 +1709,26 @@ func (r *refresher) narrowedPlaylistFromURL(url string, currentlyDisplayed func(
 		return nil, err
 	}
 	if playlist.HasDynamicContent() {
-		return r.dp1.ProcessDynamicPlaylist(r.context, *playlist, false)
+		if playlist, err = r.dp1.HydrateDynamicPlaylist(r.context, *playlist); err != nil {
+			return nil, err
+		}
+		rawPlaylist = nil
 	}
+	return r.resolveSeries(playlist, rawPlaylist, currentlyDisplayed, displayFilter), nil
+}
+
+// resolveSeries is the one resolve every refresh source goes through, and the
+// same one a display uses: due items selected from the unexpanded playlist,
+// their series expanded, the playback mode applied, then the cast item cap
+// (feral-file/ffos-user#558). This is also how a host-run cutover gets the new
+// day's editions: the host switches to the unexpanded items, and the pass that
+// switch triggers expands them.
+func (r *refresher) resolveSeries(playlist *dp1.Playlist, rawPlaylist json.RawMessage, currentlyDisplayed func() []dp1playlist.PlaylistItem, displayFilter func(dp1playlist.PlaylistItem) bool) *dp1.Playlist {
 	deviceMode := r.currentSeriesPlaybackMode()
-	plan := r.dp1.ResolveSeriesCastPlan(r.context, *playlist, rawPlaylist, deviceMode, 0)
+	plan := r.dp1.ResolveSeriesCastPlan(r.context, *playlist, rawPlaylist, deviceMode, dp1.CAST_PLAYLIST_ITEMS_LIMIT)
 	narrowed := *playlist
 	narrowed.Items = r.narrowStable(plan, deviceMode, currentlyDisplayed, displayFilter)
-	return &narrowed, nil
+	return &narrowed
 }
 
 // narrowStable is dp1.CastPlan.Narrow with one difference: a group currently
@@ -1881,10 +1862,16 @@ func (r *refresher) narrowStable(plan dp1.CastPlan, device *dp1.SeriesPlaybackMo
 	// growing this map for the life of the process (run-reviewer, round 1
 	// on this fix, 2026-11-12).
 	seen := make(map[dp1.SeriesGroupKey]struct{}, len(plan.Segments))
+	// parts keeps each segment's own contribution, for plan.Assemble to apply
+	// the cast item cap exactly as Narrow does.
+	parts := make([][]dp1playlist.PlaylistItem, len(plan.Segments))
 	for i, seg := range plan.Segments {
+		start := len(items)
+		keep := func() { parts[i] = items[start:len(items):len(items)] }
 		if seg.Item != nil {
 			items = append(items, *seg.Item)
 			active = append(active, scheduleActive[i])
+			keep()
 			continue
 		}
 		group := seg.Group
@@ -1905,6 +1892,7 @@ func (r *refresher) narrowStable(plan dp1.CastPlan, device *dp1.SeriesPlaybackMo
 			for range narrowedNonRandom {
 				active = append(active, scheduleActive[i])
 			}
+			keep()
 			continue
 		}
 		// Check what the player actually shows BEFORE any remembered pick:
@@ -1990,6 +1978,7 @@ func (r *refresher) narrowStable(plan dp1.CastPlan, device *dp1.SeriesPlaybackMo
 				r.randomSeriesPicks[group.Key] = randomSeriesPick{mode: mode, artworkModel: group.ArtworkModel, source: seeded.Source, acceptedSeq: pick.acceptedSeq}
 				items = append(items, seeded)
 				active = append(active, scheduleActive[i])
+				keep()
 				continue
 			}
 		}
@@ -2002,6 +1991,7 @@ func (r *refresher) narrowStable(plan dp1.CastPlan, device *dp1.SeriesPlaybackMo
 			if fresh, found := editionBySource(group.Editions, pick.source); found {
 				items = append(items, fresh)
 				active = append(active, scheduleActive[i])
+				keep()
 				continue
 			}
 			// The picked source is gone from this tick's editions — the
@@ -2029,13 +2019,14 @@ func (r *refresher) narrowStable(plan dp1.CastPlan, device *dp1.SeriesPlaybackMo
 		for range narrowed {
 			active = append(active, scheduleActive[i])
 		}
+		keep()
 	}
 	for key := range r.randomSeriesPicks {
 		if _, ok := seen[key]; !ok {
 			delete(r.randomSeriesPicks, key)
 		}
 	}
-	return items
+	return plan.Assemble(parts)
 }
 
 // editionBySource returns the item in editions whose Source exactly
@@ -2267,7 +2258,7 @@ func (r *refresher) loadCachedPlaylistForURL(url string, currentlyDisplayed func
 	if r.offlineCache == nil {
 		return nil, fmt.Errorf("offline cache: disabled, no cached fallback for %s", url)
 	}
-	raw, segments, err := r.offlineCache.CachedPlaylistForURL(url)
+	raw, err := r.offlineCache.CachedPlaylistForURL(url)
 	if err != nil {
 		return nil, fmt.Errorf("offline cache: no cached playlist for %s: %w", url, err)
 	}
@@ -2281,12 +2272,7 @@ func (r *refresher) loadCachedPlaylistForURL(url string, currentlyDisplayed func
 	if err := r.json.Unmarshal(raw, &playlist); err != nil {
 		return nil, fmt.Errorf("offline cache: parse cached playlist for %s: %w", url, err)
 	}
-	if len(segments) > 0 {
-		plan := dp1.CastPlan{Segments: fromOfflineCacheSegments(segments)}
-		deviceMode := r.currentSeriesPlaybackMode()
-		playlist.Items = r.narrowStable(plan, deviceMode, currentlyDisplayed, displayFilter)
-	}
-	return playlist, nil
+	return r.resolveSeries(playlist, raw, currentlyDisplayed, displayFilter), nil
 }
 
 // sendPlayerCommand dispatches resolved refresh intent through the native adapter.

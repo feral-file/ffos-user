@@ -314,7 +314,9 @@ func NewWithStore(
 		logger: logger,
 		store:  store,
 	}
-	if !s.hostOwnsSchedule() {
+	if s.hostOwnsSchedule() {
+		s.restoreStaticRefreshSource()
+	} else {
 		s.restorePersisted()
 	}
 	return s
@@ -1011,6 +1013,50 @@ func (s *scheduler) SetRefreshSource(playlistID string, source Source) {
 	defer s.mu.Unlock()
 	s.refreshSourceID = playlistID
 	s.refreshSource = snapshotSource(source)
+	// Under a host-owned schedule the store holds the one source nothing else
+	// can rebuild after a restart: an inline cast's unexpanded document. A
+	// URL or dynamic cast is recovered from player status.
+	if s.store == nil || !s.hostOwnsSchedule() {
+		return
+	}
+	var err error
+	if len(source.StaticDocument) > 0 {
+		err = s.store.Save(snapshotSource(source))
+	} else {
+		err = s.store.Clear()
+	}
+	if err != nil {
+		s.logger.Warn("Failed to persist the inline schedule source", zap.Error(err))
+	}
+}
+
+// restoreStaticRefreshSource reloads what SetRefreshSource persisted, so an
+// inline scheduled series cast still expands its later days after a restart.
+func (s *scheduler) restoreStaticRefreshSource() {
+	if s.store == nil {
+		return
+	}
+	source, err := s.store.Load()
+	if err != nil {
+		s.logger.Warn("Failed to load the persisted inline schedule source", zap.Error(err))
+		return
+	}
+	if source == nil || len(source.StaticDocument) == 0 {
+		return
+	}
+	// Written possibly by a build that did not check it; this device would
+	// play it again.
+	if err := dp1.CheckInlineCast(s.logger, "persisted inline schedule source", source.StaticDocument); err != nil {
+		s.logger.Warn("Dropping the persisted inline schedule source", zap.Error(err))
+		return
+	}
+	var playlist dp1.Playlist
+	if err := json.Unmarshal(source.StaticDocument, &playlist); err != nil {
+		s.logger.Warn("Dropping the persisted inline schedule source", zap.Error(err))
+		return
+	}
+	s.refreshSourceID = playlist.ID
+	s.refreshSource = snapshotSource(*source)
 }
 
 func (s *scheduler) RefreshSource(playlistID string) Source {

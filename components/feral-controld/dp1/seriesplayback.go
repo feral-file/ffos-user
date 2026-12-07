@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math/rand/v2"
 	"reflect"
+	"slices"
 
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 	"go.uber.org/zap"
@@ -246,6 +247,9 @@ type ResolvedSeriesGroup struct {
 	// to read it from. NarrowEditions treats empty the same as an
 	// unrecognized value: see SeriesArtworkModel.hasDistinctEditions.
 	ArtworkModel SeriesArtworkModel
+	// Answer is the catalog's raw editions answer behind this group, nil when
+	// there is none. The offline-cache download stores it as it is.
+	Answer json.RawMessage
 }
 
 // CastSegment is one position in a playlist as resolveSeriesCastPlan walked
@@ -254,6 +258,9 @@ type ResolvedSeriesGroup struct {
 type CastSegment struct {
 	Item  *dp1playlist.PlaylistItem
 	Group *ResolvedSeriesGroup
+	// Deferred marks an item that is not on screen yet (or any more), carried
+	// as published: unexpanded, and outside the cast item cap.
+	Deferred bool
 }
 
 // CastPlan is what one display request resolved, in playlist order. Narrow rebuilds the
@@ -308,20 +315,46 @@ func (p CastPlan) HasSeriesGroups() bool {
 // doc — so each flatten independently caps at the same result length a
 // direct expansion would, whichever mode it narrows to.
 func (p CastPlan) Narrow(device *SeriesPlaybackMode) []dp1playlist.PlaylistItem {
-	items := make([]dp1playlist.PlaylistItem, 0, len(p.Segments))
-	for _, seg := range p.Segments {
+	parts := make([][]dp1playlist.PlaylistItem, len(p.Segments))
+	for i, seg := range p.Segments {
 		if seg.Item != nil {
-			items = append(items, *seg.Item)
+			parts[i] = []dp1playlist.PlaylistItem{*seg.Item}
 		} else {
 			mode := ResolveSeriesPlaybackMode(seg.Group.DocumentMode, device)
-			items = append(items, NarrowEditions(mode, seg.Group.ArtworkModel, seg.Group.Representative, seg.Group.Editions)...)
-		}
-		if p.maxItems > 0 && len(items) >= p.maxItems {
-			items = items[:p.maxItems]
-			break
+			parts[i] = NarrowEditions(mode, seg.Group.ArtworkModel, seg.Group.Representative, seg.Group.Editions)
 		}
 	}
+	return p.Assemble(parts)
+}
+
+// Assemble joins each segment's chosen items (parts[i] belongs to
+// Segments[i]) into the list to send, applying the cast item cap. Only due
+// segments count against it; a deferred one is always kept, so a later day is
+// never lost to an earlier day's size. Exported for playlist-refresher, which
+// chooses random editions itself and must cap exactly as Narrow does.
+func (p CastPlan) Assemble(parts [][]dp1playlist.PlaylistItem) []dp1playlist.PlaylistItem {
+	items := make([]dp1playlist.PlaylistItem, 0, len(p.Segments))
+	due := 0
+	for i, seg := range p.Segments {
+		if i >= len(parts) {
+			break
+		}
+		part := parts[i]
+		if !seg.Deferred {
+			part = part[:p.room(len(part), due)]
+			due += len(part)
+		}
+		items = append(items, part...)
+	}
 	return mapDeviceLocalSources(items) // catalog editions are an exit too (devicelocal.go)
+}
+
+// room is how many of n further due items the cap still admits.
+func (p CastPlan) room(n, taken int) int {
+	if p.maxItems <= 0 {
+		return n
+	}
+	return max(min(n, p.maxItems-taken), 0)
 }
 
 // RandomGroupPick is one SeriesPlaybackRandom group's resolved edition, as
@@ -388,13 +421,18 @@ func narrowedCount(mode SeriesPlaybackMode, artworkModel SeriesArtworkModel, edi
 // tell the two cases apart.
 func (p CastPlan) RandomPicksFromNarrowed(device *SeriesPlaybackMode, items []dp1playlist.PlaylistItem) []RandomGroupPick {
 	var picks []RandomGroupPick
-	idx := 0
+	idx, due := 0, 0
 	for _, seg := range p.Segments {
 		if idx >= len(items) {
 			break
 		}
-		if seg.Item != nil {
+		if seg.Deferred {
 			idx++
+			continue
+		}
+		if seg.Item != nil {
+			n := p.room(1, due)
+			idx, due = idx+n, due+n
 			continue
 		}
 		mode := ResolveSeriesPlaybackMode(seg.Group.DocumentMode, device)
@@ -411,6 +449,10 @@ func (p CastPlan) RandomPicksFromNarrowed(device *SeriesPlaybackMode, items []dp
 		// corrupting the very pick this fix exists to protect, with no
 		// setSeriesPlayback change involved at all (run-reviewer
 		// consolidated F1 on pass 5 of this fix, 2026-11-16).
+		n := p.room(narrowedCount(mode, seg.Group.ArtworkModel, seg.Group.Editions), due)
+		if n == 0 {
+			continue
+		}
 		if seg.Group.Resolved && mode == SeriesPlaybackRandom && seg.Group.ArtworkModel.hasDistinctEditions() && len(seg.Group.Editions) > 0 {
 			picks = append(picks, RandomGroupPick{
 				Key:          seg.Group.Key,
@@ -418,7 +460,7 @@ func (p CastPlan) RandomPicksFromNarrowed(device *SeriesPlaybackMode, items []dp
 				ArtworkModel: seg.Group.ArtworkModel,
 			})
 		}
-		idx += narrowedCount(mode, seg.Group.ArtworkModel, seg.Group.Editions)
+		idx, due = idx+n, due+n
 	}
 	return picks
 }
@@ -453,10 +495,7 @@ func (p CastPlan) Full() []dp1playlist.PlaylistItem {
 		if seg.Item != nil {
 			items = append(items, *seg.Item)
 		} else {
-			items = append(items, seg.Group.Editions...)
-			if !editionsHaveSource(seg.Group.Editions, seg.Group.Representative.Source) {
-				items = append(items, clearSeriesMarker(seg.Group.Representative))
-			}
+			items = append(items, representativeFirst(seg.Group)...)
 		}
 		if p.maxItems > 0 && len(items) >= p.maxItems {
 			return mapDeviceLocalSources(items[:p.maxItems])
@@ -472,18 +511,22 @@ func (p CastPlan) Full() []dp1playlist.PlaylistItem {
 	return mapDeviceLocalSources(items)
 }
 
-// editionsHaveSource reports whether editions already carries an item whose
-// Source exactly matches source — the same no-normalization comparison
-// commandrouter's findPlaylistItemBySource uses — so Full() never
-// double-queues a representative the catalog's editions answer already
-// included under the same source.
-func editionsHaveSource(editions []dp1playlist.PlaylistItem, source string) bool {
-	for _, edition := range editions {
+// representativeFirst is a group's whole edition set with the representative's
+// source leading. The download queue is bounded by position, and the
+// representative is both what `first` shows and what the player shows at a
+// day's cutover before the editions arrive, so it must not be what is cut.
+func representativeFirst(group *ResolvedSeriesGroup) []dp1playlist.PlaylistItem {
+	source := group.Representative.Source
+	out := make([]dp1playlist.PlaylistItem, 0, len(group.Editions)+1)
+	for i, edition := range group.Editions {
 		if edition.Source == source {
-			return true
+			out = append(out, edition)
+			out = append(out, group.Editions[:i]...)
+			return append(out, group.Editions[i+1:]...)
 		}
 	}
-	return false
+	out = append(out, clearSeriesMarker(group.Representative))
+	return append(out, group.Editions...)
 }
 
 // rawPlaylistItem is the subset of one playlist item's own JSON this package
@@ -563,18 +606,51 @@ func (d *dp1) readItemSeriesPlaybackModes(raw json.RawMessage, n int) []*SeriesP
 // re-fetches it (feralfile-bot F5, 2026-11-02; see unresolvedSeriesGroup's
 // doc). deviceMode may be nil (follow the document).
 func (d *dp1) resolveSeriesCastPlan(ctx context.Context, playlist Playlist, rawPlaylist json.RawMessage, deviceMode *SeriesPlaybackMode, maxItems int) CastPlan {
-	if !hasSeriesItems(playlist.Items) {
-		// No series to narrow, so this plan is a straight pass-through — the
-		// same guarantee expandSeriesItems's own early return gives ordinary
-		// playlists. maxItems is deliberately NOT carried into the plan here:
-		// Narrow treats a zero maxItems as unbounded, and feeding it the
-		// series-expansion cap would truncate an ordinary playlist longer
-		// than that cap, which never expanded anything to bound (feralfile-
-		// bot F6, 2026-11-02).
-		segments := make([]CastSegment, len(playlist.Items))
-		for i := range playlist.Items {
-			item := playlist.Items[i]
-			segments[i] = CastSegment{Item: &item}
+	due := d.due(playlist.Items)
+	order := make([]int, 0, len(playlist.Items))
+	dueSeries := false
+	for i, item := range playlist.Items {
+		if !due[i] {
+			continue
+		}
+		order = append(order, i)
+		dueSeries = dueSeries || isSeriesItem(item)
+	}
+
+	// maxItems is carried only when a series is actually due: Narrow treats a
+	// zero maxItems as unbounded, and feeding it the series-expansion cap
+	// would truncate an ordinary list longer than that cap, which never
+	// expanded anything to bound (feralfile-bot F6, 2026-11-02).
+	if !dueSeries {
+		maxItems = 0
+	}
+	plan := d.expandPlan(ctx, playlist, rawPlaylist, order, deviceMode)
+	plan.maxItems = maxItems
+	return plan
+}
+
+// ResolveSeriesDownloadPlan: see the DP1 interface.
+func (d *dp1) ResolveSeriesDownloadPlan(ctx context.Context, playlist Playlist, rawPlaylist json.RawMessage, includePast bool) (CastPlan, []int) {
+	order := downloadOrder(playlist.Items, d.now(), d.location(), includePast)
+	return d.expandPlan(ctx, playlist, rawPlaylist, order, nil), order
+}
+
+// expandPlan builds the plan: the series items at the positions in order are
+// expanded, spending the budget in that order; every other item is deferred.
+// Segments stay in document order.
+func (d *dp1) expandPlan(ctx context.Context, playlist Playlist, rawPlaylist json.RawMessage, order []int, deviceMode *SeriesPlaybackMode) CastPlan {
+	segments := make([]CastSegment, len(playlist.Items))
+	for i := range playlist.Items {
+		item := playlist.Items[i]
+		segments[i] = CastSegment{Item: &item, Deferred: true}
+	}
+
+	// Nothing to expand costs nothing: no deadline and no second parse.
+	if !slices.ContainsFunc(order, func(i int) bool { return i >= 0 && i < len(playlist.Items) && isSeriesItem(playlist.Items[i]) }) {
+		for _, i := range order {
+			if i >= 0 && i < len(segments) {
+				segments[i].Deferred = false
+			}
 		}
 		return CastPlan{Segments: segments}
 	}
@@ -584,72 +660,59 @@ func (d *dp1) resolveSeriesCastPlan(ctx context.Context, playlist Playlist, rawP
 
 	documentModes := d.readItemSeriesPlaybackModes(rawPlaylist, len(playlist.Items))
 
-	plan := CastPlan{maxItems: maxItems}
 	attempts := 0
-	for i, item := range playlist.Items {
-		var seg CastSegment
-		switch {
-		case !isSeriesItem(item):
-			it := item
-			seg = CastSegment{Item: &it}
+	for _, i := range order {
+		if i < 0 || i >= len(playlist.Items) {
+			continue
+		}
+		item := playlist.Items[i]
+		segments[i].Deferred = false
+		if !isSeriesItem(item) {
+			continue
+		}
+		unresolved := CastSegment{Group: unresolvedSeriesGroup(item, documentModes[i])}
 
-		case attempts >= maxSeriesPerPlaylist || ctx.Err() != nil:
+		// A spent deadline still reaches the offline edition cache: the
+		// catalog request fails at once and the cached answer is read.
+		if attempts >= maxSeriesPerPlaylist || (ctx.Err() != nil && d.editions == nil) {
 			d.logger.Warn("series item kept unexpanded; expansion budget spent",
 				zap.String("playlist_id", playlist.ID),
 				zap.String("item_slug", item.Slug),
 				zap.Int("attempts", attempts),
 				zap.Error(ctx.Err()))
-			var documentMode *SeriesPlaybackMode
-			if i < len(documentModes) {
-				documentMode = documentModes[i]
-			}
-			seg = CastSegment{Group: unresolvedSeriesGroup(item, documentMode)}
-
-		default:
-			attempts++
-			editions, artworkModel, err := d.seriesEditions(ctx, playlist.ID, item)
-			if err != nil || len(editions) == 0 {
-				if err != nil {
-					d.logger.Warn("series item kept unexpanded; its representative still plays",
-						zap.String("playlist_id", playlist.ID),
-						zap.String("item_slug", item.Slug),
-						zap.Error(err))
-				}
-				var documentMode *SeriesPlaybackMode
-				if i < len(documentModes) {
-					documentMode = documentModes[i]
-				}
-				seg = CastSegment{Group: unresolvedSeriesGroup(item, documentMode)}
-				break
-			}
-			// Catalog editions are the one input here not already mapped to
-			// their device-local onchfs source (playlist items are mapped on
-			// fetch). Mapped once, at the plan, so every reader of the plan
-			// sees one spelling: Narrow, the refresher's narrowStable (which
-			// re-narrows the plan itself and never passed through Narrow's
-			// final mapping, so a 5-minute refresh sent raw onchfs:// to the
-			// player), random-pick matching by source, and the cached
-			// series-segments sidecar.
-			inherited := mapDeviceLocalSources(inheritInstanceFields(item, editions))
-			group := &ResolvedSeriesGroup{Representative: item, Editions: inherited, Resolved: true, ArtworkModel: artworkModel}
-			if key, ok := seriesGroupKey(item); ok {
-				group.Key = key
-			}
-			if i < len(documentModes) {
-				group.DocumentMode = documentModes[i]
-			}
-			seg = CastSegment{Group: group}
-			mode := ResolveSeriesPlaybackMode(group.DocumentMode, deviceMode)
-			d.logger.Info("resolved a series for display",
-				zap.String("playlist_id", playlist.ID),
-				zap.String("item_slug", item.Slug),
-				zap.Int("editions", len(inherited)),
-				zap.String("mode", string(mode)))
+			segments[i] = unresolved
+			continue
 		}
-
-		plan.Segments = append(plan.Segments, seg)
+		attempts++
+		editions, artworkModel, answer, err := d.seriesEditions(ctx, playlist.ID, item)
+		if err != nil || len(editions) == 0 {
+			if err != nil {
+				d.logger.Warn("series item kept unexpanded; its representative still plays",
+					zap.String("playlist_id", playlist.ID),
+					zap.String("item_slug", item.Slug),
+					zap.Error(err))
+			}
+			segments[i] = unresolved
+			continue
+		}
+		// Catalog editions are the one input here not already mapped to
+		// their device-local onchfs source (playlist items are mapped on
+		// fetch). Mapped once, at the plan, so every reader of the plan
+		// sees one spelling: Narrow, the refresher's narrowStable (which
+		// re-narrows the plan itself), and random-pick matching by source.
+		inherited := mapDeviceLocalSources(inheritInstanceFields(item, editions))
+		group := &ResolvedSeriesGroup{Representative: item, Editions: inherited, Resolved: true, ArtworkModel: artworkModel, DocumentMode: documentModes[i], Answer: answer}
+		if key, ok := seriesGroupKey(item); ok {
+			group.Key = key
+		}
+		segments[i] = CastSegment{Group: group}
+		d.logger.Info("resolved a series for display",
+			zap.String("playlist_id", playlist.ID),
+			zap.String("item_slug", item.Slug),
+			zap.Int("editions", len(inherited)),
+			zap.String("mode", string(ResolveSeriesPlaybackMode(group.DocumentMode, deviceMode))))
 	}
-	return plan
+	return CastPlan{Segments: segments}
 }
 
 // ResolveSeriesCastPlan is resolveSeriesCastPlan, exported for the

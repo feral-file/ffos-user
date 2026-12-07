@@ -73,19 +73,33 @@ func (m *MockOfflineCacheService) EXPECT() *MockOfflineCacheServiceMockRecorder 
 }
 
 // CachedPlaylistForURL mocks base method.
-func (m *MockOfflineCacheService) CachedPlaylistForURL(sourceURL string) (json.RawMessage, []offlinecache.SeriesSegment, error) {
+func (m *MockOfflineCacheService) CachedPlaylistForURL(sourceURL string) (json.RawMessage, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "CachedPlaylistForURL", sourceURL)
 	ret0, _ := ret[0].(json.RawMessage)
-	ret1, _ := ret[1].([]offlinecache.SeriesSegment)
-	ret2, _ := ret[2].(error)
-	return ret0, ret1, ret2
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
 }
 
 // CachedPlaylistForURL indicates an expected call of CachedPlaylistForURL.
 func (mr *MockOfflineCacheServiceMockRecorder) CachedPlaylistForURL(sourceURL interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CachedPlaylistForURL", reflect.TypeOf((*MockOfflineCacheService)(nil).CachedPlaylistForURL), sourceURL)
+}
+
+// CachedSeriesEditions mocks base method.
+func (m *MockOfflineCacheService) CachedSeriesEditions(playlistID, itemID string) (json.RawMessage, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CachedSeriesEditions", playlistID, itemID)
+	ret0, _ := ret[0].(json.RawMessage)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CachedSeriesEditions indicates an expected call of CachedSeriesEditions.
+func (mr *MockOfflineCacheServiceMockRecorder) CachedSeriesEditions(playlistID, itemID interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CachedSeriesEditions", reflect.TypeOf((*MockOfflineCacheService)(nil).CachedSeriesEditions), playlistID, itemID)
 }
 
 // ClearBarrier mocks base method.
@@ -178,9 +192,9 @@ func (mr *MockOfflineCacheServiceMockRecorder) DownloadItem(ctx, item interface{
 }
 
 // DownloadPlaylist mocks base method.
-func (m *MockOfflineCacheService) DownloadPlaylist(ctx context.Context, playlistRaw json.RawMessage, sourceURL string, maxQueued int, segments []offlinecache.SeriesSegment) (int, int, error) {
+func (m *MockOfflineCacheService) DownloadPlaylist(ctx context.Context, playlistRaw json.RawMessage, sourceURL string, maxQueued int, editions map[string]json.RawMessage, queue []playlist.PlaylistItem) (int, int, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DownloadPlaylist", ctx, playlistRaw, sourceURL, maxQueued, segments)
+	ret := m.ctrl.Call(m, "DownloadPlaylist", ctx, playlistRaw, sourceURL, maxQueued, editions, queue)
 	ret0, _ := ret[0].(int)
 	ret1, _ := ret[1].(int)
 	ret2, _ := ret[2].(error)
@@ -188,9 +202,9 @@ func (m *MockOfflineCacheService) DownloadPlaylist(ctx context.Context, playlist
 }
 
 // DownloadPlaylist indicates an expected call of DownloadPlaylist.
-func (mr *MockOfflineCacheServiceMockRecorder) DownloadPlaylist(ctx, playlistRaw, sourceURL, maxQueued, segments interface{}) *gomock.Call {
+func (mr *MockOfflineCacheServiceMockRecorder) DownloadPlaylist(ctx, playlistRaw, sourceURL, maxQueued, editions, queue interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DownloadPlaylist", reflect.TypeOf((*MockOfflineCacheService)(nil).DownloadPlaylist), ctx, playlistRaw, sourceURL, maxQueued, segments)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DownloadPlaylist", reflect.TypeOf((*MockOfflineCacheService)(nil).DownloadPlaylist), ctx, playlistRaw, sourceURL, maxQueued, editions, queue)
 }
 
 // HasReplayableItem mocks base method.
@@ -212,17 +226,17 @@ func (mr *MockOfflineCacheServiceMockRecorder) HasReplayableItem(sources ...inte
 }
 
 // IndexPlaylistForOfflineDisplay mocks base method.
-func (m *MockOfflineCacheService) IndexPlaylistForOfflineDisplay(playlistRaw json.RawMessage, sourceURL string, sampledEpoch uint64, segments []offlinecache.SeriesSegment) error {
+func (m *MockOfflineCacheService) IndexPlaylistForOfflineDisplay(playlistRaw json.RawMessage, sourceURL string, sampledEpoch uint64, editions map[string]json.RawMessage) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "IndexPlaylistForOfflineDisplay", playlistRaw, sourceURL, sampledEpoch, segments)
+	ret := m.ctrl.Call(m, "IndexPlaylistForOfflineDisplay", playlistRaw, sourceURL, sampledEpoch, editions)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // IndexPlaylistForOfflineDisplay indicates an expected call of IndexPlaylistForOfflineDisplay.
-func (mr *MockOfflineCacheServiceMockRecorder) IndexPlaylistForOfflineDisplay(playlistRaw, sourceURL, sampledEpoch, segments interface{}) *gomock.Call {
+func (mr *MockOfflineCacheServiceMockRecorder) IndexPlaylistForOfflineDisplay(playlistRaw, sourceURL, sampledEpoch, editions interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IndexPlaylistForOfflineDisplay", reflect.TypeOf((*MockOfflineCacheService)(nil).IndexPlaylistForOfflineDisplay), playlistRaw, sourceURL, sampledEpoch, segments)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IndexPlaylistForOfflineDisplay", reflect.TypeOf((*MockOfflineCacheService)(nil).IndexPlaylistForOfflineDisplay), playlistRaw, sourceURL, sampledEpoch, editions)
 }
 
 // Start mocks base method.

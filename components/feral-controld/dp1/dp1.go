@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/display-protocol/dp1-go/extension/contentrating"
@@ -21,6 +22,7 @@ import (
 
 	ffindexer "github.com/feral-file/ffos-user/components/feral-controld/ff-indexer"
 	"github.com/feral-file/ffos-user/components/feral-controld/sigverify"
+	"github.com/feral-file/ffos-user/components/feral-controld/sleepschedule"
 	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
 )
 
@@ -285,6 +287,11 @@ type DP1 interface {
 	// ProcessPlaylistURL respectively.
 	FetchPlaylist(ctx context.Context, url string) (*Playlist, json.RawMessage, error)
 
+	// HydrateDynamicPlaylist resolves a dynamic playlist's query and nothing
+	// else: series items stay unexpanded, for a caller that selects and
+	// expands them itself.
+	HydrateDynamicPlaylist(ctx context.Context, playlist Playlist) (*Playlist, error)
+
 	// ProcessDynamicPlaylist processes a dynamic playlist.
 	// If the playlist has dynamic queries, it will process them
 	// and construct a playlist with the items.
@@ -314,6 +321,13 @@ type DP1 interface {
 	// final. Never use this for a live display; see ResolveSeriesCastPlan.
 	ExpandSeriesItems(ctx context.Context, playlist Playlist, maxItems int) Playlist
 
+	// ResolveSeriesDownloadPlan expands for an offline download: the items on
+	// screen now, then upcoming days soonest first (and, with includePast,
+	// the days already shown), spending the catalog budget in that order.
+	// Returns the plan in document order and the positions in download order.
+	// Never a path to the player.
+	ResolveSeriesDownloadPlan(ctx context.Context, playlist Playlist, rawPlaylist json.RawMessage, includePast bool) (CastPlan, []int)
+
 	// ResolveSeriesCastPlan is ExpandSeriesItems's display-aware sibling: it
 	// reads each series item's own seriesPlayback from rawPlaylist (the
 	// verbatim bytes playlist was decoded from; nil when none exists, e.g. an
@@ -332,6 +346,11 @@ type dp1 struct {
 	json       wrapper.JSON
 	io         wrapper.IO
 	logger     *zap.Logger
+	// now and location drive the due selection (selection.go); editions is
+	// the offline edition cache, nil until wired.
+	now      func() time.Time
+	location func() *time.Location
+	editions EditionStore
 	// debug mirrors controld --debug: relaxes dp1-go dynamicQuery endpoint policy (http:// and non-public hosts).
 	debug bool
 	// verify gates signature verification of fetched documents (see
@@ -348,6 +367,8 @@ func New(ffIndexer ffindexer.FFIndexer, httpClient wrapper.HTTPClient, json wrap
 		logger:     logger,
 		debug:      debug,
 		verify:     verify,
+		now:        time.Now,
+		location:   sleepschedule.LocalTimezone,
 	}
 }
 
@@ -405,6 +426,10 @@ func (d *dp1) FetchPlaylist(ctx context.Context, url string) (*Playlist, json.Ra
 		return nil, nil, err
 	}
 	return &playlist, rawPlaylist, nil
+}
+
+func (d *dp1) HydrateDynamicPlaylist(ctx context.Context, playlist Playlist) (*Playlist, error) {
+	return d.processDynamicPlaylist(ctx, playlist, false, 0)
 }
 
 func (d *dp1) ProcessDynamicPlaylist(ctx context.Context, playlist Playlist, minimal bool) (*Playlist, error) {

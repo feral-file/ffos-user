@@ -239,7 +239,7 @@ func TestService_DownloadPlaylist_DuplicateSourcesCollapseToOneJob(t *testing.T)
 	require.NoError(t, ts.service.Start(context.Background()))
 	defer ts.service.Stop()
 
-	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil)
+	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, queued, "a duplicated source must be queued exactly once")
 	assert.Equal(t, 2, total, "total still reports the playlist's raw item count")
@@ -310,7 +310,7 @@ func TestService_DownloadPlaylist_ConcurrentRequestsForOneSourceCaptureOnce(t *t
 	for _, playlistID := range []string{"playlist-a", "playlist-b"} {
 		go func(raw json.RawMessage) {
 			start.Wait() // release both goroutines together
-			q, tot, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil)
+			q, tot, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil, nil)
 			results <- result{q, tot, err}
 		}(rawFor(playlistID))
 	}
@@ -460,7 +460,7 @@ func TestService_DownloadPlaylist_BeforeStartReturnsNotStarted(t *testing.T) {
 	defer ts.ctrl.Finish()
 
 	raw := json.RawMessage(`{"id":"playlist-1","items":[]}`)
-	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil)
+	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil, nil)
 	assert.ErrorIs(t, err, offlinecache.ErrServiceNotStarted)
 	assert.Zero(t, queued)
 	assert.Zero(t, total)
@@ -480,6 +480,7 @@ func TestService_DownloadItem_AfterStartFailureReturnsNotStarted(t *testing.T) {
 	mockMediaCapturer := mocks.NewMockOfflineCacheMediaCapturer(ctrl)
 	mockStore.EXPECT().SweepIncompleteBlobs().Return(0, int64(0), nil).Times(1)
 	mockStore.EXPECT().GC().Return(0, int64(0), nil).Times(1)
+	mockStore.EXPECT().RemoveLegacySeriesSegments().Return(nil).AnyTimes()
 	mockStore.EXPECT().ListItemKeys().Return(nil, assertError("permission denied")).Times(1)
 
 	svc := offlinecache.NewService(mockStore, mockClassifier, mockCapturer, mockMediaCapturer, wrapper.NewJSON(), 5000, 0, nil, offlinecache.AdmissionOptions{}, zaptest.NewLogger(t))
@@ -683,7 +684,7 @@ func TestService_DownloadPlaylist_QueuesEveryClassButStreamingAndStoresVerbatim(
 	require.NoError(t, ts.service.Start(context.Background()))
 	defer ts.service.Stop()
 
-	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil)
+	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 2, queued, "software and media items must both be queued; only the streaming item is excluded")
 	assert.Equal(t, 3, total)
@@ -734,7 +735,7 @@ func TestService_DownloadPlaylist_DoesNotDoubleCountAlreadyInFlightItems(t *test
 	require.NoError(t, ts.service.Start(context.Background()))
 	defer ts.service.Stop()
 
-	queued1, total1, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil)
+	queued1, total1, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, queued1, "the first call must report the item as newly queued")
 	assert.Equal(t, 1, total1)
@@ -744,7 +745,7 @@ func TestService_DownloadPlaylist_DoesNotDoubleCountAlreadyInFlightItems(t *test
 		return err == nil && len(snap.Items) == 1 && snap.Items[0].State == offlinecache.StateDownloading
 	}, 2*time.Second, 10*time.Millisecond, "worker should have dequeued into downloading before the retry lands")
 
-	queued2, total2, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil)
+	queued2, total2, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil, nil)
 	require.NoError(t, err)
 	assert.Zero(t, queued2, "a retry while the only item is still downloading must report queuedCount 0, not double-count it")
 	assert.Equal(t, 1, total2)
@@ -792,12 +793,12 @@ func TestService_DownloadPlaylist_AllItemsFailClassificationReturnsError(t *test
 	require.NoError(t, ts.service.Start(context.Background()))
 	defer ts.service.Stop()
 
-	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, sourceURL, 0, nil)
+	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, sourceURL, 0, nil, nil)
 	require.Error(t, err, "a classifier outage must not be reported as a successful download of zero software items")
 	assert.Zero(t, queued)
 	assert.Equal(t, 2, total)
 
-	_, _, err = ts.service.CachedPlaylistForURL(sourceURL)
+	_, err = ts.service.CachedPlaylistForURL(sourceURL)
 	assert.ErrorIs(t, err, offlinecache.ErrPlaylistNotFound,
 		"a download this method reported as failed must never leave a 'last known good' offline fallback behind")
 	_, err = ts.store.LoadPlaylist("playlist-1")
@@ -826,6 +827,7 @@ func TestService_DownloadPlaylist_SavePlaylistFailureStartsNoWork(t *testing.T) 
 	mockMediaCapturer := mocks.NewMockOfflineCacheMediaCapturer(ctrl)
 	mockStore.EXPECT().SweepIncompleteBlobs().Return(0, int64(0), nil).Times(1)
 	mockStore.EXPECT().GC().Return(0, int64(0), nil).Times(1)
+	mockStore.EXPECT().RemoveLegacySeriesSegments().Return(nil).AnyTimes()
 	mockStore.EXPECT().ListItemKeys().Return(nil, nil).Times(1)
 
 	svc := offlinecache.NewService(mockStore, mockClassifier, mockCapturer, mockMediaCapturer, wrapper.NewJSON(), 5000, 0, nil, offlinecache.AdmissionOptions{}, zaptest.NewLogger(t))
@@ -853,7 +855,7 @@ func TestService_DownloadPlaylist_SavePlaylistFailureStartsNoWork(t *testing.T) 
 	// first destroyed a still-valid sidecar for the old, untouched body on
 	// exactly this kind of transient SavePlaylist failure).
 
-	queued, total, downloadErr := svc.DownloadPlaylist(context.Background(), raw, "https://feed.example.com/playlists/playlist-1", 0, nil)
+	queued, total, downloadErr := svc.DownloadPlaylist(context.Background(), raw, "https://feed.example.com/playlists/playlist-1", 0, nil, nil)
 	require.Error(t, downloadErr)
 	assert.Zero(t, queued, "no item may be reported as queued when the playlist itself failed to persist")
 	assert.Equal(t, 1, total)
@@ -892,7 +894,7 @@ func TestService_DownloadPlaylist_PartialClassificationFailureStillQueuesSuccess
 	require.NoError(t, ts.service.Start(context.Background()))
 	defer ts.service.Stop()
 
-	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil)
+	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, queued)
 	assert.Equal(t, 2, total)
@@ -927,88 +929,12 @@ func TestService_DownloadPlaylist_IndexesBySourceURLForOfflineDisplayFallback(t 
 	require.NoError(t, ts.service.Start(context.Background()))
 	defer ts.service.Stop()
 
-	_, _, err = ts.service.DownloadPlaylist(context.Background(), raw, sourceURL, 0, nil)
+	_, _, err = ts.service.DownloadPlaylist(context.Background(), raw, sourceURL, 0, nil, nil)
 	require.NoError(t, err)
 
-	cached, _, err := ts.service.CachedPlaylistForURL(sourceURL)
+	cached, err := ts.service.CachedPlaylistForURL(sourceURL)
 	require.NoError(t, err)
 	assert.JSONEq(t, string(raw), string(cached))
-}
-
-// TestService_DownloadPlaylist_PersistsSeriesSegmentsForOfflineDisplayFallback
-// is the regression test for feral-file/ffos-user#455/#453: the series-group
-// identity a caller's own resolve walk saw must round-trip through
-// DownloadPlaylist -> CachedPlaylistForURL so a later offline fallback/
-// resync can narrow from it without a live catalog call.
-func TestService_DownloadPlaylist_PersistsSeriesSegmentsForOfflineDisplayFallback(t *testing.T) {
-	ts := setupService(t, 0, nil)
-	defer ts.ctrl.Finish()
-
-	raw, err := json.Marshal(map[string]interface{}{
-		"dpVersion": "1.0.0",
-		"id":        "playlist-1",
-		"title":     "t",
-		"items":     []map[string]interface{}{},
-	})
-	require.NoError(t, err)
-	sourceURL := "https://feed.example.com/playlists/playlist-1"
-	segments := []offlinecache.SeriesSegment{{
-		Group: &offlinecache.SeriesGroup{
-			Key:            offlinecache.SeriesGroupKey{Chain: "evm", SeriesID: "7"},
-			Representative: dp1playlist.PlaylistItem{ID: "item-series"},
-			Editions:       []dp1playlist.PlaylistItem{{ID: "item-series"}, {ID: "edition-2"}},
-			Resolved:       true,
-		},
-	}}
-
-	require.NoError(t, ts.service.Start(context.Background()))
-	defer ts.service.Stop()
-
-	_, _, err = ts.service.DownloadPlaylist(context.Background(), raw, sourceURL, 0, segments)
-	require.NoError(t, err)
-
-	_, cachedSegments, err := ts.service.CachedPlaylistForURL(sourceURL)
-	require.NoError(t, err)
-	require.Len(t, cachedSegments, 1)
-	assert.Equal(t, "7", cachedSegments[0].Group.Key.SeriesID)
-	assert.Len(t, cachedSegments[0].Group.Editions, 2)
-}
-
-// TestService_ClearPlaylist_AlsoClearsSeriesSegments pins that a cleared
-// playlist's series-group identity does not outlive the clear — otherwise
-// a playlist id a publisher reuses for new, unrelated (possibly non-series)
-// content could inherit a prior download's stale group set.
-func TestService_ClearPlaylist_AlsoClearsSeriesSegments(t *testing.T) {
-	ts := setupService(t, 0, nil)
-	defer ts.ctrl.Finish()
-
-	raw, err := json.Marshal(map[string]interface{}{
-		"dpVersion": "1.0.0",
-		"id":        "playlist-1",
-		"title":     "t",
-		"items":     []map[string]interface{}{},
-	})
-	require.NoError(t, err)
-	sourceURL := "https://feed.example.com/playlists/playlist-1"
-	segments := []offlinecache.SeriesSegment{{
-		Group: &offlinecache.SeriesGroup{
-			Key:            offlinecache.SeriesGroupKey{Chain: "evm", SeriesID: "7"},
-			Representative: dp1playlist.PlaylistItem{ID: "item-series"},
-			Editions:       []dp1playlist.PlaylistItem{{ID: "item-series"}},
-			Resolved:       true,
-		},
-	}}
-
-	require.NoError(t, ts.service.Start(context.Background()))
-	defer ts.service.Stop()
-
-	_, _, err = ts.service.DownloadPlaylist(context.Background(), raw, sourceURL, 0, segments)
-	require.NoError(t, err)
-
-	require.NoError(t, ts.service.ClearPlaylist("playlist-1"))
-
-	_, _, err = ts.service.CachedPlaylistForURL(sourceURL)
-	assert.ErrorIs(t, err, offlinecache.ErrPlaylistNotFound)
 }
 
 // TestService_DownloadPlaylist_EmptySourceURLIsNotIndexed pins the inline
@@ -1029,10 +955,10 @@ func TestService_DownloadPlaylist_EmptySourceURLIsNotIndexed(t *testing.T) {
 	require.NoError(t, ts.service.Start(context.Background()))
 	defer ts.service.Stop()
 
-	_, _, err = ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil)
+	_, _, err = ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil, nil)
 	require.NoError(t, err)
 
-	_, _, err = ts.service.CachedPlaylistForURL("https://feed.example.com/playlists/playlist-1")
+	_, err = ts.service.CachedPlaylistForURL("https://feed.example.com/playlists/playlist-1")
 	assert.ErrorIs(t, err, offlinecache.ErrPlaylistNotFound)
 }
 
@@ -1065,7 +991,7 @@ func TestService_IndexPlaylistForOfflineDisplay_MakesPlaylistRecoverableByURL(t 
 	gen := ts.service.CurrentPlaylistClearGeneration("playlist-1")
 	require.NoError(t, ts.service.IndexPlaylistForOfflineDisplay(raw, sourceURL, gen, nil))
 
-	cached, _, err := ts.service.CachedPlaylistForURL(sourceURL)
+	cached, err := ts.service.CachedPlaylistForURL(sourceURL)
 	require.NoError(t, err)
 	assert.JSONEq(t, string(raw), string(cached))
 
@@ -1107,7 +1033,7 @@ func TestService_IndexPlaylistForOfflineDisplay_StaleEpochDoesNotResurrect(t *te
 	// clear-generation past staleGen and deletes the record.
 	require.NoError(t, ts.service.IndexPlaylistForOfflineDisplay(raw, sourceURL, staleGen, nil))
 	require.NoError(t, ts.service.ClearPlaylist("playlist-1"))
-	_, _, err = ts.service.CachedPlaylistForURL(sourceURL)
+	_, err = ts.service.CachedPlaylistForURL(sourceURL)
 	require.ErrorIs(t, err, offlinecache.ErrPlaylistNotFound, "sanity: the clear must have removed the record")
 
 	// A late index write still carrying the pre-clear generation must be
@@ -1119,7 +1045,7 @@ func TestService_IndexPlaylistForOfflineDisplay_StaleEpochDoesNotResurrect(t *te
 	require.ErrorIs(t,
 		ts.service.IndexPlaylistForOfflineDisplay(raw, sourceURL, staleGen, nil),
 		offlinecache.ErrPlaylistSaveClearedRace)
-	_, _, err = ts.service.CachedPlaylistForURL(sourceURL)
+	_, err = ts.service.CachedPlaylistForURL(sourceURL)
 	assert.ErrorIs(t, err, offlinecache.ErrPlaylistNotFound,
 		"an index write carrying a pre-clear generation must not resurrect the cleared playlist record")
 }
@@ -1141,7 +1067,7 @@ func TestService_IndexPlaylistForOfflineDisplay_EmptySourceURLIsNotIndexed(t *te
 
 	require.NoError(t, ts.service.IndexPlaylistForOfflineDisplay(raw, "", 0, nil))
 
-	_, _, err = ts.service.CachedPlaylistForURL("https://feed.example.com/playlists/playlist-1")
+	_, err = ts.service.CachedPlaylistForURL("https://feed.example.com/playlists/playlist-1")
 	assert.ErrorIs(t, err, offlinecache.ErrPlaylistNotFound)
 }
 
@@ -1168,12 +1094,12 @@ func TestService_IndexPlaylistForOfflineDisplay_IDLessPlaylist(t *testing.T) {
 	doc := json.RawMessage(`{"dpVersion":"1.1.0","title":"no id","items":[{"source":"https://example.com/a"}]}`)
 	require.NoError(t, ts.service.IndexPlaylistForOfflineDisplay(doc, url, 0, nil))
 
-	raw, _, err := ts.service.CachedPlaylistForURL(url)
+	raw, err := ts.service.CachedPlaylistForURL(url)
 	require.NoError(t, err)
 	assert.JSONEq(t, string(doc), string(raw))
 	// The derived key is what clears it.
 	require.NoError(t, ts.service.ClearPlaylist(offlinecache.PlaylistRecordKey("", url, nil)))
-	_, _, err = ts.service.CachedPlaylistForURL(url)
+	_, err = ts.service.CachedPlaylistForURL(url)
 	assert.Error(t, err)
 }
 
@@ -1184,7 +1110,7 @@ func TestService_CachedPlaylistForURL_UnknownURLReturnsNotFound(t *testing.T) {
 	ts := setupService(t, 0, nil)
 	defer ts.ctrl.Finish()
 
-	_, _, err := ts.service.CachedPlaylistForURL("https://feed.example.com/never-downloaded")
+	_, err := ts.service.CachedPlaylistForURL("https://feed.example.com/never-downloaded")
 	assert.ErrorIs(t, err, offlinecache.ErrPlaylistNotFound)
 }
 
@@ -1192,7 +1118,7 @@ func TestService_DownloadPlaylist_InvalidJSON(t *testing.T) {
 	ts := setupService(t, 0, nil)
 	defer ts.ctrl.Finish()
 
-	_, _, err := ts.service.DownloadPlaylist(context.Background(), json.RawMessage(`not json`), "", 0, nil)
+	_, _, err := ts.service.DownloadPlaylist(context.Background(), json.RawMessage(`not json`), "", 0, nil, nil)
 	assert.Error(t, err)
 }
 
@@ -1726,7 +1652,7 @@ func TestService_ClearPlaylist_DuringBlockedClassificationDoesNotResurrect(t *te
 
 	dlDone := make(chan error, 1)
 	go func() {
-		queued, _, dlErr := ts.service.DownloadPlaylist(context.Background(), raw, "https://feed.example.com/p1", 0, nil)
+		queued, _, dlErr := ts.service.DownloadPlaylist(context.Background(), raw, "https://feed.example.com/p1", 0, nil, nil)
 		assert.Zero(t, queued, "no item may be queued once the playlist is cleared mid-classification")
 		dlDone <- dlErr
 	}()
@@ -2433,6 +2359,7 @@ func TestService_Start_GCFailureIsBestEffort(t *testing.T) {
 	mockStore.EXPECT().SweepIncompleteBlobs().Return(0, int64(0), nil).Times(1)
 	mockStore.EXPECT().GC().Return(0, int64(0), assertError("transiently unreadable record")).Times(1)
 	// Start must carry on to the rebuild despite the failed sweep.
+	mockStore.EXPECT().RemoveLegacySeriesSegments().Return(nil).AnyTimes()
 	mockStore.EXPECT().ListItemKeys().Return(nil, nil).Times(1)
 
 	svc := offlinecache.NewService(mockStore, mocks.NewMockOfflineCacheClassifier(ctrl), mockCapturer,
@@ -2453,6 +2380,7 @@ func TestService_Start_PropagatesListItemKeysError(t *testing.T) {
 	mockMediaCapturer := mocks.NewMockOfflineCacheMediaCapturer(ctrl)
 	mockStore.EXPECT().SweepIncompleteBlobs().Return(0, int64(0), nil).Times(1)
 	mockStore.EXPECT().GC().Return(0, int64(0), nil).Times(1)
+	mockStore.EXPECT().RemoveLegacySeriesSegments().Return(nil).AnyTimes()
 	mockStore.EXPECT().ListItemKeys().Return(nil, assertError("disk error")).Times(1)
 
 	svc := offlinecache.NewService(mockStore, mockClassifier, mockCapturer, mockMediaCapturer, wrapper.NewJSON(), 5000, 0, nil, offlinecache.AdmissionOptions{}, zaptest.NewLogger(t))
@@ -3406,7 +3334,7 @@ func TestService_DownloadPlaylist_ClassificationIsBoundedAndConcurrent(t *testin
 	defer ts.service.Stop()
 
 	start := time.Now()
-	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil)
+	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil, nil)
 	elapsed := time.Since(start)
 
 	// Nothing could be classified, so this is the documented
@@ -3489,7 +3417,7 @@ func TestService_DownloadPlaylist_ClassifyDeadlineIsPerItemNotPerPhase(t *testin
 	require.NoError(t, ts.service.Start(context.Background()))
 	defer ts.service.Stop()
 
-	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil)
+	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, itemCount, queued, "no item may be dropped for being late in the queue")
 	assert.Equal(t, itemCount, total)
@@ -3558,7 +3486,7 @@ func TestService_DownloadPlaylist_InlineDataURIsAreSkippedNotFailed(t *testing.T
 	require.NoError(t, ts.service.Start(context.Background()))
 	defer ts.service.Stop()
 
-	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil)
+	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil, nil)
 	require.NoError(t, err, "an inline item must not fail the command")
 	assert.Equal(t, 1, queued, "only the fetchable item is queued")
 	assert.Equal(t, 2, total)
@@ -3640,7 +3568,7 @@ func TestService_DownloadPlaylist_SkipsOversizedSources(t *testing.T) {
 		Return(&offlinecache.ItemRecord{}, nil).AnyTimes()
 
 	raw := []byte(`{"id":"pl-1","items":[{"id":"a","source":"` + good + `"},{"id":"b","source":"` + oversized + `"}]}`)
-	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil)
+	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil, nil)
 	require.NoError(t, err, "one oversized item must not fail the whole playlist")
 	require.Equal(t, 2, total)
 	require.Equal(t, 1, queued, "only the in-bounds source is queued")
@@ -3956,7 +3884,7 @@ func TestService_DownloadPlaylist_BoundedQueueKeepsTheWholeMembershipRecord(t *t
 		Coverage: offlinecache.Coverage{Complete: true},
 	}))
 
-	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", maxQueued, nil)
+	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", maxQueued, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, maxQueued, queued, "the bound limits what is queued")
 	assert.Equal(t, itemCount, total, "total still reports the playlist's real item count, not the bound")
@@ -3974,225 +3902,6 @@ func TestService_DownloadPlaylist_BoundedQueueKeepsTheWholeMembershipRecord(t *t
 		assert.ErrorIs(t, err, offlinecache.ErrItemNotFound,
 			"clearing the playlist must reach %s", source)
 	}
-}
-
-// TestService_DownloadPlaylist_RequiredRepresentativeSurvivesTheQueueBound
-// pins feralfile-bot F1 (2026-11-13): dp1.CastPlan.Full appends a series
-// group's own Representative AFTER its full Editions set whenever the
-// catalog's editions don't already carry its source — so a group whose
-// edition count already reaches maxQueued pushes the Representative to
-// position maxQueued+1. A plain positional [:maxQueued] slice (the
-// behavior TestService_DownloadPlaylist_BoundedQueueKeepsTheWholeMembershipRecord
-// already pins for the ordinary case) would then exclude exactly the one
-// item a non-distinct-editions group's Narrow(nil) can ever select,
-// leaving nothing playable despite every catalog edition downloading
-// successfully. The bound must keep the Representative, trimming an
-// ordinary edition instead.
-func TestService_DownloadPlaylist_RequiredRepresentativeSurvivesTheQueueBound(t *testing.T) {
-	ts := setupService(t, 0, nil)
-	defer ts.ctrl.Finish()
-
-	const maxQueued = 3
-	editionSources := []string{
-		"https://example.com/edition-00.html",
-		"https://example.com/edition-01.html",
-		"https://example.com/edition-02.html",
-	}
-	repSource := "https://example.com/representative.html"
-
-	editions := make([]dp1playlist.PlaylistItem, len(editionSources))
-	items := make([]map[string]interface{}, 0, len(editionSources)+1)
-	for i, source := range editionSources {
-		editions[i] = dp1playlist.PlaylistItem{ID: fmt.Sprintf("edition-%02d", i), Source: source}
-		items = append(items, map[string]interface{}{"id": editions[i].ID, "source": source})
-	}
-	representative := dp1playlist.PlaylistItem{ID: "representative", Source: repSource}
-	// Mirrors CastPlan.Full's own ordering: the Representative lands last,
-	// past every edition.
-	items = append(items, map[string]interface{}{"id": representative.ID, "source": repSource})
-
-	raw, err := json.Marshal(map[string]interface{}{
-		"dpVersion": "1.0.0", "id": "playlist-1", "title": "t", "items": items,
-	})
-	require.NoError(t, err)
-
-	segments := []offlinecache.SeriesSegment{{Group: &offlinecache.SeriesGroup{
-		Key:            offlinecache.SeriesGroupKey{Chain: "evm", Address: "0xabc", SeriesID: "1"},
-		Representative: representative,
-		Editions:       editions,
-		Resolved:       true,
-		ArtworkModel:   "multi",
-	}}}
-
-	// The Representative must be classified even though its raw position
-	// (3, 0-indexed) is past maxQueued-1 — gomock fails the test if it is
-	// silently dropped instead of one of the ordinary editions.
-	ts.mockClassifier.EXPECT().Classify(gomock.Any(), repSource).Return(offlinecache.ClassSoftware, nil).Times(1)
-	for _, source := range editionSources[:maxQueued-1] {
-		ts.mockClassifier.EXPECT().Classify(gomock.Any(), source).Return(offlinecache.ClassSoftware, nil).Times(1)
-	}
-	ts.mockCapturer.EXPECT().Capture(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, item dp1playlist.PlaylistItem, _ int) (*offlinecache.ItemRecord, error) {
-			rec := &offlinecache.ItemRecord{Item: item, Coverage: offlinecache.Coverage{Complete: true}}
-			require.NoError(t, ts.store.SaveItem(rec))
-			return rec, nil
-		}).Times(maxQueued)
-
-	require.NoError(t, ts.service.Start(context.Background()))
-	defer ts.service.Stop()
-
-	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", maxQueued, segments)
-	require.NoError(t, err)
-	assert.Equal(t, maxQueued, queued, "the bound still limits total queueing work")
-	assert.Equal(t, len(items), total, "total still reports the playlist's real item count")
-
-	waitForState(t, ts.service, repSource, offlinecache.StateReady)
-}
-
-// TestService_DownloadPlaylist_ReservesOneSlotPerRequiredSourceNotPerOccurrence
-// reproduces feralfile-bot's follow-up F1 (2026-11-13): a multi series whose
-// editions all share one Source (the same artwork reused across catalog
-// entries) used to let every occurrence of that shared source consume the
-// budget in boundQueuedItems' reservation pass, exhausting maxQueued before
-// a second, equally-required group's own Source was ever reserved — even
-// though one slot per DISTINCT required source would have fit both.
-func TestService_DownloadPlaylist_ReservesOneSlotPerRequiredSourceNotPerOccurrence(t *testing.T) {
-	ts := setupService(t, 0, nil)
-	defer ts.ctrl.Finish()
-
-	const maxQueued = 2
-	sourceA := "https://example.com/edition-a.html"
-	sourceB := "https://example.com/edition-b.html"
-
-	// Group 1 ("multi"): two editions, both sharing Source A.
-	editionA1 := dp1playlist.PlaylistItem{ID: "a1", Source: sourceA}
-	editionA2 := dp1playlist.PlaylistItem{ID: "a2", Source: sourceA}
-	// Group 2 ("single"): one edition, Source B.
-	editionB := dp1playlist.PlaylistItem{ID: "b", Source: sourceB}
-
-	items := []map[string]interface{}{
-		{"id": editionA1.ID, "source": sourceA},
-		{"id": editionA2.ID, "source": sourceA},
-		{"id": editionB.ID, "source": sourceB},
-	}
-	raw, err := json.Marshal(map[string]interface{}{
-		"dpVersion": "1.0.0", "id": "playlist-3", "title": "t", "items": items,
-	})
-	require.NoError(t, err)
-
-	segments := []offlinecache.SeriesSegment{
-		{Group: &offlinecache.SeriesGroup{
-			Key:            offlinecache.SeriesGroupKey{Chain: "evm", Address: "0xabc", SeriesID: "1"},
-			Representative: editionA1,
-			Editions:       []dp1playlist.PlaylistItem{editionA1, editionA2},
-			Resolved:       true,
-			ArtworkModel:   "multi",
-		}},
-		{Group: &offlinecache.SeriesGroup{
-			Key:            offlinecache.SeriesGroupKey{Chain: "evm", Address: "0xdef", SeriesID: "2"},
-			Representative: editionB,
-			Editions:       []dp1playlist.PlaylistItem{editionB},
-			Resolved:       true,
-			ArtworkModel:   "single",
-		}},
-	}
-
-	// Both required sources must be classified/captured — the second A
-	// edition (not required beyond the one reserved slot, and past the
-	// budget once A and B are each reserved once) must NOT be, or gomock
-	// fails this test on an unexpected call.
-	ts.mockClassifier.EXPECT().Classify(gomock.Any(), sourceA).Return(offlinecache.ClassSoftware, nil).Times(1)
-	ts.mockClassifier.EXPECT().Classify(gomock.Any(), sourceB).Return(offlinecache.ClassSoftware, nil).Times(1)
-	ts.mockCapturer.EXPECT().Capture(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, item dp1playlist.PlaylistItem, _ int) (*offlinecache.ItemRecord, error) {
-			rec := &offlinecache.ItemRecord{Item: item, Coverage: offlinecache.Coverage{Complete: true}}
-			require.NoError(t, ts.store.SaveItem(rec))
-			return rec, nil
-		}).Times(maxQueued)
-
-	require.NoError(t, ts.service.Start(context.Background()))
-	defer ts.service.Stop()
-
-	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", maxQueued, segments)
-	require.NoError(t, err)
-	assert.Equal(t, maxQueued, queued, "both distinct required sources fit within the budget")
-	assert.Equal(t, len(items), total, "total still reports the playlist's real item count")
-
-	waitForState(t, ts.service, sourceA, offlinecache.StateReady)
-	waitForState(t, ts.service, sourceB, offlinecache.StateReady)
-}
-
-// TestService_DownloadPlaylist_RequiredRepresentativeSurvivesWhenItsSourceIsAlsoAnEdition
-// pins feralfile-bot F1's 2026-11-13 follow-up: when the Representative's
-// Source already equals one of the group's own Editions, dp1.CastPlan.Full
-// never appends a separate item for it — the download list carries only the
-// matching edition, at whatever position the catalog returned it. The prior
-// fix only protected a Representative appended as an EXTRA item past
-// Editions; it left this case unprotected, so a representative landing past
-// the queue bound through its own edition entry was still dropped despite
-// every OTHER catalog edition downloading successfully.
-func TestService_DownloadPlaylist_RequiredRepresentativeSurvivesWhenItsSourceIsAlsoAnEdition(t *testing.T) {
-	ts := setupService(t, 0, nil)
-	defer ts.ctrl.Finish()
-
-	const maxQueued = 3
-	ordinarySource := "https://example.com/ordinary.html"
-	editionSources := []string{
-		"https://example.com/edition-00.html",
-		"https://example.com/edition-01.html",
-		"https://example.com/edition-02.html",
-		"https://example.com/edition-03.html",
-	}
-	// The Representative's Source IS the last edition's Source — the exact
-	// shape dp1.CastPlan.Full produces when the catalog's own editions
-	// already carry it, so no extra item is appended for it.
-	repSource := editionSources[len(editionSources)-1]
-
-	editions := make([]dp1playlist.PlaylistItem, len(editionSources))
-	items := []map[string]interface{}{{"id": "ordinary", "source": ordinarySource}}
-	for i, source := range editionSources {
-		editions[i] = dp1playlist.PlaylistItem{ID: fmt.Sprintf("edition-%02d", i), Source: source}
-		items = append(items, map[string]interface{}{"id": editions[i].ID, "source": source})
-	}
-	representative := dp1playlist.PlaylistItem{ID: "edition-03", Source: repSource}
-
-	raw, err := json.Marshal(map[string]interface{}{
-		"dpVersion": "1.0.0", "id": "playlist-2", "title": "t", "items": items,
-	})
-	require.NoError(t, err)
-
-	segments := []offlinecache.SeriesSegment{{Group: &offlinecache.SeriesGroup{
-		Key:            offlinecache.SeriesGroupKey{Chain: "evm", Address: "0xabc", SeriesID: "1"},
-		Representative: representative,
-		Editions:       editions,
-		Resolved:       true,
-		ArtworkModel:   "multi",
-	}}}
-
-	// The Representative's own edition entry sits at raw position 4
-	// (0-indexed, past maxQueued-1) — gomock fails the test if it is
-	// silently dropped instead of one of the ordinary/earlier editions.
-	ts.mockClassifier.EXPECT().Classify(gomock.Any(), repSource).Return(offlinecache.ClassSoftware, nil).Times(1)
-	ts.mockClassifier.EXPECT().Classify(gomock.Any(), ordinarySource).Return(offlinecache.ClassSoftware, nil).Times(1)
-	for _, source := range editionSources[:maxQueued-2] {
-		ts.mockClassifier.EXPECT().Classify(gomock.Any(), source).Return(offlinecache.ClassSoftware, nil).Times(1)
-	}
-	ts.mockCapturer.EXPECT().Capture(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, item dp1playlist.PlaylistItem, _ int) (*offlinecache.ItemRecord, error) {
-			rec := &offlinecache.ItemRecord{Item: item, Coverage: offlinecache.Coverage{Complete: true}}
-			require.NoError(t, ts.store.SaveItem(rec))
-			return rec, nil
-		}).Times(maxQueued)
-
-	require.NoError(t, ts.service.Start(context.Background()))
-	defer ts.service.Stop()
-
-	queued, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", maxQueued, segments)
-	require.NoError(t, err)
-	assert.Equal(t, maxQueued, queued, "the bound still limits total queueing work")
-	assert.Equal(t, len(items), total, "total still reports the playlist's real item count")
-
-	waitForState(t, ts.service, repSource, offlinecache.StateReady)
 }
 
 // A case variant of a modeled member is unknown to DP-1, so the cache must
@@ -4218,7 +3927,7 @@ func TestService_PlaylistRecord_MatchesMemberNamesExactly(t *testing.T) {
 	require.NoError(t, ts.service.Start(context.Background()))
 	defer ts.service.Stop()
 
-	_, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil)
+	_, total, err := ts.service.DownloadPlaylist(context.Background(), raw, "", 0, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, total)
 	waitForState(t, ts.service, shown, offlinecache.StateReady)

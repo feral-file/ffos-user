@@ -20,6 +20,7 @@ type Reconciler struct {
 	generation atomic.Uint64
 	hook       func()
 	presented  func()
+	cohort     func()
 }
 
 func (r *Reconciler) RegisterReconciler(_ string, fn func(context.Context)) {
@@ -38,6 +39,14 @@ func (r *Reconciler) SetGenerationHook(fn func()) { r.hook = fn }
 // controller keeps showing the outgoing work until the next status tick.
 // A new instance does not fire it; the reconcile steps already cover that.
 func (r *Reconciler) SetPresentedHook(fn func()) { r.presented = fn }
+
+// SetScheduleHook registers fn to run when the host reports that it executed a
+// schedule: a displayAt cohort switch or a scheduled cast. The host owns that
+// clock and switches to the items as it holds them; controld owns series
+// expansion, so this is its signal to resolve the newly due items
+// (feral-file/ffos-user#558). Same contract as SetPresentedHook: set before
+// Run, must not block.
+func (r *Reconciler) SetScheduleHook(fn func()) { r.cohort = fn }
 
 func (r *Reconciler) Run(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
@@ -73,7 +82,7 @@ func (r *Reconciler) Run(ctx context.Context) {
 			}
 		}
 	}()
-	instance, presented := "", ""
+	instance, presented, executed := "", "", ""
 	for {
 		select {
 		case <-ctx.Done():
@@ -81,6 +90,14 @@ func (r *Reconciler) Run(ctx context.Context) {
 		case d := <-updates:
 			if d.Snapshot.Validate() != nil {
 				continue
+			}
+			// Compared across instances: a restarted host that crossed a
+			// boundary while down reports a new execution.
+			if o := d.Snapshot.ScheduleOutcome; o != nil && o.ID != executed {
+				executed = o.ID
+				if r.cohort != nil {
+					r.cohort()
+				}
 			}
 			was := presented
 			presented = ""

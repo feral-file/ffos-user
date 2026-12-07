@@ -1143,6 +1143,7 @@ func initializeApp(
 			os, io, json, exec, clock, logger,
 		)
 		offlineCache = ocRuntime.Service
+		wireEditionStore(dp1, offlineCache)
 		kioskReplay = ocRuntime.KioskReplay
 		offlineCacheStaticServer = ocRuntime.StaticServer
 		offlineCacheNotifier = ocRuntime.Notifier
@@ -1531,6 +1532,9 @@ func initializeApp(
 		offlineCacheChanged(playlistRefresher.ForceRefresh)
 	}
 	playlist_refresher.SetContentPolicy(playlistRefresher, policyStore)
+	// The host switches displayAt cohorts on its own clock; this pass expands
+	// the series that just came due.
+	session.SetScheduleHook(playlistRefresher.ForceRefresh)
 	commandrouter.SetPolicyRefresher(rawCmdHandler, playlistRefresher, logger)
 	// Same device-level series-playback store commandrouter's own display
 	// paths and status.Poller already read (see the SeriesPlaybackSource
@@ -2039,4 +2043,11 @@ func fenceThroughService(svc offlinecache.Service) offlinecache.ClearFence {
 		return nil
 	}
 	return svc
+}
+
+// wireEditionStore gives the resolver the offline edition cache: the same
+// resolve then works with the catalog unreachable (feral-file/ffos-user#558).
+// A function of its own because main's local `dp1` shadows the package.
+func wireEditionStore(resolver dp1.DP1, cache offlinecache.Service) {
+	dp1.SetEditionStore(resolver, cache)
 }
