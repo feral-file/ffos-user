@@ -341,3 +341,17 @@ func TestClassifier_Classify_OnchfsSourcesWithoutNetworkCall(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, offlinecache.ClassOnchfs, got)
 }
+
+// A device-local media class is the scheme's own name, derived rather than
+// listed — so the strings logs carry are pinned here, and every device-local
+// class is device-held (round 6 review, D4).
+func TestDeviceLocalClassesAreTheSchemeNames(t *testing.T) {
+	assert.Equal(t, offlinecache.MediaClass("onchfs"), offlinecache.ClassOnchfs)
+	assert.Equal(t, offlinecache.MediaClass("web3"), offlinecache.ClassWeb3)
+	for _, c := range []offlinecache.MediaClass{offlinecache.ClassInline, offlinecache.ClassOnchfs, offlinecache.ClassWeb3} {
+		assert.True(t, offlinecache.IsDeviceHeldClass(c), c)
+	}
+	for _, c := range []offlinecache.MediaClass{offlinecache.ClassUnknown, offlinecache.ClassStreaming, offlinecache.MediaClass("https")} {
+		assert.False(t, offlinecache.IsDeviceHeldClass(c), c)
+	}
+}
