@@ -321,8 +321,8 @@ function hardwareCard() {
   if (hw.failed) return showCard(noStatusCard() + '<div>Any key returns to the menu. 按任意键返回菜单。</div>', 'bad');
   if (state.busy) {
     return showCard(header('Hardware test: running', '硬件测试：进行中') + `
-      <div>Brightness, speakers (listen: a low tone LEFT, then a high tone RIGHT), Bluetooth, Wi-Fi. Keys do nothing until it ends.</div>
-      <div class="zh">亮度、扬声器（请听：先左边低音，再右边高音）、蓝牙、Wi-Fi。结束前按键无效。</div>
+      <div>Brightness, speakers (listen: a low tone LEFT, then a high tone RIGHT, then 20 s of music with no buzz or rattle), Bluetooth, Wi-Fi. Keys do nothing until it ends.</div>
+      <div class="zh">亮度、扬声器（请听：先左边低音，再右边高音，然后 20 秒音乐，不能有杂音或震动声）、蓝牙、Wi-Fi。结束前按键无效。</div>
       <div>The station must have a Bluetooth device and a Wi-Fi hotspot in range: detecting them is what proves the antennas. Without them Bluetooth and Wi-Fi fail.</div>
       <div class="zh">测试工位必须有可被搜到的蓝牙设备和 Wi-Fi 热点：搜到它们才能证明天线可靠。没有时蓝牙和 Wi-Fi 会判为失败。</div>` + table, 'wait');
   }
