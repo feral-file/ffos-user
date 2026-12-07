@@ -7,9 +7,11 @@
 #               Nothing listens: the result is PLAYED, and a person judges it.
 #   bluetooth   a discovery on the Bluetooth adapter, which is fed by the Wi-Fi
 #               card's second antenna lead: how many devices, and how strong.
-#               Hearing nothing is a FAIL, because it is the only proof of the
-#               antenna, so the test station must keep a Bluetooth device in
-#               range (the test screen and the plan say so).
+#               Hearing nothing is a FAIL, a fault no level can tune. What is
+#               heard is READ, not judged: the factory app judges the strongest
+#               against the floor set in its admin page (docs/plans/
+#               factory-hw-floors.md), so the station keeps a Bluetooth device
+#               within 3 m.
 #
 #   unit-checks.sh brightness | speakers | bluetooth
 #   unit-checks.sh record <label> [-o OUT_DIR] [-s SERIAL] [-x CHECK]...
@@ -43,11 +45,6 @@ MUSIC_FILE="${FF_SPEAKER_MUSIC:-${BASH_SOURCE[0]%/*}/../burnin/speaker-test/elec
 # for hours.
 AGING_VOLUME=40     # percent
 BT_WINDOW=12        # seconds; one BR/EDR inquiry is 10.24 s
-# The strongest device a discovery hears has to reach this level. The station
-# keeps a Bluetooth device within 3 m. At Senda on 2026-12-06 an FF1 heard
-# its strongest at -64 dBm and an art panel with its antenna against metal
-# at -78 to -82: hearing something is not enough.
-BT_FLOOR_DBM=-70
 AUDIO_USER="${FF_AUDIO_USER:-feralfile}" # owns the PulseAudio the player uses
 
 STATUS="" DETAIL="" DATA=null
@@ -83,7 +80,7 @@ result() {
   STATUS=$2 DETAIL=$3
   printf '== %-10s %-6s %s\n' "$1" "$2" "$3"
   case "$1" in Brightness) name=亮度 ;; Speakers) name=扬声器 ;; Bluetooth) name=蓝牙 ;; *) name=$1 ;; esac
-  case "$2" in PASS) status=通过 ;; FAIL) status=失败 ;; SKIP) status=跳过 ;; PLAYED) status=已播放 ;; NO-DDC) status=无DDC ;; *) status=$2 ;; esac
+  case "$2" in PASS) status=通过 ;; FAIL) status=失败 ;; SKIP) status=跳过 ;; PLAYED) status=已播放 ;; READ) status=已读取 ;; NO-DDC) status=无DDC ;; *) status=$2 ;; esac
   zh "-- $name $status：$4"
 }
 
@@ -547,23 +544,19 @@ check_bluetooth() {
   [ -n "$devices" ] || devices="[]"
   count=$(jq 'length' <<<"$devices")
   # Hearing a device is the only proof of the antenna lead, so nothing heard
-  # fails, and so does a strongest device under BT_FLOOR_DBM: an antenna shut
-  # in metal still hears a device or two, faintly. The station must keep a
-  # Bluetooth device in range; the line says so, because an empty room and an
-  # unplugged lead read the same.
+  # fails. How strongly is a level, judged by the factory app against the
+  # floor in its admin page (an antenna shut in metal still hears a device or
+  # two, faintly: -78 to -82 dBm at Senda, where an FF1 heard -64): this line
+  # only READs it. The station must keep a Bluetooth device in range; the
+  # line says so, because an empty room and an unplugged lead read the same.
   if [ "$count" -eq 0 ]; then
     result Bluetooth FAIL "nothing heard in $BT_WINDOW s: station needs a Bluetooth device in range, else check the second antenna lead (adapter $address was discovering)" \
       "$BT_WINDOW 秒内在 $address 上没有搜到任何设备（适配器已在搜索）：测试工位必须有可被搜到的蓝牙设备；如已有，请检查第二根天线线"
   else
     strongest=$(jq '.[0].rssi_dbm' <<<"$devices")
     top=$(jq -r '.[:5] | map(.rssi_dbm | tostring) | join(" ")' <<<"$devices")
-    if [ "$strongest" -lt "$BT_FLOOR_DBM" ]; then
-      result Bluetooth FAIL "too weak: strongest $strongest dBm (needs $BT_FLOOR_DBM), $count devices heard in $BT_WINDOW s: station keeps a Bluetooth device within 3 m, else check the antenna and where it sits (adapter $address)" \
-        "信号太弱：最强 $strongest dBm（需要 $BT_FLOOR_DBM），$BT_WINDOW 秒内搜到 $count 个设备：测试工位 3 米内须有蓝牙设备；如已有，请检查天线及其位置（适配器 $address）"
-    else
-      result Bluetooth PASS "adapter $address works; $count devices heard in $BT_WINDOW s, strongest $strongest dBm (top: $top)" \
-        "适配器 $address 工作正常；$BT_WINDOW 秒内搜到 $count 个设备，最强 $strongest dBm（前五：$top）"
-    fi
+    result Bluetooth READ "strongest $strongest dBm, $count devices heard in $BT_WINDOW s (top: $top; adapter $address); the app judges it" \
+      "最强 $strongest dBm，$BT_WINDOW 秒内搜到 $count 个设备（前五：$top；适配器 $address）；由 App 判定"
   fi
   json --arg status "$STATUS" --arg detail "$DETAIL" --arg address "$address" --argjson window "$BT_WINDOW" \
     --argjson devices "$devices" '
@@ -620,7 +613,7 @@ record() {
 
 one() {
   "check_$1"
-  case "$STATUS" in PASS | PLAYED) return 0 ;; SKIP) return 3 ;; *) return 1 ;; esac
+  case "$STATUS" in PASS | PLAYED | READ) return 0 ;; SKIP) return 3 ;; *) return 1 ;; esac
 }
 
 # Sourced (scripts/test-unit-checks.sh), only the functions load.

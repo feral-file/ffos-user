@@ -75,44 +75,70 @@ fi
 # shellcheck source=/dev/null
 source "$burnin"
 
-# wifi_line: the station's access point on each band against that band's
-# floor, the readings first, then the room. Another network, however strong,
-# does not pass a unit.
+# wifi_line: READ, the station's access point on each band, then the room.
+# The level is the factory app's to judge against its admin page's floors
+# (docs/plans/factory-hw-floors.md): no floor is in the image.
 grep -Eq '^WIFI_STATION_SSID="FF-QC"$' "$burnin" || fail "the station access point must be FF-QC"
-grep -Eq '^WIFI_FLOOR_24_DBM=-36$' "$burnin" && grep -Eq '^WIFI_FLOOR_5_DBM=-36$' "$burnin" || fail "the Wi-Fi floors must be -36 dBm on both bands"
+grep -q 'WIFI_FLOOR' "$burnin" && fail "a Wi-Fi floor is back in the image"
 cat >"$tmp_dir/ok.json" <<'JSON'
 {"scans": 3, "scans_taken": 3, "summary": [
   {"band": "2.4GHz", "ssid": "neighbor", "median_dbm": -30}, {"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -31.5},
   {"band": "5GHz", "ssid": "FF-QC", "median_dbm": -36}]}
 JSON
 got=$(wifi_line "$tmp_dir/ok.json")
-[ "$got" = "== Wi-Fi      PASS   FF-QC 2.4GHz -32 dBm (needs -36), 5GHz -36 dBm (needs -36). Room: 2.4GHz: 2 APs, best -30 dBm neighbor; 5GHz: 1 APs, best -36 dBm FF-QC" ] || fail "wifi_line ok: '$got'"
-# The unit read at Senda with its antenna inside the box: both bands heard, at -72 dBm.
+[ "$got" = "== Wi-Fi      READ   FF-QC 2.4GHz -32 dBm, 5GHz -36 dBm; the app judges it. Room: 2.4GHz: 2 APs, best -30 dBm neighbor; 5GHz: 1 APs, best -36 dBm FF-QC" ] || fail "wifi_line ok: '$got'"
+[ "$(wifi_dbm "$tmp_dir/ok.json")" = "-32 -36" ] || fail "wifi_dbm ok: $(wifi_dbm "$tmp_dir/ok.json")"
+# The unit read at Senda with its antenna inside the box: both bands heard,
+# at -72 dBm. Still READ here; the app judges it below the floor.
 cat >"$tmp_dir/weak.json" <<'JSON'
 {"scans": 3, "scans_taken": 3, "summary": [
   {"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -72}, {"band": "2.4GHz", "ssid": "neighbor", "median_dbm": -40},
   {"band": "5GHz", "ssid": "FF-QC", "median_dbm": -72}]}
 JSON
 got=$(wifi_line "$tmp_dir/weak.json")
-[ "$got" = "== Wi-Fi      FAIL   FF-QC 2.4GHz -72 dBm (needs -36), 5GHz -72 dBm (needs -36): check the antenna and where it sits. Room: 2.4GHz: 2 APs, best -40 dBm neighbor; 5GHz: 1 APs, best -72 dBm FF-QC" ] || fail "wifi_line weak: '$got'"
-# One good band does not carry the other: the cellular antenna fitted there had no 5 GHz.
+[[ "$got" == "== Wi-Fi      READ   FF-QC 2.4GHz -72 dBm, 5GHz -72 dBm; "* ]] || fail "wifi_line weak: '$got'"
+# Whole dBm is the floor of the median, never its rounding: -36.5 is -37, so
+# it stays under a -36 floor in the app as it did on the unit.
 cat >"$tmp_dir/weak5.json" <<'JSON'
 {"scans": 3, "scans_taken": 3, "summary": [
   {"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -34}, {"band": "5GHz", "ssid": "FF-QC", "median_dbm": -36.5}]}
 JSON
-got=$(wifi_line "$tmp_dir/weak5.json")
-[[ "$got" == "== Wi-Fi      FAIL   FF-QC 2.4GHz -34 dBm (needs -36), 5GHz -37 dBm (needs -36): "* ]] || fail "wifi_line weak 5 GHz: '$got'"
-# The station not heard on a band fails, with other networks in the room.
+[ "$(wifi_dbm "$tmp_dir/weak5.json")" = "-34 -37" ] || fail "wifi_dbm must floor -36.5 to -37: $(wifi_dbm "$tmp_dir/weak5.json")"
+# The station not heard on a band reads "not heard" ("-" in the QR), with other networks in the room.
 echo '{"scans": 3, "scans_taken": 3, "summary": [{"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -30}, {"band": "5GHz", "ssid": "neighbor", "median_dbm": -40}]}' >"$tmp_dir/oneband.json"
 got=$(wifi_line "$tmp_dir/oneband.json")
-[[ "$got" == "== Wi-Fi      FAIL   FF-QC 2.4GHz -30 dBm (needs -36), 5GHz not heard (needs -36): "* ]] || fail "wifi_line one band: '$got'"
+[[ "$got" == "== Wi-Fi      READ   FF-QC 2.4GHz -30 dBm, 5GHz not heard; "* ]] || fail "wifi_line one band: '$got'"
+[ "$(wifi_dbm "$tmp_dir/oneband.json")" = "-30 -" ] || fail "wifi_dbm one band: $(wifi_dbm "$tmp_dir/oneband.json")"
+# Faults no floor can tune still fail on the unit.
 echo '{"scans": 3, "scans_taken": 2, "summary": []}' >"$tmp_dir/none.json"
 got=$(wifi_line "$tmp_dir/none.json")
 [ "$got" = "== Wi-Fi      FAIL   no access point seen in 3 scans: station needs its access point FF-QC on, else check the antenna leads" ] || fail "wifi_line none: '$got'"
-# A card that takes no scan is a different fault.
+[ "$(wifi_dbm "$tmp_dir/none.json")" = "- -" ] || fail "wifi_dbm none"
 echo '{"scans": 3, "scans_taken": 0, "summary": []}' >"$tmp_dir/dead.json"
 got=$(wifi_line "$tmp_dir/dead.json")
 [ "$got" = "== Wi-Fi      FAIL   the Wi-Fi card took none of 3 scans" ] || fail "wifi_line dead: '$got'"
+# Out of what the app accepts (-127..0) is clamped, not left to break the scan.
+echo '{"scans": 3, "scans_taken": 3, "summary": [{"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -130}, {"band": "5GHz", "ssid": "FF-QC", "median_dbm": 3}]}' >"$tmp_dir/odd.json"
+[ "$(wifi_dbm "$tmp_dir/odd.json")" = "-127 0" ] || fail "wifi_dbm clamp: $(wifi_dbm "$tmp_dir/odd.json")"
+[ "$(wifi_dbm "$tmp_dir/missing.json")" = "- -" ] || fail "wifi_dbm missing file"
+
+# hw_qr: the hardware QR from the two records, never from the text lines.
+qr_checks() { # qr_checks <brightness status|-> <bluetooth strongest|null>
+  jq -n --arg b "$1" --argjson bt "$2" '{checks: ((if $b == "-" then {} else {brightness: {status: $b}} end)
+    + {bluetooth: {status: (if $bt == null then "FAIL" else "READ" end), strongest_dbm: $bt}})}'
+}
+BOARD=FF1-AB12CD34
+qr_checks PASS -64 >"$tmp_dir/c.json"
+[ "$(hw_qr "$tmp_dir/c.json" "$tmp_dir/ok.json")" = "FFT1|hw|FF1-AB12CD34|ok|-32|-36|-64" ] || fail "hw_qr: $(hw_qr "$tmp_dir/c.json" "$tmp_dir/ok.json")"
+for pair in FAIL:fail NO-DDC:noddc SKIP:skip -:-; do
+  qr_checks "${pair%%:*}" null >"$tmp_dir/c.json"
+  [ "$(hw_qr "$tmp_dir/c.json" "$tmp_dir/oneband.json")" = "FFT1|hw|FF1-AB12CD34|${pair#*:}|-30|-|-" ] || \
+    fail "hw_qr brightness ${pair%%:*}: $(hw_qr "$tmp_dir/c.json" "$tmp_dir/oneband.json")"
+done
+# No records at all (the checks died, no Wi-Fi interface): every field "-".
+[ "$(hw_qr "" "")" = "FFT1|hw|FF1-AB12CD34|-|-|-|-" ] || fail "hw_qr without records: $(hw_qr "" "")"
+grep -q 'hardware_json "$id" "done" "$n" "$lines"$'"'"'\\n'"'"'"$wifi" "$(hw_qr "$checks" "$saved")"' "$burnin" || \
+  fail "run_hardware must hand the QR to the page with the done result"
 grep -Eq '^SCANS=3 ' "$burnin" || fail "the factory reading must take 3 scans"
 got=$(wifi_line "$tmp_dir/missing.json")
 [[ "$got" == "== Wi-Fi      FAIL"* ]] || fail "wifi_line missing file: '$got'"
@@ -173,13 +199,13 @@ prune_sessions "$tmp_dir/log" 2
 RUN_DIR="$tmp_dir/run"; mkdir -p "$RUN_DIR"
 # shellcheck disable=SC2034 # read by status_json
 BOARD=FF1-TEST VERSION=3.1.0 STARTED_AT=1000 STARTED_UPTIME=300 AGING_TOTAL=4000 AGING_SESSION=700
-hardware_json abc123 "done" 2 "$(printf '== %-10s %-6s %s\n' Brightness PASS "")"
+hardware_json abc123 "done" 2 "$(printf '== %-10s %-6s %s\n' Brightness PASS "")" "FFT1|hw|FF1-TEST|ok|-30|-31|-60"
 echo /var/log/ff1-burnin/x >"$RUN_DIR/where"; echo 2 >"$RUN_DIR/restarts"; : >"$RUN_DIR/boot_aging_done"
 echo "612.34 1000.00" >"$tmp_dir/uptime"
 # shellcheck disable=SC2034 # read by status_json
 UPTIME="$tmp_dir/uptime"
 got=$(status_json 70 60 null 75 61 null $'3\tGPU reset begin!' present lost item-9 | jq -c '[.board, .started_at, .hardware, .checks[0].status, .sys.cpu_max, .sys.nvme_max, .sys.kernel_errors, .sys.last_error, .sys.wifi, .sys.bt, .sys.restarts, .sys.uptime, .started_uptime, .screen, .aging_total, .aging_session, .boot_aging_done, (.updated_at > 0), has("mode")]')
-[ "$got" = '["FF1-TEST",1000,{"id":"abc123","state":"done","run":2},"PASS",75,null,3,"GPU reset begin!","present","lost",2,612,300,"item-9",4000,700,true,true,false]' ] || fail "status_json: $got"
+[ "$got" = '["FF1-TEST",1000,{"id":"abc123","state":"done","run":2,"qr":"FFT1|hw|FF1-TEST|ok|-30|-31|-60"},"PASS",75,null,3,"GPU reset begin!","present","lost",2,612,300,"item-9",4000,700,true,true,false]' ] || fail "status_json: $got"
 rm -f "$RUN_DIR/hardware.json" "$RUN_DIR/boot_aging_done"
 got=$(status_json null null null null null null $'0\t' unseen unseen "" | jq -c '[.checks, .hardware, .sys.last_error, .screen, .boot_aging_done]')
 [ "$got" = '[[],{"id":null,"state":"idle","run":0},null,null,false]' ] || fail "status_json before any check: $got"
@@ -202,6 +228,8 @@ echo "host label=$2 unit checks"
 [ -e "$FF_TEST_RUN_DIR/hardware.busy" ] && echo held >"$FF_TEST_RUN_DIR/busy-seen"
 printf '== %-10s %-6s %s\n' Brightness PASS "50 -> 80 -> 50" Speakers PLAYED "" Bluetooth FAIL "no adapter"
 echo "-- 蓝牙 失败"
+echo '{"checks": {"brightness": {"status": "PASS"}, "bluetooth": {"status": "FAIL", "strongest_dbm": null}}}' >"$4/checks-$2.json"
+echo "saved $4/checks-$2.json"
 exit 1
 STUB
   cat >"$SCRIPTS/wifi-reading.sh" <<'STUB'
@@ -215,7 +243,9 @@ STUB
   [ -e "$RUN_DIR/busy-seen" ] || fail "the aging music must be held off while the checks run"
   [ -e "$RUN_DIR/hardware.busy" ] && fail "run_hardware must let the aging music start again when done"
   got=$(jq -c '[.id, .state, .run, (.checks | map(.name + " " + .status))]' "$RUN_DIR/hardware.json")
-  [ "$got" = '["abc123","done",1,["Brightness PASS","Speakers PLAYED","Bluetooth FAIL","Wi-Fi PASS"]]' ] || fail "run_hardware: $got"
+  [ "$got" = '["abc123","done",1,["Brightness PASS","Speakers PLAYED","Bluetooth FAIL","Wi-Fi READ"]]' ] || fail "run_hardware: $got"
+  # The QR the phone scans comes with the done result, made from the records.
+  [ "$(jq -r .qr "$RUN_DIR/hardware.json")" = "FFT1|hw|FF1-TEST|ok|-30|-33|-" ] || fail "run_hardware qr: $(jq -r .qr "$RUN_DIR/hardware.json")"
   [ "$(cat "$RUN_DIR/where")" = "$RESULTS" ] || fail "run_hardware must say where the results are"
   # Opening item 7 again runs again, under the new id, with its own logs.
   run_hardware def456
@@ -224,7 +254,7 @@ STUB
   # No Wi-Fi interface: a FAIL line, and the run still ends.
   wait_for_wifi() { return 1; }
   run_hardware ghi789
-  [ "$(jq -c '[.id, .state, (.checks[-1] | .name + " " + .status)]' "$RUN_DIR/hardware.json")" = '["ghi789","done","Wi-Fi FAIL"]' ] || fail "run_hardware with no Wi-Fi"
+  [ "$(jq -c '[.id, .state, (.checks[-1] | .name + " " + .status), .qr]' "$RUN_DIR/hardware.json")" = '["ghi789","done","Wi-Fi FAIL","FFT1|hw|FF1-TEST|ok|-|-|-"]' ] || fail "run_hardware with no Wi-Fi: $(cat "$RUN_DIR/hardware.json")"
 ) || exit 1
 rm -f "$RUN_DIR/hardware.json" "$RUN_DIR/hardware.runs"
 # The trigger loop: the main shell takes each request and runs it.
@@ -519,6 +549,13 @@ new (require('vm').Script)(inline, { filename: 'index.html' });
 // the marked position under FF-QC, and a Bluetooth device within 3 m (#554).
 assert.ok(indexHtml.includes('under its access point FF-QC (on, both bands), with a Bluetooth device within 3 m'), 'the hardware card must state the station requirement');
 assert.ok(indexHtml.includes('在 FF-QC 接入点（已开启、双频）正下方，3 米内要有蓝牙设备'), 'the hardware card must state the station requirement in Chinese');
+// The hardware result: the QR ff1-burnin.sh made (hardware.qr), drawn only for
+// this run; never a green card, since the verdict is the phone's
+// (docs/plans/factory-hw-floors.md); the app version it needs is named.
+assert.ok(inline.includes("const qr = mine && h.qr ? `<div id=\"qr\">${qrSvg(h.qr)}</div>` : '';"), 'the result card must draw hardware.qr for this run only');
+assert.ok(inline.includes("bad ? 'bad' : 'wait');"), 'the hardware result card must not be green');
+assert.ok(!/hwPayload|FFT1\|hw/.test(inline), 'the page must not build the hardware QR itself');
+assert.ok(indexHtml.includes('FF Factory QC (version 1.0.4 or later'), 'the result card must name the app version it needs');
 // The pointer never shows: a clear layer over everything, iframes included,
 // with no pointer of its own (owner, 2026-12-07).
 assert.ok(/#shield \{ position: fixed; inset: 0; z-index: 2147483647; cursor: none;/.test(indexHtml), 'the pointer shield must cover the page with cursor: none');
@@ -687,10 +724,10 @@ for (const text of [B.idPayload('FF1-WWWWWWWW'), B.agingPayload('FF1-WWWWWWWW', 
   assert.ok(qr.getModuleCount() <= 33, `QR too dense: ${qr.getModuleCount()} modules`);
 }
 // What index.html shows: the payloads above, at the error level tested here,
-// and no QR on the hardware result.
+// and on the hardware result the QR ff1-burnin.sh made (hardware.qr).
 assert.ok(indexHtml.includes("qrcode(0, 'M')") && indexHtml.includes('qrSvg(B.idPayload(id))') && indexHtml.includes('qrSvg(B.agingPayload(boardId(), total))'));
-assert.strictEqual((indexHtml.match(/qrSvg\(/g) || []).length, 3, 'two QR codes and the function: none on the hardware result');
-assert.ok(!('qrText' in B), 'the hardware result carries no QR text');
+assert.strictEqual((indexHtml.match(/qrSvg\(/g) || []).length, 4, 'three QR codes (id, aging, hardware) and the function');
+assert.ok(!('qrText' in B), 'burnin.js builds no hardware QR text: ff1-burnin.sh makes it (hw_qr)');
 // The page never reads a key itself: every key goes through B.step.
 assert.strictEqual((indexHtml.match(/e\.key/g) || []).length, 1, 'keys are read in one place');
 assert.ok(indexHtml.includes("const ev = { type: 'key', key: e.key, repeat: e.repeat };"));

@@ -341,17 +341,19 @@ out=$(check bluetooth) && fail "bluetooth without busctl did not report a skip"
 expect "bluetooth without busctl" '^== Bluetooth +SKIP +busctl is not on this image' "$out"
 
 bluez_stubs
-out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=heard check bluetooth) || fail "a discovery that heard devices did not pass:
+out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=heard check bluetooth) || fail "a discovery that heard devices did not read:
 $out"
-expect "bluetooth pass" '^== Bluetooth +PASS +adapter 3C:3B:AD:00:00:01 works; 2 devices heard in 12 s, strongest -48 dBm \(top: -48 -71\)' "$out"
+expect "bluetooth read" '^== Bluetooth +READ +strongest -48 dBm, 2 devices heard in 12 s \(top: -48 -71; adapter 3C:3B:AD:00:00:01\); the app judges it' "$out"
 [ "$(cat "$tmp_dir/discovery.log")" = "/org/bluez/hci0 12" ] || fail "the discovery ran on the wrong adapter or window"
 
-# Heard, but faintly: an antenna shut in metal still hears a device or two.
-# The strongest has to reach the floor.
-grep -Eq '^BT_FLOOR_DBM=-70$' "$unit_checks" || fail "the Bluetooth floor must be -70 dBm"
+# Heard, but faintly: still READ. The level is the app's to judge against the
+# floor in its admin page (docs/plans/factory-hw-floors.md); no floor is in
+# the image.
+grep -q 'BT_FLOOR' "$unit_checks" && fail "a Bluetooth floor is back in the image"
 sed 's/"data":-48/"data":-78/; s/"data":-71/"data":-82/' "$tmp_dir/bluez.heard" > "$tmp_dir/bluez.faint"
-out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=faint check bluetooth) && fail "a discovery that heard only faint devices passed"
-expect "faint" '^== Bluetooth +FAIL +too weak: strongest -78 dBm \(needs -70\), 2 devices heard in 12 s: station keeps a Bluetooth device within 3 m, else check the antenna and where it sits \(adapter 3C:3B:AD:00:00:01\)' "$out"
+out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=faint check bluetooth) || fail "a faint discovery did not read:
+$out"
+expect "faint" '^== Bluetooth +READ +strongest -78 dBm, 2 devices heard' "$out"
 
 # Nothing heard fails, and the line names the station's requirement first.
 out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=quiet check bluetooth) && fail "a discovery that heard nothing passed"
@@ -394,7 +396,7 @@ jq -e '.label == "r1" and .serial == "B2-0007" and (.hostname | length > 0) and 
   and .checks.brightness.status == "PASS" and .checks.brightness.original == 40
   and .checks.brightness.steps == [{set: 25, read: 25}, {set: 75, read: 75}] and .checks.brightness.restored == 40
   and .checks.speakers.status == "PLAYED" and .checks.speakers.sink == "alsa_output.hdmi-stereo"
-  and .checks.bluetooth.status == "PASS" and .checks.bluetooth.count == 2 and .checks.bluetooth.strongest_dbm == -48
+  and .checks.bluetooth.status == "READ" and .checks.bluetooth.count == 2 and .checks.bluetooth.strongest_dbm == -48
   and .checks.bluetooth.devices[0] == {address: "AA:00:00:00:00:02", rssi_dbm: -48, name: "phone"}' "$saved" >/dev/null || \
   fail "the saved record is wrong: $(cat "$saved")"
 case "$(basename "$saved")" in

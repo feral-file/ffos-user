@@ -28,8 +28,10 @@ rule here.
 2. The nine items, their order and what each shows, as in §4.2.
 3. The nine points are circles P1–P9 as on the line's sheet (centers at
    10/50/90 %), not the crosses at 1/6, 1/2, 5/6.
-4. The hardware test shows its result and carries no QR; a person ticks the
-   phone.
+4. The hardware test shows its result and a QR of brightness, Wi-Fi and
+   Bluetooth, which the phone judges against the floors in its admin page; a
+   person ticks only the speakers (owner, 2026-12-07, replacing "no QR";
+   `factory-hw-floors.md`).
 5. Item 8 is the black/gray loop left on any key, filmed for a few seconds.
 6. Item 9 loops aging with the timer moving between the four corners, then
    shows the total and a QR of it. No minimum aging time.
@@ -60,7 +62,8 @@ boot menu. After this change one entry runs everything: a device QR, ten
 minutes of aging, then a menu of nine tests that all return to the menu.
 
 The unit stays offline for the test. The screen is the only channel from the
-unit to the phone: two QR codes (the device ID, the aging total).
+unit to the phone: three QR codes (the device ID, the hardware result, the
+aging total).
 
 ## 2. Current behavior (ffos-user and ffos `develop`, 2026-12-04)
 
@@ -186,19 +189,36 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
 - The result is held until a key. Keys are ignored while the checks run, so
   a check is never cut mid-way (the brightness check must put the panel back
   to its level).
-- No QR on the result. A person reads the screen and ticks the phone.
+- **The result carries a QR** (`factory-hw-floors.md`):
+  `FFT1|hw|<deviceID>|<brightness>|<wifi 2.4GHz>|<wifi 5GHz>|<bluetooth>`.
+  - Brightness is the unit's own verdict: `ok`, `fail`, `noddc`, `skip`,
+    or `-` when the check never reported.
+  - The readings are the station access point `FF-QC` on each band and the
+    strongest Bluetooth device, as whole dBm (the median's floor), or `-`
+    when not heard.
+  - `ff1-burnin.sh` makes it from the records (`hw_qr`). The page only draws
+    it.
+  - The phone judges brightness, Wi-Fi and Bluetooth against the floors
+    set in the factory app's admin page. A person listens and ticks only
+    the speakers.
+- **The unit judges no level.** The Wi-Fi and Bluetooth lines are READ, and
+  the card is red only for a fault no floor can tune; it is never green.
+  These faults still FAIL on the unit:
+  - a card that took no scans;
+  - no access point at all;
+  - nothing heard on Bluetooth;
+  - no adapter.
 - **The station has its own access point and a Bluetooth device, and the
-  unit sits at the marked position** (#554). The antennas pass on how
-  strongly they hear, not on hearing something: an antenna shut in the rear
-  box still hears a little. Wi-Fi passes when the station's access point
-  `FF-QC` reads at least -36 dBm on each band (an FF1 at the marked position
-  read -26, Senda 2026-12-07, less 10 dB for the scan-to-scan wander); a
-  band where `FF-QC` is not heard fails, and another network, however
-  strong, passes nothing. Bluetooth fails when its strongest device is under
-  -70 dBm, so the station keeps one within 3 m. Another station needs its
-  own FF1 reading before these floors hold there. The running screen says
-  so, and each FAIL line names the requirement before the antenna. No
-  credentials are needed. The Wi-Fi reading takes 3 scans.
+  unit sits at the marked position.** The antennas are proved by how
+  strongly they hear, not by hearing something: an antenna shut in the rear
+  box still hears a little.
+  - Wi-Fi reads only the station's `FF-QC`, so another network, however
+    strong, counts for nothing.
+  - The floors start at -36 dBm on each band and -70 dBm for Bluetooth: an
+    FF1 at the marked position read -26 at Senda on 2026-12-07, less 10 dB
+    for the scan-to-scan wander. They are moved in the admin page.
+  - The station keeps a Bluetooth device within 3 m.
+  - No credentials are needed. The Wi-Fi reading takes 3 scans.
 - The session folder and the copy to a results stick stay as they are.
 
 ### 4.5 Page and script
