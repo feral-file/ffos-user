@@ -28,8 +28,10 @@ rule here.
 2. The nine items, their order and what each shows, as in §4.2.
 3. The nine points are circles P1–P9 as on the line's sheet (centers at
    10/50/90 %), not the crosses at 1/6, 1/2, 5/6.
-4. The hardware test shows its result and carries no QR; a person ticks the
-   phone.
+4. The hardware test shows its result and a QR of brightness, Wi-Fi and
+   Bluetooth, which the phone judges against the floors in its admin page; a
+   person ticks only the speakers (owner, 2026-12-07, replacing "no QR";
+   `factory-hw-floors.md`).
 5. Item 8 is the black/gray loop left on any key, filmed for a few seconds.
 6. Item 9 loops aging with the timer moving between the four corners, then
    shows the total and a QR of it. No minimum aging time.
@@ -60,7 +62,8 @@ boot menu. After this change one entry runs everything: a device QR, ten
 minutes of aging, then a menu of nine tests that all return to the menu.
 
 The unit stays offline for the test. The screen is the only channel from the
-unit to the phone: two QR codes (the device ID, the aging total).
+unit to the phone: three QR codes (the device ID, the hardware result, the
+aging total).
 
 ## 2. Current behavior (ffos-user and ffos `develop`, 2026-12-04)
 
@@ -144,7 +147,9 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
 ### 4.3 Aging
 
 - "Aging" is the existing load loop: the display-check slides, the two WebGL
-  works and the 4K HEVC clip, in a new random order each round, judged as
+  works and the HEVC clip (4096 × 4096, 30 fps, 10-bit: an excerpt of
+  Refik Anadol Studio's *Machine Hallucinations — Coral — Emergence #1*, square
+  like the panel), in a new random order each round, judged as
   today. No new video is added; the asset budget stays.
 - The corner dot stays: green or latched red, the running time in it, a
   different corner each segment.
@@ -168,6 +173,15 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
   `FFT1|aging|<deviceID>|<total seconds>`. The device ID in the code lets
   the phone refuse a scan from the unit next to it.
 - There is no minimum aging time.
+- **Aging plays music** (owner, 2026-12-07): the speaker-test clip
+  (`burnin/speaker-test/`, 20 s, #557) loops on both speakers through boot
+  aging and item 9, at 40 % (quieter than the hardware test's 63 %: a line
+  of units ages side by side). It is not judged; a person on the line hears
+  a unit that plays nothing, or one that buzzes. `ff1-burnin.sh` starts
+  `unit-checks.sh aging-sound` when the reported screen is an aging one and
+  stops it, volume put back, when it is not, and before the hardware test,
+  which holds it off until done (`hardware.busy` under a lock: a late
+  sampler start cannot play over the speaker check, PR #560 review F1).
 
 ### 4.4 Hardware test
 
@@ -177,14 +191,36 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
 - The result is held until a key. Keys are ignored while the checks run, so
   a check is never cut mid-way (the brightness check must put the panel back
   to its level).
-- No QR on the result. A person reads the screen and ticks the phone.
-- **The station must have a Bluetooth device and a Wi-Fi hotspot in range.**
-  Detecting them is the only proof that the antenna leads are connected, so
-  the Bluetooth check fails when its discovery hears nothing and the Wi-Fi
-  check fails when no access point is seen. The running screen says so, and
-  each FAIL line names the requirement before the antenna lead. A beacon or a
-  phone with Bluetooth on, and any access point, are enough; no credentials
-  are needed. The Wi-Fi reading takes 3 scans.
+- **The result carries a QR** (`factory-hw-floors.md`):
+  `FFT1|hw|<deviceID>|<brightness>|<wifi 2.4GHz>|<wifi 5GHz>|<bluetooth>`.
+  - Brightness is the unit's own verdict: `ok`, `fail`, `noddc`, `skip`,
+    or `-` when the check never reported.
+  - The readings are the station access point `FF-QC` on each band and the
+    strongest Bluetooth device, as whole dBm (the median's floor), or `-`
+    when not heard.
+  - `ff1-burnin.sh` makes it from the records (`hw_qr`). The page only draws
+    it.
+  - The phone judges brightness, Wi-Fi and Bluetooth against the floors
+    set in the factory app's admin page. A person listens and ticks only
+    the speakers.
+- **The unit judges no level.** The Wi-Fi and Bluetooth lines are READ, and
+  the card is red only for a fault no floor can tune; it is never green.
+  These faults still FAIL on the unit:
+  - a card that took no scans;
+  - no access point at all;
+  - nothing heard on Bluetooth;
+  - no adapter.
+- **The station has its own access point and a Bluetooth device, and the
+  unit sits at the marked position.** The antennas are proved by how
+  strongly they hear, not by hearing something: an antenna shut in the rear
+  box still hears a little.
+  - Wi-Fi reads only the station's `FF-QC`, so another network, however
+    strong, counts for nothing.
+  - The floors start at -36 dBm on each band and -70 dBm for Bluetooth: an
+    FF1 at the marked position read -26 at Senda on 2026-12-07, less 10 dB
+    for the scan-to-scan wander. They are moved in the admin page.
+  - The station keeps a Bluetooth device within 3 m.
+  - No credentials are needed. The Wi-Fi reading takes 3 scans.
 - The session folder and the copy to a results stick stay as they are.
 
 ### 4.5 Page and script
@@ -217,6 +253,11 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
 - **Keys never reach a segment's page.** The test page takes every key of
   the frame in the capture phase: display-check's own key handler would
   otherwise stop its slides on a key the test ignores.
+- **The pointer never shows, mouse or no mouse** (owner, 2026-12-07). A
+  clear layer over the whole page (`#shield`, `cursor: none`) takes every
+  pointer event, so no iframe sets its own pointer and nothing is clicked;
+  `ff1-burnin.sh` gives cage a theme of clear pointers (`blank_cursors`)
+  for the moment before the page is up.
 - **A Chromium restart resumes.** The page reads `status.json` first and
   goes to the menu when `boot_aging_done` is set, otherwise to the QR.
   `boot_aging_done` lives in `RUN_DIR` (RAM): each boot ages again. The

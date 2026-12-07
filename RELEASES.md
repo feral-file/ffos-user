@@ -23,6 +23,45 @@ Once the update is available on its release channel, follow the
 [post-release device health check](docs/post-release-health-check.md) and record
 the results in the private issue tracker.
 
+## 3.2.2 — full-image Staging build request
+
+After `develop` is promoted to `staging`, the release operator dispatches
+`feral-file/ffos` workflow `build-image-to-cf.yml` on `staging`. No agent
+dispatches it. `ffos` has no change since 3.2.1 (`develop` equals `staging`).
+
+| Input | Value |
+| --- | --- |
+| version | 3.2.2 |
+| environment | Staging |
+| ffos_user_ref | staging (the SHA after promotion, recorded here once known) |
+| pacman_snapshot | 2026/07/13 |
+| dev_iso | false |
+| update_min_version | true |
+| update_required_version | false |
+| update_recovery_version | false |
+
+- **Why full-image.** The diff against `release` (`f2991a03`, 3.2.1) touches
+  both rails: `components/**` (feral-controld) and `users/feralfile/**`
+  (factory burn-in page, `ff1-burnin.sh`, `unit-checks.sh`, the speaker-test
+  clip).
+- **Contents.** `web3://` works read by contract call, and one device-local
+  seam for onchfs and web3 (#481, feral-file#3599); the factory hardware
+  test's Wi-Fi and Bluetooth reading, the speaker-test music, the aging
+  music and the hidden pointer (#554, #557, #560, #561).
+- **Update flags.** `update_min_version: true` matches the 3.2.1 Staging
+  build. The Production request keeps all three `false`.
+- **Before promoting to `release`.** Bench the Staging image:
+  - a 3.2.1 → 3.2.2 OTA;
+  - an onchfs work still displays;
+  - both measured `web3://` works display (Digital Soul,
+    `web3://0x4f32740cf412d647a622ba27c36fa4b76f71601f:1/artpiece`, and an
+    Art Blocks `getTokenHtml` work), and play again with the WAN unplugged.
+    For the Art Blocks read, check in the controld log which node answered
+    and which confirmed it. A node that refuses the call for its gas cap
+    fails the read with a disagreement only if it words the refusal as a
+    revert; any other error just skips that node, so the work can play
+    with no node having confirmed it.
+
 ## 3.2.1 — full-image Production release request
 
 The Production run of the Staging build below, after `staging` is promoted to
