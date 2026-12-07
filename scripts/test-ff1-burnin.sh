@@ -187,7 +187,6 @@ echo "saved $6/wifi-$2.json"
 STUB
   wait_for_wifi() { echo wlan0; }
   copy_to_stick() { :; }
-  music_from_stick() { :; }
   run_hardware abc123
   got=$(jq -c '[.id, .state, .run, (.checks | map(.name + " " + .status))]' "$RUN_DIR/hardware.json")
   [ "$got" = '["abc123","done",1,["Brightness PASS","Speakers PLAYED","Bluetooth FAIL","Wi-Fi PASS"]]' ] || fail "run_hardware: $got"
@@ -313,25 +312,6 @@ for ip in $(hostname -I 2>/dev/null); do
   curl -s -m 2 -o /dev/null "http://$ip:$port/burnin/index.html" && fail "the server answers on $ip: it must bind loopback only"
 done
 kill "$server_pid" 2>/dev/null; server_pid=""
-
-# music_from_stick: qc-music.wav on the stick is copied to MUSIC_DIR and its path
-# printed; no file, or no stick, prints nothing. The stick is unmounted again.
-(
-  MUSIC_DIR="$tmp_dir/music-run"; MOUNT="$tmp_dir/music-mnt"; mkdir -p "$MUSIC_DIR" "$MOUNT"
-  results_stick() { echo /dev/sdz1; }
-  mount() { echo "mount $*" >>"$tmp_dir/music.log"; }
-  umount() { echo "umount $*" >>"$tmp_dir/music.log"; }
-  [ -z "$(music_from_stick)" ] || fail "music_from_stick found a file on an empty stick"
-  echo RIFF >"$MOUNT/qc-music.wav"
-  [ "$(music_from_stick)" = "$MUSIC_DIR/ff1-qc-music.wav" ] || fail "music_from_stick did not hand over the file"
-  [ -r "$MUSIC_DIR/ff1-qc-music.wav" ] || fail "music_from_stick did not copy the file"
-  grep -q "^mount -o ro /dev/sdz1 " "$tmp_dir/music.log" || fail "the stick must be mounted read-only"
-  [ "$(grep -c '^umount ' "$tmp_dir/music.log")" = "$(grep -c '^mount ' "$tmp_dir/music.log")" ] || fail "music_from_stick left the stick mounted"
-  results_stick() { return 1; }
-  [ -z "$(music_from_stick)" ] || fail "music_from_stick found a file with no stick"
-  [ ! -e "$MUSIC_DIR/ff1-qc-music.wav" ] || fail "an old copy of the music survived a run with no stick"
-) || exit 1
-grep -Fq 'FF_QC_MUSIC=$(music_from_stick) bash "$SCRIPTS/unit-checks.sh"' "$burnin" || fail "the unit checks must be handed the station's music"
 
 # results_stick: removable, unmounted, FAT/exFAT partitions, never on a disk
 # that carries an iso9660 partition (an installer stick left plugged in).

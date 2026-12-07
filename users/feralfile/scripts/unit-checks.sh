@@ -29,7 +29,10 @@ TEST_VOLUME=63      # percent; the image's default volume (.start-services.sh)
 # Long enough, and far enough apart, for a person at the panel to place each tone.
 TONE_SECONDS=4
 TONE_GAP=2          # seconds of silence between the left and the right tone
-MUSIC_SECONDS=20    # of the station's music file, when the burn-in hands one over
+MUSIC_SECONDS=20    # the speaker-test music, after the two tones
+# The music: burnin/speaker-test/electric-rock.ogg beside this folder on the
+# image (CC0, see its README). A missing file leaves the check at its tones.
+MUSIC_FILE="${FF_SPEAKER_MUSIC:-${BASH_SOURCE[0]%/*}/../burnin/speaker-test/electric-rock.ogg}"
 BT_WINDOW=12        # seconds; one BR/EDR inquiry is 10.24 s
 AUDIO_USER="${FF_AUDIO_USER:-feralfile}" # owns the PulseAudio the player uses
 
@@ -236,12 +239,12 @@ tone() {
   }'
 }
 
-# music <sink>: the first MUSIC_SECONDS of the WAV file in FF_QC_MUSIC, on both
-# speakers. The tones tell left from right; music shakes the panel, so a
-# buzz or a rattle shows. Cut off by timeout (124) or ended sooner: both played.
+# music <sink>: MUSIC_FILE on both speakers, MUSIC_SECONDS at most. The tones
+# tell left from right; music shakes the panel, so a buzz or a rattle shows.
+# Cut off by timeout (124) or ended by itself: both played.
 music() {
   local rc=0
-  pa $((MUSIC_SECONDS + 10)) timeout "$MUSIC_SECONDS" pacat "--device=$1" --playback --file-format=wav "$FF_QC_MUSIC" >/dev/null 2>&1 || rc=$?
+  pa $((MUSIC_SECONDS + 10)) timeout $((MUSIC_SECONDS + 2)) pacat "--device=$1" --playback --file-format "$MUSIC_FILE" >/dev/null 2>&1 || rc=$?
   [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]
 }
 
@@ -303,8 +306,7 @@ check_speakers() {
   echo "Speakers: >>> RIGHT speaker, HIGH tone, now"
   zh "扬声器：>>> 右扬声器，高音，正在播放"
   play right 880 "$sink" || played=0
-  # The station's music, when ff1-burnin.sh found qc-music.wav on the USB stick.
-  if [ "$played" -eq 1 ] && [ -n "${FF_QC_MUSIC:-}" ] && [ -r "$FF_QC_MUSIC" ]; then
+  if [ "$played" -eq 1 ] && [ -r "$MUSIC_FILE" ]; then
     sleep "$TONE_GAP"
     echo "Speakers: >>> MUSIC, both speakers, $MUSIC_SECONDS s: listen for a buzz or a rattle"
     zh "扬声器：>>> 音乐，左右同时播放 $MUSIC_SECONDS 秒：请听有没有杂音或震动声"
@@ -314,8 +316,8 @@ check_speakers() {
     result Speakers FAIL "the tones played, but the volume could not be put back on $sink (it is at $level, unmuted)" \
       "测试音已播放，但 $sink 的音量调不回去（现在是 $level，未静音）"
   elif [ "$with_music" = failed ]; then
-    result Speakers FAIL "the tones played, but the music file could not be played: qc-music.wav on the USB stick must be a WAV file" \
-      "测试音已播放，但音乐文件无法播放：U 盘上的 qc-music.wav 必须是 WAV 文件"
+    result Speakers FAIL "the tones played, but the music could not be played to $sink" \
+      "测试音已播放，但无法向 $sink 播放音乐"
   elif [ "$with_music" = 1 ]; then
     result Speakers PLAYED "listen: low tone LEFT, then high tone RIGHT, each from its own side only; then music from both, with no buzz or rattle (output $sink, volume $level)" \
       "请听：先是左边低音，再是右边高音，每个音只能从它那一侧发出；然后左右同时播放音乐，不能有杂音或震动声（输出 $sink，音量 $level）"
