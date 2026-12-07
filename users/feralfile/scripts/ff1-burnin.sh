@@ -50,19 +50,16 @@ UPTIME="${FF_UPTIME:-/proc/uptime}"
 MOUNT=/mnt/ff1-burnin
 BURNIN_PORT=8180     # loopback only; nothing else listens on this boot
 SCANS=3              # Wi-Fi scans in the reading: enough for a median, and 10 took over a minute
-# The Wi-Fi bar: on each band the test station's own access point has to be
-# heard at that band's floor or stronger. The station keeps one dual-band
-# access point named WIFI_STATION_SSID on the ceiling above the assembly line,
-# and the unit is tested at the marked position under it: 14 dB is lost by
-# the far end of the line. The floors are what an FF1 reads at that station, less 10 dB
-# (a reading wanders that much between scans): the art panel has to hear what
-# an FF1 hears. At Senda on 2026-12-04 a panel with its antenna shut in the
-# aluminum rear box read -72 dBm on both bands, 24 dB under the FF1 beside
-# it, and passed on "an access point was seen". At the marked position an FF1
-# read -26 dBm on both bands (Senda, 2026-12-07).
+# The Wi-Fi reading is of the test station's own access point, on each band.
+# The station keeps one dual-band access point named WIFI_STATION_SSID on the
+# ceiling above the assembly line, and the unit is tested at the marked
+# position under it: 14 dB is lost by the far end of the line. The unit only
+# reads the level: the factory app judges it against the floors set in its
+# admin page (docs/plans/factory-hw-floors.md), so the line can move them
+# without an image. At Senda on 2026-12-04 a panel with its antenna shut in
+# the aluminum rear box read -72 dBm on both bands, 24 dB under the FF1 beside
+# it; at the marked position an FF1 read -26 dBm on both (2026-12-07).
 WIFI_STATION_SSID="FF-QC"
-WIFI_FLOOR_24_DBM=-36
-WIFI_FLOOR_5_DBM=-36
 SAMPLE_SECONDS=5
 KEEP_SESSIONS=20     # older session folders in LOG_ROOT are removed
 # The screens whose time counts as aging: boot aging and menu item 9. The
@@ -143,25 +140,56 @@ checks_json() {
     jq -R -s 'split("\n") | map(select(length > 0) | split("\t") | {name: .[0], status: .[1], detail: (.[2] // "")})'
 }
 
+# WIFI_BANDS: the bands read, in the order of the hardware QR.
+WIFI_BANDS='["2.4GHz", "5GHz"]'
+
+# wifi_dbm <reading.json> -> "<2.4GHz> <5GHz>": the station's access point on
+# each band as whole dBm, "-" where it was not heard. Whole dBm is the
+# median's floor, never its rounding: for a whole-number floor F the app's
+# floor(x) >= F holds exactly when x >= F, so -36.5 stays under -36. Kept in
+# -127..0, which is what the app accepts.
+wifi_dbm() {
+  jq -r --arg ssid "$WIFI_STATION_SSID" --argjson bands "$WIFI_BANDS" '
+    . as $r | $bands | map(. as $b
+      | ([$r.summary[]? | select(.band == $b and .ssid == $ssid) | .median_dbm] | max)
+      | if . == null then "-" else (floor | if . < -127 then -127 elif . > 0 then 0 else . end | tostring) end)
+    | join(" ")' "$1" 2>/dev/null || echo "- -"
+}
+
 # wifi_line <reading.json>: one result line from a wifi-reading.sh record:
-# the station's access point on each band against that band's floor. Both
-# readings come first in the line, then the room (per band the access points
-# seen and the strongest, by name). A band where the station is not heard fails, and
-# a room with nothing in it tells a card that would not scan.
+# READ, the station's access point on each band, then the room (per band the
+# access points seen and the strongest, by name). The level is the app's to
+# judge. What no floor can tune fails here: a card that took no scans, and a
+# room with nothing in it (no access point at all: the antenna leads, or the
+# station's access point is off).
 wifi_line() {
-  jq -r --arg ssid "$WIFI_STATION_SSID" --argjson f24 "$WIFI_FLOOR_24_DBM" --argjson f5 "$WIFI_FLOOR_5_DBM" '
+  jq -r --arg ssid "$WIFI_STATION_SSID" --argjson bands "$WIFI_BANDS" '
     . as $r
     | ($r.summary | group_by(.band) | map((max_by(.median_dbm)) as $top | "\(.[0].band): \(length) APs, best \($top.median_dbm | floor) dBm \(($top.ssid // "") | if . == "" then "(hidden)" else . end)") | join("; ")) as $room
-    | [("2.4GHz", $f24), ("5GHz", $f5)] as [$b1, $n1, $b2, $n2]
-    | [[$b1, $n1], [$b2, $n2]] | map(. as [$b, $need]
+    | ($bands | map(. as $b
         | ([$r.summary[] | select(.band == $b and .ssid == $ssid) | .median_dbm] | max) as $m
-        | {ok: ($m != null and $m >= $need),
-           text: (if $m == null then "\($b) not heard (needs \($need))" else "\($b) \($m | floor) dBm (needs \($need))" end)}) as $bands
-    | ($bands | map(.text) | join(", ")) as $read
+        | if $m == null then "\($b) not heard" else "\($b) \($m | floor) dBm" end) | join(", ")) as $read
     | if ($r.summary | length) == 0 and ($r.scans_taken // 0) == 0 then "== Wi-Fi      FAIL   the Wi-Fi card took none of \($r.scans) scans"
       elif ($r.summary | length) == 0 then "== Wi-Fi      FAIL   no access point seen in \($r.scans) scans: station needs its access point \($ssid) on, else check the antenna leads"
-      elif ($bands | all(.ok)) then "== Wi-Fi      PASS   \($ssid) \($read). Room: \($room)"
-      else "== Wi-Fi      FAIL   \($ssid) \($read): check the antenna and where it sits. Room: \($room)" end' "$1" 2>/dev/null || echo "== Wi-Fi      FAIL   the reading could not be read"
+      else "== Wi-Fi      READ   \($ssid) \($read); the app judges it. Room: \($room)" end' "$1" 2>/dev/null || echo "== Wi-Fi      FAIL   the reading could not be read"
+}
+
+# hw_qr <checks.json> <reading.json> -> the hardware QR the phone scans,
+# FFT1|hw|<deviceID>|<brightness>|<wifi 2.4GHz>|<wifi 5GHz>|<bluetooth>
+# (docs/plans/factory-hw-floors.md; the factory app parses it strictly, so
+# change both together). Made here from the records, never parsed from the
+# "== " lines, which are for people. Either file may be missing or empty: what
+# it would have said is "-", which the app judges not OK.
+#   brightness  the unit's own verdict: ok | fail | noddc | skip | -
+#   readings    whole dBm in -127..0, or - (not heard, not measured)
+hw_qr() {
+  local b bt w
+  b=$(jq -r '.checks.brightness.status // empty' "$1" 2>/dev/null)
+  case "$b" in PASS) b=ok ;; FAIL) b=fail ;; NO-DDC) b=noddc ;; SKIP) b=skip ;; *) b=- ;; esac
+  bt=$(jq -r '.checks.bluetooth.strongest_dbm // empty | floor | if . < -127 then -127 elif . > 0 then 0 else . end' "$1" 2>/dev/null)
+  [[ "$bt" =~ ^-?[0-9]+$ ]] || bt=-
+  if [ -s "$2" ]; then w=$(wifi_dbm "$2"); else w="- -"; fi
+  printf 'FFT1|hw|%s|%s|%s|%s\n' "$BOARD" "$b" "${w// /|}" "$bt"
 }
 
 # temps -> "cpu gpu nvme" in whole °C, "null" for a sensor that is not there.
@@ -251,8 +279,10 @@ aging_step() {
 
 # hardware_json <id> <state> <run> <result lines>: the unit checks' run as the
 # page reads it, in one file so the id and the results always match.
+# [qr]: the hardware QR, once the run is done; the page only draws it.
 hardware_json() {
-  checks_json "$4" | jq --arg id "$1" --arg state "$2" --argjson run "$3" '{id: $id, state: $state, run: $run, checks: .}' >"$RUN_DIR/hardware.json.tmp" &&
+  checks_json "$4" | jq --arg id "$1" --arg state "$2" --argjson run "$3" --arg qr "${5:-}" \
+    '{id: $id, state: $state, run: $run, qr: (if $qr == "" then null else $qr end), checks: .}' >"$RUN_DIR/hardware.json.tmp" &&
     mv -f "$RUN_DIR/hardware.json.tmp" "$RUN_DIR/hardware.json"
 }
 
@@ -398,7 +428,7 @@ take_request() {
 # page ignores keys until then, so a run is never cut mid-way: the brightness
 # check must put the panel back to its level.
 run_hardware() {
-  local id=$1 n line progress="" lines out saved wifi iface copied
+  local id=$1 n line progress="" lines out saved="" wifi iface copied checks
   n=$(($(read_count "$RUN_DIR/hardware.runs") + 1)); echo "$n" >"$RUN_DIR/hardware.runs"
   hardware_json "$id" running "$n" ""
   { flock 9; : >"$RUN_DIR/hardware.busy"; } 9>"$RUN_DIR/aging-sound.lock"
@@ -420,7 +450,8 @@ run_hardware() {
   sync
   copied=$(copy_to_stick "$RESULTS")
   if [ -n "$copied" ]; then echo "$RESULTS and $copied" >"$RUN_DIR/where"; else echo "$RESULTS" >"$RUN_DIR/where"; fi
-  hardware_json "$id" "done" "$n" "$lines"$'\n'"$wifi"
+  checks=$(sed -n 's/^saved //p' "$RESULTS/unit-checks.r$n.log" 2>/dev/null | tail -n 1)
+  hardware_json "$id" "done" "$n" "$lines"$'\n'"$wifi" "$(hw_qr "$checks" "$saved")"
   rm -f "$RUN_DIR/hardware.busy"
 }
 
