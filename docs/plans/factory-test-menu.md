@@ -147,7 +147,9 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
 ### 4.3 Aging
 
 - "Aging" is the existing load loop: the display-check slides, the two WebGL
-  works and the 4K HEVC clip, in a new random order each round, judged as
+  works and the HEVC clip (4096 × 4096, 30 fps, 10-bit: an excerpt of
+  Refik Anadol Studio's *Machine Hallucinations — Coral — Emergence #1*, square
+  like the panel), in a new random order each round, judged as
   today. No new video is added; the asset budget stays.
 - The corner dot stays: green or latched red, the running time in it, a
   different corner each segment.

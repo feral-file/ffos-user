@@ -23,12 +23,12 @@ const SEGMENTS = [
   { id: 'slides', seconds: SLIDES_SECONDS, src: '/display-check/index.html', ready: '#stage > *', judged: true },
   { id: 'evolved', seconds: 60, src: '/burnin/load/evolved/index.html', ready: '#overlay:not(:empty)', judged: false },
   { id: 'uneasy', seconds: 60, src: '/burnin/load/uneasy-dream/index.html', ready: 'canvas', judged: false },
-  { id: 'video', seconds: 60, video: '/burnin/load/clip-4k60-hevc10.mp4', judged: true },
+  { id: 'video', seconds: 60, video: '/burnin/load/clip-4096sq30-hevc10.mp4', judged: true },
 ];
 // A segment that is not ready, or a clip that has not started playing, within
 // this long is a failure; the loop moves on to the next segment.
 const START_SECONDS = 15;
-const CLIP_FPS = 60;          // the clip's frame rate
+const CLIP_FPS = 30;          // the clip's frame rate (4096 × 4096 at 30 fps decodes as many pixels a second as 4K at 60)
 const REFRESH_SECONDS = 8;    // the panel rate is measured for this long on a still card (the QR, the menu)
 const WARMUP_SECONDS = 3;     // frames of a segment's first seconds are not judged
 
@@ -72,7 +72,7 @@ function recordSegment(stats, id, frames, seconds, judged) {
 
 // dropAllowance(stats) -> the share of the clip's frames that may drop. A
 // panel slower than the clip cannot show every frame, and Chromium counts the
-// ones it never showed as dropped (half of them at 30 Hz, one in six at 50).
+// ones it never showed as dropped (one in six of them at 25 Hz).
 function dropAllowance(stats) {
   const r = stats.refresh;
   return LIMITS.maxDropShare + (r && r < CLIP_FPS ? 1 - r / CLIP_FPS : 0);
