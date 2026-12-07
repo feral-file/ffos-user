@@ -145,12 +145,12 @@ checks_json() {
 # wifi_line <reading.json>: one result line from a wifi-reading.sh record:
 # the station's access point on each band against that band's floor. Both
 # readings come first in the line, then the room (per band the access points
-# seen and the strongest). A band where the station is not heard fails, and
+# seen and the strongest, by name). A band where the station is not heard fails, and
 # a room with nothing in it tells a card that would not scan.
 wifi_line() {
   jq -r --arg ssid "$WIFI_STATION_SSID" --argjson f24 "$WIFI_FLOOR_24_DBM" --argjson f5 "$WIFI_FLOOR_5_DBM" '
     . as $r
-    | ($r.summary | group_by(.band) | map("\(.[0].band): \(length) APs, best \(map(.median_dbm) | max | floor) dBm") | join("; ")) as $room
+    | ($r.summary | group_by(.band) | map((max_by(.median_dbm)) as $top | "\(.[0].band): \(length) APs, best \($top.median_dbm | floor) dBm \(($top.ssid // "") | if . == "" then "(hidden)" else . end)") | join("; ")) as $room
     | [("2.4GHz", $f24), ("5GHz", $f5)] as [$b1, $n1, $b2, $n2]
     | [[$b1, $n1], [$b2, $n2]] | map(. as [$b, $need]
         | ([$r.summary[] | select(.band == $b and .ssid == $ssid) | .median_dbm] | max) as $m

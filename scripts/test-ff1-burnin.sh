@@ -86,7 +86,7 @@ cat >"$tmp_dir/ok.json" <<'JSON'
   {"band": "5GHz", "ssid": "FF-QC", "median_dbm": -56}]}
 JSON
 got=$(wifi_line "$tmp_dir/ok.json")
-[ "$got" = "== Wi-Fi      PASS   FF-QC 2.4GHz -42 dBm (needs -50), 5GHz -56 dBm (needs -56). Room: 2.4GHz: 2 APs, best -30 dBm; 5GHz: 1 APs, best -56 dBm" ] || fail "wifi_line ok: '$got'"
+[ "$got" = "== Wi-Fi      PASS   FF-QC 2.4GHz -42 dBm (needs -50), 5GHz -56 dBm (needs -56). Room: 2.4GHz: 2 APs, best -30 dBm neighbor; 5GHz: 1 APs, best -56 dBm FF-QC" ] || fail "wifi_line ok: '$got'"
 # The unit read at Senda with its antenna inside the box: both bands heard, at -72 dBm.
 cat >"$tmp_dir/weak.json" <<'JSON'
 {"scans": 3, "scans_taken": 3, "summary": [
@@ -94,7 +94,7 @@ cat >"$tmp_dir/weak.json" <<'JSON'
   {"band": "5GHz", "ssid": "FF-QC", "median_dbm": -72}]}
 JSON
 got=$(wifi_line "$tmp_dir/weak.json")
-[ "$got" = "== Wi-Fi      FAIL   FF-QC 2.4GHz -72 dBm (needs -50), 5GHz -72 dBm (needs -56): check the antenna and where it sits. Room: 2.4GHz: 2 APs, best -40 dBm; 5GHz: 1 APs, best -72 dBm" ] || fail "wifi_line weak: '$got'"
+[ "$got" = "== Wi-Fi      FAIL   FF-QC 2.4GHz -72 dBm (needs -50), 5GHz -72 dBm (needs -56): check the antenna and where it sits. Room: 2.4GHz: 2 APs, best -40 dBm neighbor; 5GHz: 1 APs, best -72 dBm FF-QC" ] || fail "wifi_line weak: '$got'"
 # One good band does not carry the other: the cellular antenna fitted there had no 5 GHz.
 cat >"$tmp_dir/weak5.json" <<'JSON'
 {"scans": 3, "scans_taken": 3, "summary": [
