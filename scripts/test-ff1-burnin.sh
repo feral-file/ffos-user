@@ -42,10 +42,10 @@ fi
 # image stays within its budget (plan §4.4).
 for f in index.html burnin.js qrcode.js load/evolved/index.html load/evolved/main.js \
   load/evolved/vertex.glslv load/evolved/x-zebradoorkijk.glslf load/uneasy-dream/index.html \
-  load/uneasy-dream/p5.min.js load/uneasy-dream/sketch.js load/clip-4k60-hevc10.mp4; do
+  load/uneasy-dream/p5.min.js load/uneasy-dream/sketch.js load/clip-4096sq30-hevc10.mp4; do
   [ -s "$page_dir/$f" ] || fail "burnin/$f is missing"
 done
-for ref in /display-check/index.html /burnin/load/evolved/index.html /burnin/load/uneasy-dream/index.html /burnin/load/clip-4k60-hevc10.mp4; do
+for ref in /display-check/index.html /burnin/load/evolved/index.html /burnin/load/uneasy-dream/index.html /burnin/load/clip-4096sq30-hevc10.mp4; do
   grep -Fq "'$ref'" "$page_dir/burnin.js" || fail "burnin.js no longer plays $ref"
 done
 budget=$((12 * 1024 * 1024))
@@ -501,10 +501,11 @@ assert.strictEqual(B.verdict(good, r30).ok, false, '20 fps on a 30 Hz panel');
 assert.strictEqual(B.withRefresh(B.emptyStats(), 0).refresh, null, 'a failed measurement keeps the default');
 // The 60 fps clip on a 30 Hz panel: half its frames are never shown and count
 // as dropped; that is not a fault. Beyond that allowance it is.
-let v30 = B.recordVideo(B.withRefresh(B.emptyStats(), 30), 1800, 3600);
-assert.strictEqual(B.verdict(good, v30).ok, true, '60 fps clip on a 30 Hz panel');
-v30 = B.recordVideo(B.withRefresh(B.emptyStats(), 30), 2400, 3600);
-assert.strictEqual(B.verdict(good, v30).ok, false, 'too many drops even for 30 Hz');
+let v25 = B.recordVideo(B.withRefresh(B.emptyStats(), 25), 600, 3600);
+assert.strictEqual(B.verdict(good, v25).ok, true, '30 fps clip on a 25 Hz panel');
+v25 = B.recordVideo(B.withRefresh(B.emptyStats(), 25), 900, 3600);
+assert.strictEqual(B.verdict(good, v25).ok, false, 'too many drops even for 25 Hz');
+assert.strictEqual(B.dropAllowance(B.withRefresh(B.emptyStats(), 30)), B.LIMITS.maxDropShare, 'a panel at the clip\'s rate gets no extra allowance');
 assert.strictEqual(B.dropAllowance(B.withRefresh(B.emptyStats(), 75)), B.LIMITS.maxDropShare, 'a faster panel gets no extra allowance');
 
 // Video: more than 1 % dropped, or nothing decoded, is red.
