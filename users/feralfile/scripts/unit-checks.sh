@@ -7,12 +7,19 @@
 #               Nothing listens: the result is PLAYED, and a person judges it.
 #   bluetooth   a discovery on the Bluetooth adapter, which is fed by the Wi-Fi
 #               card's second antenna lead: how many devices, and how strong.
-#               Hearing nothing is a FAIL, because it is the only proof of the
-#               antenna, so the test station must keep a Bluetooth device in
-#               range (the test screen and the plan say so).
+#               Hearing nothing is a FAIL, a fault no level can tune. What is
+#               heard is READ, not judged: the factory app judges the strongest
+#               against the floor set in its admin page (docs/plans/
+#               factory-hw-floors.md), so the station keeps a Bluetooth device
+#               within 3 m.
 #
 #   unit-checks.sh brightness | speakers | bluetooth
 #   unit-checks.sh record <label> [-o OUT_DIR] [-s SERIAL] [-x CHECK]...
+#   unit-checks.sh aging-sound
+#
+# aging-sound is not a check: it plays the speaker-test music on both
+# speakers, over and over, until it is killed (ff1-burnin.sh, while a unit
+# ages), then puts the volume back.
 #
 # record runs all three (-x leaves one out), prints one "== " line per check and
 # saves them as JSON. A check that cannot run says SKIP or FAIL and the next one
@@ -29,6 +36,14 @@ TEST_VOLUME=63      # percent; the image's default volume (.start-services.sh)
 # Long enough, and far enough apart, for a person at the panel to place each tone.
 TONE_SECONDS=4
 TONE_GAP=2          # seconds of silence between the left and the right tone
+MUSIC_SECONDS=20    # the speaker-test music, after the two tones
+# The music: burnin/speaker-test/electric-rock.ogg beside this folder on the
+# image (CC0, see its README). A missing file leaves the check at its tones.
+MUSIC_FILE="${FF_SPEAKER_MUSIC:-${BASH_SOURCE[0]%/*}/../burnin/speaker-test/electric-rock.ogg}"
+# The same music loops through aging (owner, 2026-12-07: aging exercises the
+# speakers too), quieter than the check: a line of units ages side by side
+# for hours.
+AGING_VOLUME=40     # percent
 BT_WINDOW=12        # seconds; one BR/EDR inquiry is 10.24 s
 AUDIO_USER="${FF_AUDIO_USER:-feralfile}" # owns the PulseAudio the player uses
 
@@ -38,6 +53,8 @@ BRIGHTNESS_RESTORE=""                         # the level to put the panel back 
 # killed mid-check, then run again) still knows where the panel belongs.
 BRIGHTNESS_OWED="${FF_STATE_DIR:-${TMPDIR:-/tmp}}/unit-checks.brightness"
 AUDIO_SINK="" AUDIO_VOLUMES="" AUDIO_MUTE=""  # the sink's state to put back
+AUDIO_LEVEL=""                                # what audio_take played at
+PLAYER_PID=""                                 # aging-sound's playback, killed on exit
 AUDIO_UID=""
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -63,7 +80,7 @@ result() {
   STATUS=$2 DETAIL=$3
   printf '== %-10s %-6s %s\n' "$1" "$2" "$3"
   case "$1" in Brightness) name=亮度 ;; Speakers) name=扬声器 ;; Bluetooth) name=蓝牙 ;; *) name=$1 ;; esac
-  case "$2" in PASS) status=通过 ;; FAIL) status=失败 ;; SKIP) status=跳过 ;; PLAYED) status=已播放 ;; NO-DDC) status=无DDC ;; *) status=$2 ;; esac
+  case "$2" in PASS) status=通过 ;; FAIL) status=失败 ;; SKIP) status=跳过 ;; PLAYED) status=已播放 ;; READ) status=已读取 ;; NO-DDC) status=无DDC ;; *) status=$2 ;; esac
   zh "-- $name $status：$4"
 }
 
@@ -235,19 +252,23 @@ tone() {
   }'
 }
 
+# music <sink>: MUSIC_FILE on both speakers, MUSIC_SECONDS at most. The tones
+# tell left from right; music shakes the panel, so a buzz or a rattle shows.
+# Cut off by timeout (124) or ended by itself: both played.
+music() {
+  local rc=0
+  pa $((MUSIC_SECONDS + 10)) timeout $((MUSIC_SECONDS + 2)) pacat "--device=$1" --playback --file-format "$MUSIC_FILE" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]
+}
+
 play() { tone "$1" "$2" | pa 20 pacat "--device=$3" --playback --raw --format=s16le --rate=48000 --channels=2 --channel-map=front-left,front-right 2>/dev/null; }
 
-check_speakers() {
-  local i sink="" volumes="" mute="" level played=1
-  DATA=null
-  for i in pactl pacat gawk; do
-    if ! have "$i"; then result Speakers SKIP "$i is not on this image" "此镜像没有 $i"; return; fi
-  done
+# audio_sink -> the default sink of the PulseAudio the player uses: nothing
+# when no server answers, auto_null when it has no real output. As root it
+# first starts feralfile's user manager, which owns that server.
+audio_sink() {
+  local i sink
   if is_root; then
-    if ! have runuser || ! AUDIO_UID=$(id -u "$AUDIO_USER" 2>/dev/null); then
-      result Speakers SKIP "no $AUDIO_USER user to play the tone as" "没有 $AUDIO_USER 用户可以播放测试音"
-      return
-    fi
     # Under the burn-in nothing has logged feralfile in; its user manager (and
     # the PulseAudio socket in it) may still need starting.
     if ! pa 10 pactl info >/dev/null 2>&1; then
@@ -259,6 +280,47 @@ check_speakers() {
     sink=""
     sleep 1
   done
+  echo "$sink"
+}
+
+# audio_take <sink> <percent>: the sink at the percent, unmuted, with its
+# volume and mute armed for audio_restore first. A sink whose state cannot be
+# read in full is played as it stands, since it could not be put back.
+# AUDIO_LEVEL says which it was.
+audio_take() {
+  local volumes mute
+  volumes=$(pa 10 pactl get-sink-volume "$1" 2>/dev/null |
+    gawk '{ for (i = 1; i < NF; i++) if ($i ~ /^[0-9]+$/ && $(i + 1) == "/") printf "%s ", $i }') || volumes=""
+  mute=$(pa 10 pactl get-sink-mute "$1" 2>/dev/null | gawk '{ print $2; exit }') || mute=""
+  if [ -n "$volumes" ] && { [ "$mute" = yes ] || [ "$mute" = no ]; }; then
+    AUDIO_VOLUMES=$volumes AUDIO_SINK=$1
+    if [ "$mute" = yes ]; then AUDIO_MUTE=1; else AUDIO_MUTE=0; fi
+    pa 10 pactl set-sink-mute "$1" 0 >/dev/null 2>&1 || true
+    pa 10 pactl set-sink-volume "$1" "$2%" >/dev/null 2>&1 || true
+    AUDIO_LEVEL="$2%"
+  else
+    AUDIO_LEVEL="as found"
+  fi
+}
+
+# audio_user: fails when there is no feralfile to play as (root only; sets
+# AUDIO_UID).
+audio_user() {
+  is_root || return 0
+  have runuser && AUDIO_UID=$(id -u "$AUDIO_USER" 2>/dev/null)
+}
+
+check_speakers() {
+  local i sink="" level played=1 with_music=0
+  DATA=null
+  for i in pactl pacat gawk; do
+    if ! have "$i"; then result Speakers SKIP "$i is not on this image" "此镜像没有 $i"; return; fi
+  done
+  if ! audio_user; then
+    result Speakers SKIP "no $AUDIO_USER user to play the tone as" "没有 $AUDIO_USER 用户可以播放测试音"
+    return
+  fi
+  sink=$(audio_sink)
   if [ -z "$sink" ]; then
     result Speakers FAIL "no PulseAudio server answers for $AUDIO_USER, nothing was played" \
       "$AUDIO_USER 的 PulseAudio 没有响应，没有播放任何声音"
@@ -272,20 +334,9 @@ check_speakers() {
   fi
 
   # Play at the image's default volume, unmuted, then put both back: every
-  # channel's own raw volume, and the mute. A sink whose state cannot be read
-  # in full is played as it stands, since it could not be put back.
-  volumes=$(pa 10 pactl get-sink-volume "$sink" 2>/dev/null |
-    gawk '{ for (i = 1; i < NF; i++) if ($i ~ /^[0-9]+$/ && $(i + 1) == "/") printf "%s ", $i }') || volumes=""
-  mute=$(pa 10 pactl get-sink-mute "$sink" 2>/dev/null | gawk '{ print $2; exit }') || mute=""
-  level="as found"
-  if [ -n "$volumes" ] && { [ "$mute" = yes ] || [ "$mute" = no ]; }; then
-    AUDIO_VOLUMES=$volumes AUDIO_SINK=$sink
-    if [ "$mute" = yes ]; then AUDIO_MUTE=1; else AUDIO_MUTE=0; fi
-    pa 10 pactl set-sink-mute "$sink" 0 >/dev/null 2>&1 || true
-    pa 10 pactl set-sink-volume "$sink" "$TEST_VOLUME%" >/dev/null 2>&1 || true
-    level="$TEST_VOLUME%"
-  fi
-
+  # channel's own raw volume, and the mute.
+  audio_take "$sink" "$TEST_VOLUME"
+  level=$AUDIO_LEVEL
   echo "Speakers: >>> LEFT speaker, LOW tone, now"
   zh "扬声器：>>> 左扬声器，低音，正在播放"
   play left 440 "$sink" || played=0
@@ -293,9 +344,21 @@ check_speakers() {
   echo "Speakers: >>> RIGHT speaker, HIGH tone, now"
   zh "扬声器：>>> 右扬声器，高音，正在播放"
   play right 880 "$sink" || played=0
+  if [ "$played" -eq 1 ] && [ -r "$MUSIC_FILE" ]; then
+    sleep "$TONE_GAP"
+    echo "Speakers: >>> MUSIC, both speakers, $MUSIC_SECONDS s: listen for a buzz or a rattle"
+    zh "扬声器：>>> 音乐，左右同时播放 $MUSIC_SECONDS 秒：请听有没有杂音或震动声"
+    if music "$sink"; then with_music=1; else with_music=failed; fi
+  fi
   if ! audio_restore; then
     result Speakers FAIL "the tones played, but the volume could not be put back on $sink (it is at $level, unmuted)" \
       "测试音已播放，但 $sink 的音量调不回去（现在是 $level，未静音）"
+  elif [ "$with_music" = failed ]; then
+    result Speakers FAIL "the tones played, but the music could not be played to $sink" \
+      "测试音已播放，但无法向 $sink 播放音乐"
+  elif [ "$with_music" = 1 ]; then
+    result Speakers PLAYED "listen: low tone LEFT, then high tone RIGHT, each from its own side only; then music from both, with no buzz or rattle (output $sink, volume $level)" \
+      "请听：先是左边低音，再是右边高音，每个音只能从它那一侧发出；然后左右同时播放音乐，不能有杂音或震动声（输出 $sink，音量 $level）"
   elif [ "$played" -eq 1 ]; then
     result Speakers PLAYED "listen: low tone LEFT, then high tone RIGHT, each from its own side only (output $sink, volume $level)" \
       "请听：先是左边低音，再是右边高音，每个音只能从它那一侧发出（输出 $sink，音量 $level）"
@@ -303,7 +366,54 @@ check_speakers() {
     result Speakers FAIL "the tone could not be played to $sink" "无法向 $sink 播放测试音"
   fi
   json --arg status "$STATUS" --arg detail "$DETAIL" --arg sink "$sink" --arg volume "$level" \
-    '{status: $status, detail: $detail, sink: $sink, volume: $volume, left_hz: 440, right_hz: 880}'
+    --argjson music "$([ "$with_music" = 1 ] && echo true || echo false)" \
+    '{status: $status, detail: $detail, sink: $sink, volume: $volume, left_hz: 440, right_hz: 880, music: $music}'
+}
+
+# aging_sound: MUSIC_FILE on both speakers at AGING_VOLUME, over and over,
+# until a signal ends it; the EXIT trap then stops the playback and puts the
+# volume back. Nothing listens and nothing is judged: a person on the line
+# hears a unit that plays no music, or one that buzzes. Every play is a new
+# pacat, so a server that restarts is picked up again; a play that fails
+# waits a moment before the next, so a dead server is not spun on.
+aging_sound() {
+  local i sink rc
+  for i in pactl pacat gawk pkill; do
+    have "$i" || { echo "aging-sound: $i is not on this image"; return 3; }
+  done
+  [ -r "$MUSIC_FILE" ] || { echo "aging-sound: no music at $MUSIC_FILE"; return 3; }
+  audio_user || { echo "aging-sound: no $AUDIO_USER user to play as"; return 3; }
+  sink=$(audio_sink)
+  if [ -z "$sink" ] || [ "$sink" = auto_null ]; then
+    echo "aging-sound: no sound output (${sink:-no PulseAudio server answers}), nothing plays"
+    return 1
+  fi
+  audio_take "$sink" "$AGING_VOLUME"
+  echo "aging-sound: $MUSIC_FILE on $sink at $AUDIO_LEVEL, until stopped"
+  while true; do
+    # In the background and waited on, so a TERM is taken at once rather
+    # than when the clip ends (bash runs a trap only between commands).
+    pa $((MUSIC_SECONDS + 10)) pacat "--device=$sink" --playback --file-format "$MUSIC_FILE" >/dev/null 2>&1 &
+    PLAYER_PID=$!
+    rc=0; wait "$PLAYER_PID" || rc=$?
+    PLAYER_PID=""
+    if [ "$rc" -ne 0 ]; then
+      echo "aging-sound: a play ended with $rc"
+      sleep 5
+    fi
+  done
+}
+
+# player_stop: the aging music stops before the volume goes back, or it would
+# play on at the restored level. PLAYER_PID is the subshell that runs pa; the
+# TERM goes to its child, timeout, which passes it on through runuser to
+# pacat. Killing the subshell alone would leave the three playing.
+player_stop() {
+  [ -n "$PLAYER_PID" ] || return 0
+  pkill -TERM -P "$PLAYER_PID" 2>/dev/null
+  kill -TERM "$PLAYER_PID" 2>/dev/null
+  wait "$PLAYER_PID" 2>/dev/null
+  PLAYER_PID=""
 }
 
 # --- bluetooth --------------------------------------------------------------
@@ -434,17 +544,19 @@ check_bluetooth() {
   [ -n "$devices" ] || devices="[]"
   count=$(jq 'length' <<<"$devices")
   # Hearing a device is the only proof of the antenna lead, so nothing heard
-  # fails. The station must keep a Bluetooth device in range; the line says
-  # so, because an empty room and an unplugged lead read the same. The test
-  # page shows the first 72 characters, so the requirement comes first.
+  # fails. How strongly is a level, judged by the factory app against the
+  # floor in its admin page (an antenna shut in metal still hears a device or
+  # two, faintly: -78 to -82 dBm at Senda, where an FF1 heard -64): this line
+  # only READs it. The station must keep a Bluetooth device in range; the
+  # line says so, because an empty room and an unplugged lead read the same.
   if [ "$count" -eq 0 ]; then
     result Bluetooth FAIL "nothing heard in $BT_WINDOW s: station needs a Bluetooth device in range, else check the second antenna lead (adapter $address was discovering)" \
       "$BT_WINDOW 秒内在 $address 上没有搜到任何设备（适配器已在搜索）：测试工位必须有可被搜到的蓝牙设备；如已有，请检查第二根天线线"
   else
     strongest=$(jq '.[0].rssi_dbm' <<<"$devices")
     top=$(jq -r '.[:5] | map(.rssi_dbm | tostring) | join(" ")' <<<"$devices")
-    result Bluetooth PASS "adapter $address works; $count devices heard in $BT_WINDOW s, strongest $strongest dBm (top: $top)" \
-      "适配器 $address 工作正常；$BT_WINDOW 秒内搜到 $count 个设备，最强 $strongest dBm（前五：$top）"
+    result Bluetooth READ "strongest $strongest dBm, $count devices heard in $BT_WINDOW s (top: $top; adapter $address); the app judges it" \
+      "最强 $strongest dBm，$BT_WINDOW 秒内搜到 $count 个设备（前五：$top；适配器 $address）；由 App 判定"
   fi
   json --arg status "$STATUS" --arg detail "$DETAIL" --arg address "$address" --argjson window "$BT_WINDOW" \
     --argjson devices "$devices" '
@@ -501,22 +613,23 @@ record() {
 
 one() {
   "check_$1"
-  case "$STATUS" in PASS | PLAYED) return 0 ;; SKIP) return 3 ;; *) return 1 ;; esac
+  case "$STATUS" in PASS | PLAYED | READ) return 0 ;; SKIP) return 3 ;; *) return 1 ;; esac
 }
 
 # Sourced (scripts/test-unit-checks.sh), only the functions load.
 [ "${BASH_SOURCE[0]}" = "$0" ] || return 0
 
 # A check cut short still puts the panel's brightness and the volume back.
-trap 'brightness_restore >/dev/null; audio_restore' EXIT
+trap 'player_stop; brightness_restore >/dev/null; audio_restore' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 case "${1:-}" in
   brightness | speakers | bluetooth) one "$1" ;;
+  aging-sound) aging_sound ;;
   record)
     if [ $# -lt 2 ]; then echo "unit-checks: record needs a label" >&2; exit 2; fi
     shift; record "$@" ;;
-  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

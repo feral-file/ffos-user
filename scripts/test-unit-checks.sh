@@ -27,7 +27,7 @@ grep -Fq "chmod +x /home/feralfile/scripts/unit-checks.sh" "$file_permissions" |
 base_bin="$tmp_dir/base"
 fake_bin="$tmp_dir/bin"
 mkdir -p "$base_bin" "$fake_bin"
-for tool in bash env cat cut date gawk grep head jq mkdir mktemp od rm sed tail tee timeout touch tr; do
+for tool in bash env cat cut date gawk grep head jq mkdir mktemp od pkill rm sed tail tee timeout touch tr; do
   path=$(command -v "$tool") || fail "the test needs $tool"
   ln -s "$path" "$base_bin/$tool"
 done
@@ -115,6 +115,9 @@ expect "no DDC/CI display" '^== Brightness +NO-DDC +no DDC/CI display found' "$o
 out=$(FF_TEST_DDC=no-read check brightness) && fail "an unreadable VCP 10 passed"
 expect "unreadable brightness" '^== Brightness +FAIL +a DDC/CI display answers but' "$out"
 
+# The speaker cases below are the tones alone; the music cases name a clip.
+export FF_SPEAKER_MUSIC="$tmp_dir/no-music.ogg"
+
 # --- speakers: left then right through PulseAudio, volume put back.
 
 pulse_stubs() {
@@ -137,6 +140,13 @@ EOF
   stub pacat <<'EOF'
 #!/usr/bin/env bash
 [ "${FF_TEST_PACAT:-ok}" = ok ] || exit 1
+case " $* " in *" --file-format "*)
+  [ "${FF_TEST_MUSIC:-ok}" = ok ] || exit 1
+  echo "music ${*: -1}" >> "$FF_TEST_DIR/pacat.log"
+  # A play takes FF_TEST_MUSIC_SECONDS; the name lets the test find one left running.
+  [ -z "${FF_TEST_MUSIC_SECONDS:-}" ] || exec -a fake-pacat-playing /bin/sleep "$FF_TEST_MUSIC_SECONDS"
+  exit 0 ;;
+esac
 od -An -v -tu1 -w4 | gawk '
   $1 + $2 > 0 { l = 1 } $3 + $4 > 0 { r = 1 }
   END { print NR, (l ? "left" : "") (r ? "right" : "") }' >> "$FF_TEST_DIR/pacat.log"
@@ -218,6 +228,69 @@ expect "no PulseAudio" '^== Speakers +FAIL +no PulseAudio server answers' "$out"
 out=$(FF_TEST_SINK=alsa_output.hdmi-stereo FF_TEST_PACAT=broken check speakers) && fail "a failed playback counted as played"
 expect "failed playback" '^== Speakers +FAIL +the tone could not be played' "$out"
 
+# The music: the image's clip plays after the tones, on both speakers, and the
+# line asks for the second listen. With no clip the check is its tones only.
+: > "$tmp_dir/pacat.log"; echo OggS > "$tmp_dir/music.ogg"
+out=$(FF_SPEAKER_MUSIC="$tmp_dir/music.ogg" FF_TEST_SINK=alsa_output.hdmi-stereo check speakers) || fail "speakers with music did not play:
+$out"
+expect "music announced" '^Speakers: >>> MUSIC, both speakers, 20 s' "$out"
+expect "music in the result" '^== Speakers +PLAYED .*each from its own side only; then music from both, with no buzz or rattle' "$out"
+[ "$(cat "$tmp_dir/pacat.log")" = "240000 left
+240000 right
+music $tmp_dir/music.ogg" ] || fail "the music did not follow the two tones: $(cat "$tmp_dir/pacat.log")"
+out=$(FF_SPEAKER_MUSIC="$tmp_dir/music.ogg" FF_TEST_MUSIC=broken FF_TEST_SINK=alsa_output.hdmi-stereo check speakers) && fail "music that would not play counted as played"
+expect "music failed" '^== Speakers +FAIL +the tones played, but the music could not be played' "$out"
+: > "$tmp_dir/pacat.log"
+out=$(FF_SPEAKER_MUSIC="$tmp_dir/absent.ogg" FF_TEST_SINK=alsa_output.hdmi-stereo check speakers) || fail "a missing music file failed the speakers"
+grep -q music "$tmp_dir/pacat.log" && fail "music played without a file"
+# The clip the image ships: there, an Ogg file, and found from the script's own folder.
+clip="$repo_root/users/feralfile/burnin/speaker-test/electric-rock.ogg"
+[ "$(head -c 4 "$clip")" = OggS ] || fail "the speaker-test clip is missing or not Ogg"
+: > "$tmp_dir/pacat.log"
+out=$(unset FF_SPEAKER_MUSIC; FF_TEST_SINK=alsa_output.hdmi-stereo check speakers) || fail "speakers with the image's clip did not play:
+$out"
+grep -q "^music .*/burnin/speaker-test/electric-rock.ogg$" "$tmp_dir/pacat.log" || fail "the image's clip was not played by default: $(cat "$tmp_dir/pacat.log")"
+grep -Eq '^MUSIC_SECONDS=20 ' "$unit_checks" || fail "the music must play 20 s"
+
+# aging-sound: the clip over and over at AGING_VOLUME until a TERM, then the
+# playback stopped and the volume and mute put back.
+# run_bg <VAR=value>...: aging-sound in the background, as itself, so that
+# aging_pid is the script the TERM is meant for (run is a function: its $!
+# would be a subshell).
+run_bg() {
+  env FF_STATE_DIR="$tmp_dir" XDG_RUNTIME_DIR=/run/user/test PATH="$fake_bin:$base_bin" FF_TEST_DIR="$tmp_dir" "$@" \
+    "$base_bin/bash" "$unit_checks" aging-sound > "$tmp_dir/aging.out" 2>&1 &
+  aging_pid=$!
+}
+grep -Eq '^AGING_VOLUME=40 ' "$unit_checks" || fail "the aging music must play at 40 %"
+: > "$tmp_dir/pactl.log"; : > "$tmp_dir/pacat.log"
+run_bg FF_SPEAKER_MUSIC="$tmp_dir/music.ogg" FF_TEST_SINK=alsa_output.hdmi-stereo FF_TEST_MUSIC_SECONDS=0.2
+for _ in $(seq 50); do [ "$(grep -c '^music ' "$tmp_dir/pacat.log")" -ge 3 ] && break; sleep 0.1; done
+[ "$(grep -c '^music ' "$tmp_dir/pacat.log")" -ge 3 ] || fail "aging-sound did not play the clip over and over: $(cat "$tmp_dir/pacat.log" "$tmp_dir/aging.out")"
+kill -TERM "$aging_pid"; rc=0; wait "$aging_pid" || rc=$?
+[ "$rc" = 143 ] || fail "aging-sound must end on TERM: $rc"
+expect "aging volume" '^set-sink-volume alsa_output.hdmi-stereo 40% ' "$(cat "$tmp_dir/pactl.log")"
+[ "$(tail -n 2 "$tmp_dir/pactl.log")" = $'set-sink-volume alsa_output.hdmi-stereo 26241 13107 [/run/user/test]\nset-sink-mute alsa_output.hdmi-stereo 1 [/run/user/test]' ] || \
+  fail "aging-sound did not put the volume and mute back: $(cat "$tmp_dir/pactl.log")"
+expect "aging-sound says what it plays" '^aging-sound: .*/music.ogg on alsa_output.hdmi-stereo at 40%, until stopped' "$(cat "$tmp_dir/aging.out")"
+# A TERM in the middle of a play stops that play too, before the volume goes back.
+: > "$tmp_dir/pactl.log"; : > "$tmp_dir/pacat.log"
+run_bg FF_SPEAKER_MUSIC="$tmp_dir/music.ogg" FF_TEST_SINK=alsa_output.hdmi-stereo FF_TEST_MUSIC_SECONDS=30
+for _ in $(seq 50); do [ -s "$tmp_dir/pacat.log" ] && break; sleep 0.1; done
+kill -TERM "$aging_pid"; t0=$SECONDS; wait "$aging_pid" || true
+[ $((SECONDS - t0)) -lt 5 ] || fail "aging-sound waited for the clip to end before stopping"
+pgrep -f 'fake-pacat-playing' >/dev/null && fail "aging-sound left its playback running"
+[ "$(tail -n 1 "$tmp_dir/pactl.log")" = 'set-sink-mute alsa_output.hdmi-stereo 1 [/run/user/test]' ] || \
+  fail "aging-sound cut mid-play did not put the mute back: $(cat "$tmp_dir/pactl.log")"
+# Nothing to play: it says so and ends, and touches no volume.
+: > "$tmp_dir/pactl.log"
+out=$(FF_SPEAKER_MUSIC="$tmp_dir/absent.ogg" FF_TEST_SINK=alsa_output.hdmi-stereo run "$unit_checks" aging-sound 2>&1) && rc=0 || rc=$?
+[ "$rc" = 3 ] || fail "aging-sound without a clip must end with 3: $rc"
+expect "no clip" '^aging-sound: no music at ' "$out"
+out=$(FF_SPEAKER_MUSIC="$tmp_dir/music.ogg" FF_TEST_SINK=auto_null run "$unit_checks" aging-sound 2>&1) && fail "aging-sound on the dummy sink must fail"
+expect "dummy sink" '^aging-sound: no sound output \(auto_null\)' "$out"
+grep -q '^set-sink' "$tmp_dir/pactl.log" && fail "aging-sound changed a volume with nothing to play"
+
 # --- bluetooth: what a discovery heard, strongest first. Nothing heard fails:
 # hearing a device is the proof of the antenna lead.
 
@@ -268,10 +341,19 @@ out=$(check bluetooth) && fail "bluetooth without busctl did not report a skip"
 expect "bluetooth without busctl" '^== Bluetooth +SKIP +busctl is not on this image' "$out"
 
 bluez_stubs
-out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=heard check bluetooth) || fail "a discovery that heard devices did not pass:
+out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=heard check bluetooth) || fail "a discovery that heard devices did not read:
 $out"
-expect "bluetooth pass" '^== Bluetooth +PASS +adapter 3C:3B:AD:00:00:01 works; 2 devices heard in 12 s, strongest -48 dBm \(top: -48 -71\)' "$out"
+expect "bluetooth read" '^== Bluetooth +READ +strongest -48 dBm, 2 devices heard in 12 s \(top: -48 -71; adapter 3C:3B:AD:00:00:01\); the app judges it' "$out"
 [ "$(cat "$tmp_dir/discovery.log")" = "/org/bluez/hci0 12" ] || fail "the discovery ran on the wrong adapter or window"
+
+# Heard, but faintly: still READ. The level is the app's to judge against the
+# floor in its admin page (docs/plans/factory-hw-floors.md); no floor is in
+# the image.
+grep -q 'BT_FLOOR' "$unit_checks" && fail "a Bluetooth floor is back in the image"
+sed 's/"data":-48/"data":-78/; s/"data":-71/"data":-82/' "$tmp_dir/bluez.heard" > "$tmp_dir/bluez.faint"
+out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=faint check bluetooth) || fail "a faint discovery did not read:
+$out"
+expect "faint" '^== Bluetooth +READ +strongest -78 dBm, 2 devices heard' "$out"
 
 # Nothing heard fails, and the line names the station's requirement first.
 out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=quiet check bluetooth) && fail "a discovery that heard nothing passed"
@@ -314,7 +396,7 @@ jq -e '.label == "r1" and .serial == "B2-0007" and (.hostname | length > 0) and 
   and .checks.brightness.status == "PASS" and .checks.brightness.original == 40
   and .checks.brightness.steps == [{set: 25, read: 25}, {set: 75, read: 75}] and .checks.brightness.restored == 40
   and .checks.speakers.status == "PLAYED" and .checks.speakers.sink == "alsa_output.hdmi-stereo"
-  and .checks.bluetooth.status == "PASS" and .checks.bluetooth.count == 2 and .checks.bluetooth.strongest_dbm == -48
+  and .checks.bluetooth.status == "READ" and .checks.bluetooth.count == 2 and .checks.bluetooth.strongest_dbm == -48
   and .checks.bluetooth.devices[0] == {address: "AA:00:00:00:00:02", rssi_dbm: -48, name: "phone"}' "$saved" >/dev/null || \
   fail "the saved record is wrong: $(cat "$saved")"
 case "$(basename "$saved")" in

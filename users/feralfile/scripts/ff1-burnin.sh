@@ -50,6 +50,16 @@ UPTIME="${FF_UPTIME:-/proc/uptime}"
 MOUNT=/mnt/ff1-burnin
 BURNIN_PORT=8180     # loopback only; nothing else listens on this boot
 SCANS=3              # Wi-Fi scans in the reading: enough for a median, and 10 took over a minute
+# The Wi-Fi reading is of the test station's own access point, on each band.
+# The station keeps one dual-band access point named WIFI_STATION_SSID on the
+# ceiling above the assembly line, and the unit is tested at the marked
+# position under it: 14 dB is lost by the far end of the line. The unit only
+# reads the level: the factory app judges it against the floors set in its
+# admin page (docs/plans/factory-hw-floors.md), so the line can move them
+# without an image. At Senda on 2026-12-04 a panel with its antenna shut in
+# the aluminum rear box read -72 dBm on both bands, 24 dB under the FF1 beside
+# it; at the marked position an FF1 read -26 dBm on both (2026-12-07).
+WIFI_STATION_SSID="FF-QC"
 SAMPLE_SECONDS=5
 KEEP_SESSIONS=20     # older session folders in LOG_ROOT are removed
 # The screens whose time counts as aging: boot aging and menu item 9. The
@@ -130,17 +140,56 @@ checks_json() {
     jq -R -s 'split("\n") | map(select(length > 0) | split("\t") | {name: .[0], status: .[1], detail: (.[2] // "")})'
 }
 
-# wifi_line <reading.json>: one result line from a wifi-reading.sh record, per
-# band the access points seen and the strongest median. No access point at
-# all is a FAIL: seeing one is the only proof of the antenna leads, so the
-# test station must keep a Wi-Fi hotspot in range. The line tells a card that
-# would not scan from a room with nothing in it.
+# WIFI_BANDS: the bands read, in the order of the hardware QR.
+WIFI_BANDS='["2.4GHz", "5GHz"]'
+
+# wifi_dbm <reading.json> -> "<2.4GHz> <5GHz>": the station's access point on
+# each band as whole dBm, "-" where it was not heard. Whole dBm is the
+# median's floor, never its rounding: for a whole-number floor F the app's
+# floor(x) >= F holds exactly when x >= F, so -36.5 stays under -36. Kept in
+# -127..0, which is what the app accepts.
+wifi_dbm() {
+  jq -r --arg ssid "$WIFI_STATION_SSID" --argjson bands "$WIFI_BANDS" '
+    . as $r | $bands | map(. as $b
+      | ([$r.summary[]? | select(.band == $b and .ssid == $ssid) | .median_dbm] | max)
+      | if . == null then "-" else (floor | if . < -127 then -127 elif . > 0 then 0 else . end | tostring) end)
+    | join(" ")' "$1" 2>/dev/null || echo "- -"
+}
+
+# wifi_line <reading.json>: one result line from a wifi-reading.sh record:
+# READ, the station's access point on each band, then the room (per band the
+# access points seen and the strongest, by name). The level is the app's to
+# judge. What no floor can tune fails here: a card that took no scans, and a
+# room with nothing in it (no access point at all: the antenna leads, or the
+# station's access point is off).
 wifi_line() {
-  jq -r '
-    (.summary | group_by(.band) | map("\(.[0].band): \(length) APs, best \(map(.median_dbm) | max | floor) dBm") | join("; ")) as $bands
-    | if (.summary | length) > 0 then "== Wi-Fi      PASS   \($bands)"
-      elif (.scans_taken // 0) > 0 then "== Wi-Fi      FAIL   no access point seen in \(.scans) scans: station needs a Wi-Fi hotspot in range, else check the antenna leads"
-      else "== Wi-Fi      FAIL   the Wi-Fi card took none of \(.scans) scans" end' "$1" 2>/dev/null || echo "== Wi-Fi      FAIL   the reading could not be read"
+  jq -r --arg ssid "$WIFI_STATION_SSID" --argjson bands "$WIFI_BANDS" '
+    . as $r
+    | ($r.summary | group_by(.band) | map((max_by(.median_dbm)) as $top | "\(.[0].band): \(length) APs, best \($top.median_dbm | floor) dBm \(($top.ssid // "") | if . == "" then "(hidden)" else . end)") | join("; ")) as $room
+    | ($bands | map(. as $b
+        | ([$r.summary[] | select(.band == $b and .ssid == $ssid) | .median_dbm] | max) as $m
+        | if $m == null then "\($b) not heard" else "\($b) \($m | floor) dBm" end) | join(", ")) as $read
+    | if ($r.summary | length) == 0 and ($r.scans_taken // 0) == 0 then "== Wi-Fi      FAIL   the Wi-Fi card took none of \($r.scans) scans"
+      elif ($r.summary | length) == 0 then "== Wi-Fi      FAIL   no access point seen in \($r.scans) scans: station needs its access point \($ssid) on, else check the antenna leads"
+      else "== Wi-Fi      READ   \($ssid) \($read); the app judges it. Room: \($room)" end' "$1" 2>/dev/null || echo "== Wi-Fi      FAIL   the reading could not be read"
+}
+
+# hw_qr <checks.json> <reading.json> -> the hardware QR the phone scans,
+# FFT1|hw|<deviceID>|<brightness>|<wifi 2.4GHz>|<wifi 5GHz>|<bluetooth>
+# (docs/plans/factory-hw-floors.md; the factory app parses it strictly, so
+# change both together). Made here from the records, never parsed from the
+# "== " lines, which are for people. Either file may be missing or empty: what
+# it would have said is "-", which the app judges not OK.
+#   brightness  the unit's own verdict: ok | fail | noddc | skip | -
+#   readings    whole dBm in -127..0, or - (not heard, not measured)
+hw_qr() {
+  local b bt w
+  b=$(jq -r '.checks.brightness.status // empty' "$1" 2>/dev/null)
+  case "$b" in PASS) b=ok ;; FAIL) b=fail ;; NO-DDC) b=noddc ;; SKIP) b=skip ;; *) b=- ;; esac
+  bt=$(jq -r '.checks.bluetooth.strongest_dbm // empty | floor | if . < -127 then -127 elif . > 0 then 0 else . end' "$1" 2>/dev/null)
+  [[ "$bt" =~ ^-?[0-9]+$ ]] || bt=-
+  if [ -s "$2" ]; then w=$(wifi_dbm "$2"); else w="- -"; fi
+  printf 'FFT1|hw|%s|%s|%s|%s\n' "$BOARD" "$b" "${w// /|}" "$bt"
 }
 
 # temps -> "cpu gpu nvme" in whole °C, "null" for a sensor that is not there.
@@ -230,8 +279,10 @@ aging_step() {
 
 # hardware_json <id> <state> <run> <result lines>: the unit checks' run as the
 # page reads it, in one file so the id and the results always match.
+# [qr]: the hardware QR, once the run is done; the page only draws it.
 hardware_json() {
-  checks_json "$4" | jq --arg id "$1" --arg state "$2" --argjson run "$3" '{id: $id, state: $state, run: $run, checks: .}' >"$RUN_DIR/hardware.json.tmp" &&
+  checks_json "$4" | jq --arg id "$1" --arg state "$2" --argjson run "$3" --arg qr "${5:-}" \
+    '{id: $id, state: $state, run: $run, qr: (if $qr == "" then null else $qr end), checks: .}' >"$RUN_DIR/hardware.json.tmp" &&
     mv -f "$RUN_DIR/hardware.json.tmp" "$RUN_DIR/hardware.json"
 }
 
@@ -278,6 +329,49 @@ adapter_state() {
   fi
 }
 
+# aging_sound_on / aging_sound_off: the speaker-test music loops while the
+# page shows an aging screen (owner, 2026-12-07: aging exercises the
+# speakers), played by `unit-checks.sh aging-sound`, which puts the volume
+# back when it is stopped. The sampler turns it on and off as the screen
+# changes; run_hardware turns it off too, because the page can reach item 7
+# before the sampler's next look and the speaker check must play alone. Its
+# pid is in RUN_DIR because those two run in different shells.
+#
+# Started once per stretch of aging: one that ended by itself (no sound
+# output, no clip; its log says which) is not started again until aging stops
+# and starts, or it would be restarted every sample for hours.
+#
+# Never during a hardware run. The sampler decides on a screen it read
+# earlier, and can stall in between (write_whole's sync): the page can be in
+# item 7 by the time it acts, and its music would play over the speaker
+# check, the two also setting and putting back the same sink's volume.
+# run_hardware puts hardware.busy down under aging-sound.lock before it stops
+# the music, and takes it away when the run is done; a start checks it under
+# the same lock, so a start that comes late sees it, and one that came first
+# has its pid down for aging_sound_off to find. The player gets no fd 9, or it
+# would hold the lock for as long as it plays.
+aging_sound_on() {
+  {
+    flock 9
+    [ -e "$RUN_DIR/hardware.busy" ] || [ -e "$RUN_DIR/aging-sound.pid" ] || {
+      bash "$SCRIPTS/unit-checks.sh" aging-sound >>"$RESULTS/aging-sound.log" 2>&1 9>&- &
+      echo $! >"$RUN_DIR/aging-sound.pid"
+    }
+  } 9>"$RUN_DIR/aging-sound.lock"
+}
+
+# Waits, up to 20 s, until the music has stopped and the volume is back. A
+# power pull mid-aging leaves the sink at AGING_VOLUME; that is harmless,
+# because a normal boot sets the volume from the user's saved level
+# (.start-services.sh).
+aging_sound_off() {
+  local pid
+  read -r pid 2>/dev/null <"$RUN_DIR/aging-sound.pid" || return 0
+  rm -f "$RUN_DIR/aging-sound.pid"
+  kill -TERM "$pid" 2>/dev/null || return 0
+  timeout 20 tail --pid="$pid" -f /dev/null 2>/dev/null || true
+}
+
 # sample_loop: status.json every SAMPLE_SECONDS (written whole, then renamed,
 # so the page never reads half a file), last.json every minute, and the aging
 # accounting. The aging total is the seconds the load loop has been on screen
@@ -300,6 +394,7 @@ sample_loop() {
     # Past boot aging once the page shows anything after it. Kept in RUN_DIR
     # (RAM): a Chromium restart resumes at the menu, and every boot ages again.
     case "$screen" in '' | qr | boot-aging) ;; *) : >"$RUN_DIR/boot_aging_done" ;; esac
+    if [ "$(aging_step "$screen" 1)" = 1 ]; then aging_sound_on; else aging_sound_off; fi
     read -r cpu gpu nvme < <(temps)
     cpu_max=$(max "$cpu" "$cpu_max"); gpu_max=$(max "$gpu" "$gpu_max"); nvme_max=$(max "$nvme" "$nvme_max")
     ((tick % 6 == 0)) && ke=$(kernel_errors "$KERNEL_CURSOR")
@@ -333,9 +428,11 @@ take_request() {
 # page ignores keys until then, so a run is never cut mid-way: the brightness
 # check must put the panel back to its level.
 run_hardware() {
-  local id=$1 n line progress="" lines out saved wifi iface copied
+  local id=$1 n line progress="" lines out saved="" wifi iface copied checks
   n=$(($(read_count "$RUN_DIR/hardware.runs") + 1)); echo "$n" >"$RUN_DIR/hardware.runs"
   hardware_json "$id" running "$n" ""
+  { flock 9; : >"$RUN_DIR/hardware.busy"; } 9>"$RUN_DIR/aging-sound.lock"
+  aging_sound_off
   bash "$SCRIPTS/unit-checks.sh" record "r$n" -o "$RESULTS" 2>&1 | tee "$RESULTS/unit-checks.r$n.log" |
     while IFS= read -r line; do
       case "$line" in "== "*) progress+="$line"$'\n'; hardware_json "$id" running "$n" "$progress" ;; esac
@@ -353,7 +450,34 @@ run_hardware() {
   sync
   copied=$(copy_to_stick "$RESULTS")
   if [ -n "$copied" ]; then echo "$RESULTS and $copied" >"$RUN_DIR/where"; else echo "$RESULTS" >"$RUN_DIR/where"; fi
-  hardware_json "$id" "done" "$n" "$lines"$'\n'"$wifi"
+  checks=$(sed -n 's/^saved //p' "$RESULTS/unit-checks.r$n.log" 2>/dev/null | tail -n 1)
+  hardware_json "$id" "done" "$n" "$lines"$'\n'"$wifi" "$(hw_qr "$checks" "$saved")"
+  rm -f "$RUN_DIR/hardware.busy"
+}
+
+# le32 <n>... -> printf escapes of each n as 4 bytes, little-endian.
+le32() {
+  local v
+  for v in "$@"; do printf '\\x%02x\\x%02x\\x%02x\\x%02x' $((v & 255)) $((v >> 8 & 255)) $((v >> 16 & 255)) $((v >> 24 & 255)); done
+}
+
+# blank_cursors <dir>: an Xcursor theme whose every pointer is one clear
+# pixel, for cage (wlroots looks the theme up in XCURSOR_PATH). The pointer
+# stays hidden through a test whether a mouse is plugged in or not (owner,
+# 2026-12-07): the page hides it over itself (burnin/index.html, #shield),
+# and this covers what the page cannot, cage's own pointer before Chromium
+# has a page up. The file is the Xcursor format: a 16-byte header, one table
+# entry, one 1x1 image chunk with a transparent ARGB pixel; little-endian.
+blank_cursors() {
+  local dir="$1/default/cursors" name
+  mkdir -p "$dir" || return 1
+  # header: "Xcur", 16, version 1.0, 1 entry; entry: image type, size 24, at 28;
+  # image: 36, image type, size 24, version 1, 1x1, hotspot 0,0, delay 0, pixel 0.
+  # shellcheck disable=SC2059 # the format is built from escapes on purpose
+  printf "Xcur$(le32 16 65536 1 4294770690 24 28 36 4294770690 24 1 1 1 0 0 0 0)" >"$dir/default" || return 1
+  for name in left_ptr text xterm pointer hand2 watch wait progress crosshair; do
+    ln -sfn default "$dir/$name"
+  done
 }
 
 # The page in cage, until Chromium exits. The flags are the kiosk's
@@ -365,7 +489,8 @@ FEATURES="UseOzonePlatform,VaapiVideoDecoder,VaapiIgnoreDriverChecks,Vulkan,Defa
 screen_once() {
   rm -rf "$RUN_DIR/chromium"
   [ -f "$RUN_DIR/chromium.log" ] && mv -f "$RUN_DIR/chromium.log" "$RUN_DIR/chromium.log.1"
-  cage -s -- chromium "http://127.0.0.1:$BURNIN_PORT/burnin/index.html" \
+  XCURSOR_PATH="$RUN_DIR/cursors" XCURSOR_THEME=default XCURSOR_SIZE=24 \
+    cage -s -- chromium "http://127.0.0.1:$BURNIN_PORT/burnin/index.html" \
     --no-sandbox \
     --kiosk \
     --no-first-run \
@@ -420,9 +545,10 @@ fi
 mkdir -p "$RUN_DIR" "$WWW"
 # Nothing of a run before this one (the service restarted): the page's report
 # and a request are only good for the script that was there to take them.
-rm -f "$RUN_DIR/hardware.json" "$RUN_DIR/hardware.request" "$RUN_DIR/hardware.runs" "$RUN_DIR/screen"
+rm -f "$RUN_DIR/hardware.json" "$RUN_DIR/hardware.request" "$RUN_DIR/hardware.runs" "$RUN_DIR/screen" "$RUN_DIR/aging-sound.pid" "$RUN_DIR/hardware.busy"
 ln -sfn "$HOME_DIR/burnin" "$WWW/burnin"
 ln -sfn "$HOME_DIR/display-check" "$WWW/display-check"
+blank_cursors "$RUN_DIR/cursors" || echo "ff1-burnin: no blank cursor theme; cage may show its pointer" >&2
 export XDG_RUNTIME_DIR="$RUN_DIR" LIBSEAT_BACKEND="${LIBSEAT_BACKEND:-seatd}"
 
 prune_sessions "$LOG_ROOT" "$((KEEP_SESSIONS - 1))"

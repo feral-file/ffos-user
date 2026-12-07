@@ -75,22 +75,70 @@ fi
 # shellcheck source=/dev/null
 source "$burnin"
 
-# wifi_line: per band, APs and the best median. None seen is a FAIL that
-# names the station's requirement; a card that takes no scan says that.
+# wifi_line: READ, the station's access point on each band, then the room.
+# The level is the factory app's to judge against its admin page's floors
+# (docs/plans/factory-hw-floors.md): no floor is in the image.
+grep -Eq '^WIFI_STATION_SSID="FF-QC"$' "$burnin" || fail "the station access point must be FF-QC"
+grep -q 'WIFI_FLOOR' "$burnin" && fail "a Wi-Fi floor is back in the image"
 cat >"$tmp_dir/ok.json" <<'JSON'
 {"scans": 3, "scans_taken": 3, "summary": [
-  {"band": "2.4GHz", "median_dbm": -61.5}, {"band": "2.4GHz", "median_dbm": -48},
-  {"band": "5GHz", "median_dbm": -70}]}
+  {"band": "2.4GHz", "ssid": "neighbor", "median_dbm": -30}, {"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -31.5},
+  {"band": "5GHz", "ssid": "FF-QC", "median_dbm": -36}]}
 JSON
 got=$(wifi_line "$tmp_dir/ok.json")
-[ "$got" = "== Wi-Fi      PASS   2.4GHz: 2 APs, best -48 dBm; 5GHz: 1 APs, best -70 dBm" ] || fail "wifi_line ok: '$got'"
+[ "$got" = "== Wi-Fi      READ   FF-QC 2.4GHz -32 dBm, 5GHz -36 dBm; the app judges it. Room: 2.4GHz: 2 APs, best -30 dBm neighbor; 5GHz: 1 APs, best -36 dBm FF-QC" ] || fail "wifi_line ok: '$got'"
+[ "$(wifi_dbm "$tmp_dir/ok.json")" = "-32 -36" ] || fail "wifi_dbm ok: $(wifi_dbm "$tmp_dir/ok.json")"
+# The unit read at Senda with its antenna inside the box: both bands heard,
+# at -72 dBm. Still READ here; the app judges it below the floor.
+cat >"$tmp_dir/weak.json" <<'JSON'
+{"scans": 3, "scans_taken": 3, "summary": [
+  {"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -72}, {"band": "2.4GHz", "ssid": "neighbor", "median_dbm": -40},
+  {"band": "5GHz", "ssid": "FF-QC", "median_dbm": -72}]}
+JSON
+got=$(wifi_line "$tmp_dir/weak.json")
+[[ "$got" == "== Wi-Fi      READ   FF-QC 2.4GHz -72 dBm, 5GHz -72 dBm; "* ]] || fail "wifi_line weak: '$got'"
+# Whole dBm is the floor of the median, never its rounding: -36.5 is -37, so
+# it stays under a -36 floor in the app as it did on the unit.
+cat >"$tmp_dir/weak5.json" <<'JSON'
+{"scans": 3, "scans_taken": 3, "summary": [
+  {"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -34}, {"band": "5GHz", "ssid": "FF-QC", "median_dbm": -36.5}]}
+JSON
+[ "$(wifi_dbm "$tmp_dir/weak5.json")" = "-34 -37" ] || fail "wifi_dbm must floor -36.5 to -37: $(wifi_dbm "$tmp_dir/weak5.json")"
+# The station not heard on a band reads "not heard" ("-" in the QR), with other networks in the room.
+echo '{"scans": 3, "scans_taken": 3, "summary": [{"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -30}, {"band": "5GHz", "ssid": "neighbor", "median_dbm": -40}]}' >"$tmp_dir/oneband.json"
+got=$(wifi_line "$tmp_dir/oneband.json")
+[[ "$got" == "== Wi-Fi      READ   FF-QC 2.4GHz -30 dBm, 5GHz not heard; "* ]] || fail "wifi_line one band: '$got'"
+[ "$(wifi_dbm "$tmp_dir/oneband.json")" = "-30 -" ] || fail "wifi_dbm one band: $(wifi_dbm "$tmp_dir/oneband.json")"
+# Faults no floor can tune still fail on the unit.
 echo '{"scans": 3, "scans_taken": 2, "summary": []}' >"$tmp_dir/none.json"
 got=$(wifi_line "$tmp_dir/none.json")
-[ "$got" = "== Wi-Fi      FAIL   no access point seen in 3 scans: station needs a Wi-Fi hotspot in range, else check the antenna leads" ] || fail "wifi_line none: '$got'"
-# A card that takes no scan is a different fault.
+[ "$got" = "== Wi-Fi      FAIL   no access point seen in 3 scans: station needs its access point FF-QC on, else check the antenna leads" ] || fail "wifi_line none: '$got'"
+[ "$(wifi_dbm "$tmp_dir/none.json")" = "- -" ] || fail "wifi_dbm none"
 echo '{"scans": 3, "scans_taken": 0, "summary": []}' >"$tmp_dir/dead.json"
 got=$(wifi_line "$tmp_dir/dead.json")
 [ "$got" = "== Wi-Fi      FAIL   the Wi-Fi card took none of 3 scans" ] || fail "wifi_line dead: '$got'"
+# Out of what the app accepts (-127..0) is clamped, not left to break the scan.
+echo '{"scans": 3, "scans_taken": 3, "summary": [{"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -130}, {"band": "5GHz", "ssid": "FF-QC", "median_dbm": 3}]}' >"$tmp_dir/odd.json"
+[ "$(wifi_dbm "$tmp_dir/odd.json")" = "-127 0" ] || fail "wifi_dbm clamp: $(wifi_dbm "$tmp_dir/odd.json")"
+[ "$(wifi_dbm "$tmp_dir/missing.json")" = "- -" ] || fail "wifi_dbm missing file"
+
+# hw_qr: the hardware QR from the two records, never from the text lines.
+qr_checks() { # qr_checks <brightness status|-> <bluetooth strongest|null>
+  jq -n --arg b "$1" --argjson bt "$2" '{checks: ((if $b == "-" then {} else {brightness: {status: $b}} end)
+    + {bluetooth: {status: (if $bt == null then "FAIL" else "READ" end), strongest_dbm: $bt}})}'
+}
+BOARD=FF1-AB12CD34
+qr_checks PASS -64 >"$tmp_dir/c.json"
+[ "$(hw_qr "$tmp_dir/c.json" "$tmp_dir/ok.json")" = "FFT1|hw|FF1-AB12CD34|ok|-32|-36|-64" ] || fail "hw_qr: $(hw_qr "$tmp_dir/c.json" "$tmp_dir/ok.json")"
+for pair in FAIL:fail NO-DDC:noddc SKIP:skip -:-; do
+  qr_checks "${pair%%:*}" null >"$tmp_dir/c.json"
+  [ "$(hw_qr "$tmp_dir/c.json" "$tmp_dir/oneband.json")" = "FFT1|hw|FF1-AB12CD34|${pair#*:}|-30|-|-" ] || \
+    fail "hw_qr brightness ${pair%%:*}: $(hw_qr "$tmp_dir/c.json" "$tmp_dir/oneband.json")"
+done
+# No records at all (the checks died, no Wi-Fi interface): every field "-".
+[ "$(hw_qr "" "")" = "FFT1|hw|FF1-AB12CD34|-|-|-|-" ] || fail "hw_qr without records: $(hw_qr "" "")"
+grep -q 'hardware_json "$id" "done" "$n" "$lines"$'"'"'\\n'"'"'"$wifi" "$(hw_qr "$checks" "$saved")"' "$burnin" || \
+  fail "run_hardware must hand the QR to the page with the done result"
 grep -Eq '^SCANS=3 ' "$burnin" || fail "the factory reading must take 3 scans"
 got=$(wifi_line "$tmp_dir/missing.json")
 [[ "$got" == "== Wi-Fi      FAIL"* ]] || fail "wifi_line missing file: '$got'"
@@ -151,13 +199,13 @@ prune_sessions "$tmp_dir/log" 2
 RUN_DIR="$tmp_dir/run"; mkdir -p "$RUN_DIR"
 # shellcheck disable=SC2034 # read by status_json
 BOARD=FF1-TEST VERSION=3.1.0 STARTED_AT=1000 STARTED_UPTIME=300 AGING_TOTAL=4000 AGING_SESSION=700
-hardware_json abc123 "done" 2 "$(printf '== %-10s %-6s %s\n' Brightness PASS "")"
+hardware_json abc123 "done" 2 "$(printf '== %-10s %-6s %s\n' Brightness PASS "")" "FFT1|hw|FF1-TEST|ok|-30|-31|-60"
 echo /var/log/ff1-burnin/x >"$RUN_DIR/where"; echo 2 >"$RUN_DIR/restarts"; : >"$RUN_DIR/boot_aging_done"
 echo "612.34 1000.00" >"$tmp_dir/uptime"
 # shellcheck disable=SC2034 # read by status_json
 UPTIME="$tmp_dir/uptime"
 got=$(status_json 70 60 null 75 61 null $'3\tGPU reset begin!' present lost item-9 | jq -c '[.board, .started_at, .hardware, .checks[0].status, .sys.cpu_max, .sys.nvme_max, .sys.kernel_errors, .sys.last_error, .sys.wifi, .sys.bt, .sys.restarts, .sys.uptime, .started_uptime, .screen, .aging_total, .aging_session, .boot_aging_done, (.updated_at > 0), has("mode")]')
-[ "$got" = '["FF1-TEST",1000,{"id":"abc123","state":"done","run":2},"PASS",75,null,3,"GPU reset begin!","present","lost",2,612,300,"item-9",4000,700,true,true,false]' ] || fail "status_json: $got"
+[ "$got" = '["FF1-TEST",1000,{"id":"abc123","state":"done","run":2,"qr":"FFT1|hw|FF1-TEST|ok|-30|-31|-60"},"PASS",75,null,3,"GPU reset begin!","present","lost",2,612,300,"item-9",4000,700,true,true,false]' ] || fail "status_json: $got"
 rm -f "$RUN_DIR/hardware.json" "$RUN_DIR/boot_aging_done"
 got=$(status_json null null null null null null $'0\t' unseen unseen "" | jq -c '[.checks, .hardware, .sys.last_error, .screen, .boot_aging_done]')
 [ "$got" = '[[],{"id":null,"state":"idle","run":0},null,null,false]' ] || fail "status_json before any check: $got"
@@ -177,19 +225,27 @@ printf '../x"; rm\n' >"$RUN_DIR/hardware.request"
   SCRIPTS="$tmp_dir/stubs" RESULTS="$tmp_dir/hw"; mkdir -p "$SCRIPTS" "$RESULTS"
   cat >"$SCRIPTS/unit-checks.sh" <<'STUB'
 echo "host label=$2 unit checks"
+[ -e "$FF_TEST_RUN_DIR/hardware.busy" ] && echo held >"$FF_TEST_RUN_DIR/busy-seen"
 printf '== %-10s %-6s %s\n' Brightness PASS "50 -> 80 -> 50" Speakers PLAYED "" Bluetooth FAIL "no adapter"
 echo "-- 蓝牙 失败"
+echo '{"checks": {"brightness": {"status": "PASS"}, "bluetooth": {"status": "FAIL", "strongest_dbm": null}}}' >"$4/checks-$2.json"
+echo "saved $4/checks-$2.json"
 exit 1
 STUB
   cat >"$SCRIPTS/wifi-reading.sh" <<'STUB'
-echo '{"scans": 10, "summary": [{"band": "5GHz", "median_dbm": -50}]}' >"$6/wifi-$2.json"
+echo '{"scans": 10, "summary": [{"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -30}, {"band": "5GHz", "ssid": "FF-QC", "median_dbm": -33}]}' >"$6/wifi-$2.json"
 echo "saved $6/wifi-$2.json"
 STUB
   wait_for_wifi() { echo wlan0; }
   copy_to_stick() { :; }
+  export FF_TEST_RUN_DIR="$RUN_DIR"
   run_hardware abc123
+  [ -e "$RUN_DIR/busy-seen" ] || fail "the aging music must be held off while the checks run"
+  [ -e "$RUN_DIR/hardware.busy" ] && fail "run_hardware must let the aging music start again when done"
   got=$(jq -c '[.id, .state, .run, (.checks | map(.name + " " + .status))]' "$RUN_DIR/hardware.json")
-  [ "$got" = '["abc123","done",1,["Brightness PASS","Speakers PLAYED","Bluetooth FAIL","Wi-Fi PASS"]]' ] || fail "run_hardware: $got"
+  [ "$got" = '["abc123","done",1,["Brightness PASS","Speakers PLAYED","Bluetooth FAIL","Wi-Fi READ"]]' ] || fail "run_hardware: $got"
+  # The QR the phone scans comes with the done result, made from the records.
+  [ "$(jq -r .qr "$RUN_DIR/hardware.json")" = "FFT1|hw|FF1-TEST|ok|-30|-33|-" ] || fail "run_hardware qr: $(jq -r .qr "$RUN_DIR/hardware.json")"
   [ "$(cat "$RUN_DIR/where")" = "$RESULTS" ] || fail "run_hardware must say where the results are"
   # Opening item 7 again runs again, under the new id, with its own logs.
   run_hardware def456
@@ -198,7 +254,7 @@ STUB
   # No Wi-Fi interface: a FAIL line, and the run still ends.
   wait_for_wifi() { return 1; }
   run_hardware ghi789
-  [ "$(jq -c '[.id, .state, (.checks[-1] | .name + " " + .status)]' "$RUN_DIR/hardware.json")" = '["ghi789","done","Wi-Fi FAIL"]' ] || fail "run_hardware with no Wi-Fi"
+  [ "$(jq -c '[.id, .state, (.checks[-1] | .name + " " + .status), .qr]' "$RUN_DIR/hardware.json")" = '["ghi789","done","Wi-Fi FAIL","FFT1|hw|FF1-TEST|ok|-|-|-"]' ] || fail "run_hardware with no Wi-Fi: $(cat "$RUN_DIR/hardware.json")"
 ) || exit 1
 rm -f "$RUN_DIR/hardware.json" "$RUN_DIR/hardware.runs"
 # The trigger loop: the main shell takes each request and runs it.
@@ -227,6 +283,17 @@ rm -f "$RUN_DIR/screen"; [ -z "$(screen_now 1000)" ] || fail "screen_now with no
 [ "$(aging_step item-9 0)" = 0 ] && [ "$(aging_step item-9 -3)" = 0 ] || fail "aging_step non-positive"
 [ "$(aging_step item-9 600)" = "$REPORT_FRESH" ] || fail "aging_step must cap one sample at REPORT_FRESH"
 
+# blank_cursors: cage's theme, one clear pixel under every name it asks for,
+# in the Xcursor format (a 16-byte header, one entry, one 1x1 image chunk).
+blank_cursors "$tmp_dir/cursors" || fail "blank_cursors failed"
+cur="$tmp_dir/cursors/default/cursors"
+[ "$(od -An -v -tx1 "$cur/default" | tr -d ' \n')" = \
+  "58637572100000000000010001000000""0200fdff180000001c000000""240000000200fdff180000000100000001000000010000000000000000000000""00000000""00000000" ] || \
+  fail "the blank cursor is not a 1x1 clear Xcursor: $(od -An -v -tx1 "$cur/default")"
+for name in left_ptr text pointer; do [ "$(readlink "$cur/$name")" = default ] || fail "blank cursor $name missing"; done
+grep -q '^  XCURSOR_PATH="$RUN_DIR/cursors" XCURSOR_THEME=default XCURSOR_SIZE=24 \\$' "$burnin" || fail "cage must run with the blank cursor theme"
+grep -q '^blank_cursors "$RUN_DIR/cursors"' "$burnin" || fail "the blank cursor theme must be made before the screen starts"
+
 # The sampler itself, on a stubbed clock: each "sleep" moves the uptime on by
 # SAMPLE_SECONDS and plays the next step of the plan (a screen the page
 # reports then, or "-" for no report). The loop ends when the plan does.
@@ -249,16 +316,60 @@ run_sampler() {
   )
 }
 aging() { jq -c '[.aging_total, .aging_session, .screen, .boot_aging_done]' "$tmp_dir/www/status.json"; }
+# The aging music is a stand-in here that logs its start and its stop.
+SCRIPTS="$tmp_dir/fake-scripts"; mkdir -p "$SCRIPTS"
+export FF_TEST_SOUND_LOG="$tmp_dir/aging-sound.log"; : >"$FF_TEST_SOUND_LOG"
+cat >"$SCRIPTS/unit-checks.sh" <<'EOS'
+[ "$1" = aging-sound ] || exit 2
+trap 'echo stop >>"$FF_TEST_SOUND_LOG"; exit 143' TERM
+echo start >>"$FF_TEST_SOUND_LOG"
+while :; do sleep 0.1; done
+EOS
+sound() { paste -sd' ' "$FF_TEST_SOUND_LOG"; }
 echo 100 >"$tmp_dir/aging_seconds"; echo "boot-aging 1000" >"$RUN_DIR/screen"
 # 5 s of boot aging, then the page stops reporting: its last report stays
 # good for under 15 s (two more samples), and the fourth adds nothing.
 run_sampler boot-aging - - -
+# The music played while the report was good, once, and stopped with it.
+[ "$(sound)" = "start stop" ] || fail "the aging music must play once through boot aging and stop with the report: $(sound)"
+[ -e "$RUN_DIR/aging-sound.pid" ] && fail "a stopped aging music left its pid"
 [ "$(aging)" = '[115,15,null,false]' ] || fail "a stale report must add nothing: $(aging)"
 [ "$(cat "$tmp_dir/aging_seconds")" = 115 ] || fail "the total must be on disk once aging stops: $(cat "$tmp_dir/aging_seconds")"
 # A restart keeps the total; the menu adds nothing and marks boot aging done;
 # item 9 adds again.
 echo "menu 1000" >"$RUN_DIR/screen"
+: >"$FF_TEST_SOUND_LOG"
 run_sampler menu item-9 item-9
+# Off on the menu, on in item 9 and still on there; run_hardware's
+# aging_sound_off stops it and waits until it has.
+[ "$(sound)" = "start" ] || fail "the aging music must start in item 9, once: $(sound)"
+aging_sound_off
+[ "$(sound)" = "start stop" ] || fail "aging_sound_off must stop the music and wait for it: $(sound)"
+aging_sound_off # nothing playing: nothing to do
+# One that gives up (no sound output) is not restarted every sample.
+# (Its own sampler run; the aging state the checks below read is put back.)
+mkdir -p "$tmp_dir/keep"; cp -p "$tmp_dir/aging_seconds" "$tmp_dir/www/status.json" "$RUN_DIR/screen" "$tmp_dir/keep/"
+cp "$SCRIPTS/unit-checks.sh" "$tmp_dir/aging-sound.real"
+printf '%s\n' 'echo start >>"$FF_TEST_SOUND_LOG"; exit 1' >"$SCRIPTS/unit-checks.sh"
+: >"$FF_TEST_SOUND_LOG"; echo "item-9 1000" >"$RUN_DIR/screen"
+run_sampler item-9 item-9 item-9
+[ "$(sound)" = "start" ] || fail "an aging music that gave up was started again: $(sound)"
+aging_sound_off; mv "$tmp_dir/aging-sound.real" "$SCRIPTS/unit-checks.sh"
+cp -p "$tmp_dir/keep/aging_seconds" "$tmp_dir/aging_seconds"; cp -p "$tmp_dir/keep/status.json" "$tmp_dir/www/status.json"; cp -p "$tmp_dir/keep/screen" "$RUN_DIR/screen"
+grep -A5 '^run_hardware()' "$burnin" | grep -Fxq '  { flock 9; : >"$RUN_DIR/hardware.busy"; } 9>"$RUN_DIR/aging-sound.lock"' &&
+  grep -A6 '^run_hardware()' "$burnin" | grep -q '^  aging_sound_off$' || fail "run_hardware must hold the music off, then stop it, before the speaker check"
+# A sampler that decided on item 9 before the page reached item 7, and acts
+# after run_hardware stopped the music, starts nothing (PR #560 review F1).
+: >"$FF_TEST_SOUND_LOG"; : >"$RUN_DIR/hardware.busy"
+RESULTS="$tmp_dir" aging_sound_on
+[ -z "$(sound)" ] && [ ! -e "$RUN_DIR/aging-sound.pid" ] || fail "the aging music started during a hardware run: $(sound)"
+rm -f "$RUN_DIR/hardware.busy"
+# The player holds no lock: a hardware run can take it while music plays.
+RESULTS="$tmp_dir" aging_sound_on
+for _ in $(seq 50); do [ "$(sound)" = "start" ] && break; /bin/sleep 0.1; done # it starts in the background
+[ "$(sound)" = "start" ] || fail "the aging music must start again after the run: $(sound)"
+timeout 5 flock "$RUN_DIR/aging-sound.lock" true || fail "the aging music must not hold aging-sound.lock"
+aging_sound_off
 [ "$(aging)" = '[125,10,"item-9",true]' ] || fail "the total must carry over a restart and grow in item 9: $(aging)"
 [ -e "$RUN_DIR/boot_aging_done" ] || fail "the menu must mark boot aging done"
 # While aging runs the total reaches the disk every 30 s, not every sample:
@@ -434,9 +545,21 @@ const indexHtml = fs.readFileSync(process.env.PAGE_DIR + '/index.html', 'utf8');
 const inline = indexHtml.match(/<script>([\s\S]*?)<\/script>/g).pop().replace(/<\/?script>/g, '');
 assert.ok(inline.includes('B.step('), 'the inline script was not found');
 new (require('vm').Script)(inline, { filename: 'index.html' });
-// The running hardware card states what the station needs, in both languages.
-assert.ok(indexHtml.includes('The station must have a Bluetooth device and a Wi-Fi hotspot in range'), 'the hardware card must state the station requirement');
-assert.ok(indexHtml.includes('测试工位必须有可被搜到的蓝牙设备和 Wi-Fi 热点'), 'the hardware card must state the station requirement in Chinese');
+// The running hardware card states what the station needs, in both languages:
+// the marked position under FF-QC, and a Bluetooth device within 3 m (#554).
+assert.ok(indexHtml.includes('under its access point FF-QC (on, both bands), with a Bluetooth device within 3 m'), 'the hardware card must state the station requirement');
+assert.ok(indexHtml.includes('在 FF-QC 接入点（已开启、双频）正下方，3 米内要有蓝牙设备'), 'the hardware card must state the station requirement in Chinese');
+// The hardware result: the QR ff1-burnin.sh made (hardware.qr), drawn only for
+// this run; never a green card, since the verdict is the phone's
+// (docs/plans/factory-hw-floors.md); the app version it needs is named.
+assert.ok(inline.includes("const qr = mine && h.qr ? `<div id=\"qr\">${qrSvg(h.qr)}</div>` : '';"), 'the result card must draw hardware.qr for this run only');
+assert.ok(inline.includes("bad ? 'bad' : 'wait');"), 'the hardware result card must not be green');
+assert.ok(!/hwPayload|FFT1\|hw/.test(inline), 'the page must not build the hardware QR itself');
+assert.ok(indexHtml.includes('FF Factory QC (version 1.0.4 or later'), 'the result card must name the app version it needs');
+// The pointer never shows: a clear layer over everything, iframes included,
+// with no pointer of its own (owner, 2026-12-07).
+assert.ok(/#shield \{ position: fixed; inset: 0; z-index: 2147483647; cursor: none;/.test(indexHtml), 'the pointer shield must cover the page with cursor: none');
+assert.ok(/<div id="shield"><\/div>\s*<script/.test(indexHtml), 'the pointer shield must be the last element, over the card and the frame');
 // Keys of the frame are taken before the segment's page sees them, and aging
 // never judges a segment before the panel's rate is measured.
 assert.ok(inline.includes("contentWindow.addEventListener('keydown', onKey, true)"), 'frame keys must be taken in the capture phase');
@@ -601,10 +724,10 @@ for (const text of [B.idPayload('FF1-WWWWWWWW'), B.agingPayload('FF1-WWWWWWWW', 
   assert.ok(qr.getModuleCount() <= 33, `QR too dense: ${qr.getModuleCount()} modules`);
 }
 // What index.html shows: the payloads above, at the error level tested here,
-// and no QR on the hardware result.
+// and on the hardware result the QR ff1-burnin.sh made (hardware.qr).
 assert.ok(indexHtml.includes("qrcode(0, 'M')") && indexHtml.includes('qrSvg(B.idPayload(id))') && indexHtml.includes('qrSvg(B.agingPayload(boardId(), total))'));
-assert.strictEqual((indexHtml.match(/qrSvg\(/g) || []).length, 3, 'two QR codes and the function: none on the hardware result');
-assert.ok(!('qrText' in B), 'the hardware result carries no QR text');
+assert.strictEqual((indexHtml.match(/qrSvg\(/g) || []).length, 4, 'three QR codes (id, aging, hardware) and the function');
+assert.ok(!('qrText' in B), 'burnin.js builds no hardware QR text: ff1-burnin.sh makes it (hw_qr)');
 // The page never reads a key itself: every key goes through B.step.
 assert.strictEqual((indexHtml.match(/e\.key/g) || []).length, 1, 'keys are read in one place');
 assert.ok(indexHtml.includes("const ev = { type: 'key', key: e.key, repeat: e.repeat };"));

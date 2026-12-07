@@ -2,6 +2,12 @@
 
 Status: shipped in feral-controld (ffos-user#427). Reader package: `components/feral-controld/onchfs`.
 
+`docs/web3.md` is the second scheme the device resolves itself (ERC-4804, feral-file#3599).
+The two share everything below the reader — the source mapping, the store, replay, the
+media-health exemptions, the disk budget — and `offlinecache.DeviceLocalMaterializer` (named
+`OnchfsMaterializer` when this document was written) now serves both. Where this document says
+"onchfs" about one of those shared parts, read "device-local".
+
 ## Why
 
 onchfs is the on-chain file system fxhash wrote generative works into, on Ethereum, Base
@@ -193,10 +199,10 @@ preflight, outside both locks:
 - It waits up to 15 s only when the work the display request opens on (item 0, or the one `startItem`
   names, found as the player finds it: `id` first, then `source`) is onchfs. A `startItem.source`
   naming an onchfs work by its `onchfs://` URI or the dead gateway is first re-spelled as the
-  item's device-local source, for this wait and for the player (`commandrouter/onchfs_open.go`,
+  item's device-local source, for this wait and for the player (`commandrouter/devicelocal_open.go`,
   feral-file/feral-file#3636); the rest land
   in the background. A display request that opens on an ordinary work never waits, even with onchfs
-  works further down and the chain RPCs unreachable (`commandrouter/onchfs_open.go`). At most three works are read at once; background reads may use two, and
+  works further down and the chain RPCs unreachable (`commandrouter/devicelocal_open.go`). At most three works are read at once; background reads may use two, and
   the work a display request waits for goes ahead of them (promoted if a refresh already queued it).
 - A read never restores a work the app cleared while it was in flight: the Service's
   clear epoch is checked before and after the record is saved.

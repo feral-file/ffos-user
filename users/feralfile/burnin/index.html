@@ -24,6 +24,14 @@
 <style>
   html, body { margin: 0; height: 100%; background: #000; color: #fff; overflow: hidden;
     font-family: "Noto Sans", "Noto Sans CJK SC", sans-serif; cursor: none; }
+  /* The pointer never shows during a test, mouse or no mouse (owner,
+     2026-12-07). cursor: none alone stops at an iframe: the display-check
+     slides and the WebGL works set their own. This clear layer over
+     everything takes every pointer event, so the page under it, iframes
+     included, never sees the pointer, and nothing on the line is clicked by
+     accident either; the test is driven by keys only. ff1-burnin.sh hides
+     cage's own pointer, before the page is up. */
+  #shield { position: fixed; inset: 0; z-index: 2147483647; cursor: none; background: transparent; }
   #frame, #pattern { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: #000; }
   video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
   .hidden { display: none !important; }
@@ -42,7 +50,7 @@
   #card ol { list-style: none; margin: 1vmin 0; padding: 0; font-size: 1.5em; }
   #card li { padding: .5vmin 1.5vmin; }
   #card li.cur { background: #fff; color: #000; font-weight: 700; }
-  .PASS { color: #9f9; } .FAIL { color: #ff8a8a; font-weight: 700; } .SKIP, .PLAYED { color: #ffd27a; }
+  .PASS { color: #9f9; } .FAIL { color: #ff8a8a; font-weight: 700; } .SKIP, .PLAYED { color: #ffd27a; } .READ { color: #9cf; }
   #card.bad .FAIL { color: #fff; background: #c00; padding: 0 .6vmin; }
   #qr { background: #fff; padding: 1.5vmin; align-self: flex-start; line-height: 0; flex: 0 0 auto; }
   /* Text and QR side by side on any panel, the square 1920×1920 one
@@ -64,6 +72,7 @@
 <video id="video" class="hidden" muted loop playsinline></video>
 <div id="dot" class="hidden"><i></i><span></span></div>
 <div id="card" class="wait"></div>
+<div id="shield"></div>
 <script src="qrcode.js"></script>
 <script src="burnin.js"></script>
 <script>
@@ -316,21 +325,27 @@ function hardwareCard() {
   const mine = h.id === hw.id;   // status may still hold the run before this one
   const checks = mine ? status.checks || [] : [];
   const rows = checks.map(c =>
-    `<tr><td class="k">${esc(c.name)}</td><td class="k ${esc(c.status)}">${esc(c.status)}</td><td>${esc(clip(c.detail, 72))}</td></tr>`);
+    `<tr><td class="k">${esc(c.name)}</td><td class="k ${esc(c.status)}">${esc(c.status)}</td><td>${esc(c.detail)}</td></tr>`);
   const table = `<table>${rows.join('') || '<tr><td>…</td></tr>'}</table>`;
   if (hw.failed) return showCard(noStatusCard() + '<div>Any key returns to the menu. 按任意键返回菜单。</div>', 'bad');
   if (state.busy) {
     return showCard(header('Hardware test: running', '硬件测试：进行中') + `
-      <div>Brightness, speakers (listen: a low tone LEFT, then a high tone RIGHT), Bluetooth, Wi-Fi. Keys do nothing until it ends.</div>
-      <div class="zh">亮度、扬声器（请听：先左边低音，再右边高音）、蓝牙、Wi-Fi。结束前按键无效。</div>
-      <div>The station must have a Bluetooth device and a Wi-Fi hotspot in range: detecting them is what proves the antennas. Without them Bluetooth and Wi-Fi fail.</div>
-      <div class="zh">测试工位必须有可被搜到的蓝牙设备和 Wi-Fi 热点：搜到它们才能证明天线可靠。没有时蓝牙和 Wi-Fi 会判为失败。</div>` + table, 'wait');
+      <div>Brightness, speakers (listen: a low tone LEFT, then a high tone RIGHT, then 20 s of music with no buzz or rattle), Bluetooth, Wi-Fi. Keys do nothing until it ends.</div>
+      <div class="zh">亮度、扬声器（请听：先左边低音，再右边高音，然后 20 秒音乐，不能有杂音或震动声）、蓝牙、Wi-Fi。结束前按键无效。</div>
+      <div>The unit must sit at the station's marked position, under its access point FF-QC (on, both bands), with a Bluetooth device within 3 m: how strongly they are heard is what proves the antennas, and the app judges it. Anywhere else, or with another hotspot, they read too weak.</div>
+      <div class="zh">机器必须放在测试工位的标记位置，在 FF-QC 接入点（已开启、双频）正下方，3 米内要有蓝牙设备：收到的信号强度才能证明天线可靠，由 App 判定。放在其他位置或用别的热点，读数会太弱。</div>` + table, 'wait');
   }
+  // Brightness, Wi-Fi and Bluetooth are judged on the phone, against the
+  // floors set in the factory app's admin page (docs/plans/
+  // factory-hw-floors.md): the card gives no verdict of its own, so it is
+  // red only for a fault no floor can tune (a FAIL line) and neutral
+  // otherwise, never green. ff1-burnin.sh makes the QR; the page only draws it.
   const bad = checks.some(c => c.status === 'FAIL');
-  return showCard(header('Hardware test: result', '硬件测试：结果') + table + `
-    <div>Tick each line in the factory app, then press any key to return to the menu.</div>
-    <div class="zh">请在出厂检验 App 中逐项勾选，然后按任意键返回菜单。</div>
-    <div>Results also in ${esc(status && status.where || '')}</div>`, bad ? 'bad' : 'ok');
+  const qr = mine && h.qr ? `<div id="qr">${qrSvg(h.qr)}</div>` : '';
+  return showCard(header('Hardware test: result', '硬件测试：结果') + `<div class="row"><div>` + table + `
+    <div>Scan this QR in FF Factory QC (version 1.0.4 or later; Settings shows it): the app judges brightness, Wi-Fi and Bluetooth. Then tick the speakers, and press any key to return to the menu.</div>
+    <div class="zh">请用出厂检验 App（1.0.4 或更高版本，设置页可查看）扫描此二维码：亮度、Wi-Fi、蓝牙由 App 判定。然后勾选扬声器，按任意键返回菜单。</div>
+    <div>Results also in ${esc(status && status.where || '')}</div></div>${qr}</div>`, bad ? 'bad' : 'wait');
 }
 
 // --- items 1-6 and 8: the patterns ---------------------------------------------
