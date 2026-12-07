@@ -174,7 +174,9 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
   of units ages side by side). It is not judged; a person on the line hears
   a unit that plays nothing, or one that buzzes. `ff1-burnin.sh` starts
   `unit-checks.sh aging-sound` when the reported screen is an aging one and
-  stops it, volume put back, when it is not, and before the hardware test.
+  stops it, volume put back, when it is not, and before the hardware test,
+  which holds it off until done (`hardware.busy` under a lock: a late
+  sampler start cannot play over the speaker check, PR #560 review F1).
 
 ### 4.4 Hardware test
 

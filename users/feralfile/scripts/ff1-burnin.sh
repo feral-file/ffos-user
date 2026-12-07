@@ -310,10 +310,24 @@ adapter_state() {
 # Started once per stretch of aging: one that ended by itself (no sound
 # output, no clip; its log says which) is not started again until aging stops
 # and starts, or it would be restarted every sample for hours.
+#
+# Never during a hardware run. The sampler decides on a screen it read
+# earlier, and can stall in between (write_whole's sync): the page can be in
+# item 7 by the time it acts, and its music would play over the speaker
+# check, the two also setting and putting back the same sink's volume.
+# run_hardware puts hardware.busy down under aging-sound.lock before it stops
+# the music, and takes it away when the run is done; a start checks it under
+# the same lock, so a start that comes late sees it, and one that came first
+# has its pid down for aging_sound_off to find. The player gets no fd 9, or it
+# would hold the lock for as long as it plays.
 aging_sound_on() {
-  [ -e "$RUN_DIR/aging-sound.pid" ] && return 0
-  bash "$SCRIPTS/unit-checks.sh" aging-sound >>"$RESULTS/aging-sound.log" 2>&1 &
-  echo $! >"$RUN_DIR/aging-sound.pid"
+  {
+    flock 9
+    [ -e "$RUN_DIR/hardware.busy" ] || [ -e "$RUN_DIR/aging-sound.pid" ] || {
+      bash "$SCRIPTS/unit-checks.sh" aging-sound >>"$RESULTS/aging-sound.log" 2>&1 9>&- &
+      echo $! >"$RUN_DIR/aging-sound.pid"
+    }
+  } 9>"$RUN_DIR/aging-sound.lock"
 }
 
 # Waits, up to 20 s, until the music has stopped and the volume is back. A
@@ -387,6 +401,7 @@ run_hardware() {
   local id=$1 n line progress="" lines out saved wifi iface copied
   n=$(($(read_count "$RUN_DIR/hardware.runs") + 1)); echo "$n" >"$RUN_DIR/hardware.runs"
   hardware_json "$id" running "$n" ""
+  { flock 9; : >"$RUN_DIR/hardware.busy"; } 9>"$RUN_DIR/aging-sound.lock"
   aging_sound_off
   bash "$SCRIPTS/unit-checks.sh" record "r$n" -o "$RESULTS" 2>&1 | tee "$RESULTS/unit-checks.r$n.log" |
     while IFS= read -r line; do
@@ -406,6 +421,7 @@ run_hardware() {
   copied=$(copy_to_stick "$RESULTS")
   if [ -n "$copied" ]; then echo "$RESULTS and $copied" >"$RUN_DIR/where"; else echo "$RESULTS" >"$RUN_DIR/where"; fi
   hardware_json "$id" "done" "$n" "$lines"$'\n'"$wifi"
+  rm -f "$RUN_DIR/hardware.busy"
 }
 
 # le32 <n>... -> printf escapes of each n as 4 bytes, little-endian.
@@ -498,7 +514,7 @@ fi
 mkdir -p "$RUN_DIR" "$WWW"
 # Nothing of a run before this one (the service restarted): the page's report
 # and a request are only good for the script that was there to take them.
-rm -f "$RUN_DIR/hardware.json" "$RUN_DIR/hardware.request" "$RUN_DIR/hardware.runs" "$RUN_DIR/screen" "$RUN_DIR/aging-sound.pid"
+rm -f "$RUN_DIR/hardware.json" "$RUN_DIR/hardware.request" "$RUN_DIR/hardware.runs" "$RUN_DIR/screen" "$RUN_DIR/aging-sound.pid" "$RUN_DIR/hardware.busy"
 ln -sfn "$HOME_DIR/burnin" "$WWW/burnin"
 ln -sfn "$HOME_DIR/display-check" "$WWW/display-check"
 blank_cursors "$RUN_DIR/cursors" || echo "ff1-burnin: no blank cursor theme; cage may show its pointer" >&2

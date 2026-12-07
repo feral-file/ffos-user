@@ -199,6 +199,7 @@ printf '../x"; rm\n' >"$RUN_DIR/hardware.request"
   SCRIPTS="$tmp_dir/stubs" RESULTS="$tmp_dir/hw"; mkdir -p "$SCRIPTS" "$RESULTS"
   cat >"$SCRIPTS/unit-checks.sh" <<'STUB'
 echo "host label=$2 unit checks"
+[ -e "$FF_TEST_RUN_DIR/hardware.busy" ] && echo held >"$FF_TEST_RUN_DIR/busy-seen"
 printf '== %-10s %-6s %s\n' Brightness PASS "50 -> 80 -> 50" Speakers PLAYED "" Bluetooth FAIL "no adapter"
 echo "-- 蓝牙 失败"
 exit 1
@@ -209,7 +210,10 @@ echo "saved $6/wifi-$2.json"
 STUB
   wait_for_wifi() { echo wlan0; }
   copy_to_stick() { :; }
+  export FF_TEST_RUN_DIR="$RUN_DIR"
   run_hardware abc123
+  [ -e "$RUN_DIR/busy-seen" ] || fail "the aging music must be held off while the checks run"
+  [ -e "$RUN_DIR/hardware.busy" ] && fail "run_hardware must let the aging music start again when done"
   got=$(jq -c '[.id, .state, .run, (.checks | map(.name + " " + .status))]' "$RUN_DIR/hardware.json")
   [ "$got" = '["abc123","done",1,["Brightness PASS","Speakers PLAYED","Bluetooth FAIL","Wi-Fi PASS"]]' ] || fail "run_hardware: $got"
   [ "$(cat "$RUN_DIR/where")" = "$RESULTS" ] || fail "run_hardware must say where the results are"
@@ -322,7 +326,20 @@ run_sampler item-9 item-9 item-9
 [ "$(sound)" = "start" ] || fail "an aging music that gave up was started again: $(sound)"
 aging_sound_off; mv "$tmp_dir/aging-sound.real" "$SCRIPTS/unit-checks.sh"
 cp -p "$tmp_dir/keep/aging_seconds" "$tmp_dir/aging_seconds"; cp -p "$tmp_dir/keep/status.json" "$tmp_dir/www/status.json"; cp -p "$tmp_dir/keep/screen" "$RUN_DIR/screen"
-grep -A4 '^run_hardware()' "$burnin" | grep -q '^  aging_sound_off$' || fail "run_hardware must stop the aging music before the speaker check"
+grep -A5 '^run_hardware()' "$burnin" | grep -Fxq '  { flock 9; : >"$RUN_DIR/hardware.busy"; } 9>"$RUN_DIR/aging-sound.lock"' &&
+  grep -A6 '^run_hardware()' "$burnin" | grep -q '^  aging_sound_off$' || fail "run_hardware must hold the music off, then stop it, before the speaker check"
+# A sampler that decided on item 9 before the page reached item 7, and acts
+# after run_hardware stopped the music, starts nothing (PR #560 review F1).
+: >"$FF_TEST_SOUND_LOG"; : >"$RUN_DIR/hardware.busy"
+RESULTS="$tmp_dir" aging_sound_on
+[ -z "$(sound)" ] && [ ! -e "$RUN_DIR/aging-sound.pid" ] || fail "the aging music started during a hardware run: $(sound)"
+rm -f "$RUN_DIR/hardware.busy"
+# The player holds no lock: a hardware run can take it while music plays.
+RESULTS="$tmp_dir" aging_sound_on
+for _ in $(seq 50); do [ "$(sound)" = "start" ] && break; /bin/sleep 0.1; done # it starts in the background
+[ "$(sound)" = "start" ] || fail "the aging music must start again after the run: $(sound)"
+timeout 5 flock "$RUN_DIR/aging-sound.lock" true || fail "the aging music must not hold aging-sound.lock"
+aging_sound_off
 [ "$(aging)" = '[125,10,"item-9",true]' ] || fail "the total must carry over a restart and grow in item 9: $(aging)"
 [ -e "$RUN_DIR/boot_aging_done" ] || fail "the menu must mark boot aging done"
 # While aging runs the total reaches the disk every 30 s, not every sample:
