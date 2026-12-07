@@ -168,6 +168,15 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
   `FFT1|aging|<deviceID>|<total seconds>`. The device ID in the code lets
   the phone refuse a scan from the unit next to it.
 - There is no minimum aging time.
+- **Aging plays music** (owner, 2026-12-07): the speaker-test clip
+  (`burnin/speaker-test/`, 20 s, #557) loops on both speakers through boot
+  aging and item 9, at 40 % (quieter than the hardware test's 63 %: a line
+  of units ages side by side). It is not judged; a person on the line hears
+  a unit that plays nothing, or one that buzzes. `ff1-burnin.sh` starts
+  `unit-checks.sh aging-sound` when the reported screen is an aging one and
+  stops it, volume put back, when it is not, and before the hardware test,
+  which holds it off until done (`hardware.busy` under a lock: a late
+  sampler start cannot play over the speaker check, PR #560 review F1).
 
 ### 4.4 Hardware test
 
@@ -178,13 +187,18 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
   a check is never cut mid-way (the brightness check must put the panel back
   to its level).
 - No QR on the result. A person reads the screen and ticks the phone.
-- **The station must have a Bluetooth device and a Wi-Fi hotspot in range.**
-  Detecting them is the only proof that the antenna leads are connected, so
-  the Bluetooth check fails when its discovery hears nothing and the Wi-Fi
-  check fails when no access point is seen. The running screen says so, and
-  each FAIL line names the requirement before the antenna lead. A beacon or a
-  phone with Bluetooth on, and any access point, are enough; no credentials
-  are needed. The Wi-Fi reading takes 3 scans.
+- **The station has its own access point and a Bluetooth device, and the
+  unit sits at the marked position** (#554). The antennas pass on how
+  strongly they hear, not on hearing something: an antenna shut in the rear
+  box still hears a little. Wi-Fi passes when the station's access point
+  `FF-QC` reads at least -36 dBm on each band (an FF1 at the marked position
+  read -26, Senda 2026-12-07, less 10 dB for the scan-to-scan wander); a
+  band where `FF-QC` is not heard fails, and another network, however
+  strong, passes nothing. Bluetooth fails when its strongest device is under
+  -70 dBm, so the station keeps one within 3 m. Another station needs its
+  own FF1 reading before these floors hold there. The running screen says
+  so, and each FAIL line names the requirement before the antenna. No
+  credentials are needed. The Wi-Fi reading takes 3 scans.
 - The session folder and the copy to a results stick stay as they are.
 
 ### 4.5 Page and script
@@ -217,6 +231,11 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
 - **Keys never reach a segment's page.** The test page takes every key of
   the frame in the capture phase: display-check's own key handler would
   otherwise stop its slides on a key the test ignores.
+- **The pointer never shows, mouse or no mouse** (owner, 2026-12-07). A
+  clear layer over the whole page (`#shield`, `cursor: none`) takes every
+  pointer event, so no iframe sets its own pointer and nothing is clicked;
+  `ff1-burnin.sh` gives cage a theme of clear pointers (`blank_cursors`)
+  for the moment before the page is up.
 - **A Chromium restart resumes.** The page reads `status.json` first and
   goes to the menu when `boot_aging_done` is set, otherwise to the QR.
   `boot_aging_done` lives in `RUN_DIR` (RAM): each boot ages again. The

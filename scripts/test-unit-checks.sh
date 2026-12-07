@@ -27,7 +27,7 @@ grep -Fq "chmod +x /home/feralfile/scripts/unit-checks.sh" "$file_permissions" |
 base_bin="$tmp_dir/base"
 fake_bin="$tmp_dir/bin"
 mkdir -p "$base_bin" "$fake_bin"
-for tool in bash env cat cut date gawk grep head jq mkdir mktemp od rm sed tail tee timeout touch tr; do
+for tool in bash env cat cut date gawk grep head jq mkdir mktemp od pkill rm sed tail tee timeout touch tr; do
   path=$(command -v "$tool") || fail "the test needs $tool"
   ln -s "$path" "$base_bin/$tool"
 done
@@ -142,7 +142,10 @@ EOF
 [ "${FF_TEST_PACAT:-ok}" = ok ] || exit 1
 case " $* " in *" --file-format "*)
   [ "${FF_TEST_MUSIC:-ok}" = ok ] || exit 1
-  echo "music ${*: -1}" >> "$FF_TEST_DIR/pacat.log"; exit 0 ;;
+  echo "music ${*: -1}" >> "$FF_TEST_DIR/pacat.log"
+  # A play takes FF_TEST_MUSIC_SECONDS; the name lets the test find one left running.
+  [ -z "${FF_TEST_MUSIC_SECONDS:-}" ] || exec -a fake-pacat-playing /bin/sleep "$FF_TEST_MUSIC_SECONDS"
+  exit 0 ;;
 esac
 od -An -v -tu1 -w4 | gawk '
   $1 + $2 > 0 { l = 1 } $3 + $4 > 0 { r = 1 }
@@ -248,6 +251,45 @@ out=$(unset FF_SPEAKER_MUSIC; FF_TEST_SINK=alsa_output.hdmi-stereo check speaker
 $out"
 grep -q "^music .*/burnin/speaker-test/electric-rock.ogg$" "$tmp_dir/pacat.log" || fail "the image's clip was not played by default: $(cat "$tmp_dir/pacat.log")"
 grep -Eq '^MUSIC_SECONDS=20 ' "$unit_checks" || fail "the music must play 20 s"
+
+# aging-sound: the clip over and over at AGING_VOLUME until a TERM, then the
+# playback stopped and the volume and mute put back.
+# run_bg <VAR=value>...: aging-sound in the background, as itself, so that
+# aging_pid is the script the TERM is meant for (run is a function: its $!
+# would be a subshell).
+run_bg() {
+  env FF_STATE_DIR="$tmp_dir" XDG_RUNTIME_DIR=/run/user/test PATH="$fake_bin:$base_bin" FF_TEST_DIR="$tmp_dir" "$@" \
+    "$base_bin/bash" "$unit_checks" aging-sound > "$tmp_dir/aging.out" 2>&1 &
+  aging_pid=$!
+}
+grep -Eq '^AGING_VOLUME=40 ' "$unit_checks" || fail "the aging music must play at 40 %"
+: > "$tmp_dir/pactl.log"; : > "$tmp_dir/pacat.log"
+run_bg FF_SPEAKER_MUSIC="$tmp_dir/music.ogg" FF_TEST_SINK=alsa_output.hdmi-stereo FF_TEST_MUSIC_SECONDS=0.2
+for _ in $(seq 50); do [ "$(grep -c '^music ' "$tmp_dir/pacat.log")" -ge 3 ] && break; sleep 0.1; done
+[ "$(grep -c '^music ' "$tmp_dir/pacat.log")" -ge 3 ] || fail "aging-sound did not play the clip over and over: $(cat "$tmp_dir/pacat.log" "$tmp_dir/aging.out")"
+kill -TERM "$aging_pid"; rc=0; wait "$aging_pid" || rc=$?
+[ "$rc" = 143 ] || fail "aging-sound must end on TERM: $rc"
+expect "aging volume" '^set-sink-volume alsa_output.hdmi-stereo 40% ' "$(cat "$tmp_dir/pactl.log")"
+[ "$(tail -n 2 "$tmp_dir/pactl.log")" = $'set-sink-volume alsa_output.hdmi-stereo 26241 13107 [/run/user/test]\nset-sink-mute alsa_output.hdmi-stereo 1 [/run/user/test]' ] || \
+  fail "aging-sound did not put the volume and mute back: $(cat "$tmp_dir/pactl.log")"
+expect "aging-sound says what it plays" '^aging-sound: .*/music.ogg on alsa_output.hdmi-stereo at 40%, until stopped' "$(cat "$tmp_dir/aging.out")"
+# A TERM in the middle of a play stops that play too, before the volume goes back.
+: > "$tmp_dir/pactl.log"; : > "$tmp_dir/pacat.log"
+run_bg FF_SPEAKER_MUSIC="$tmp_dir/music.ogg" FF_TEST_SINK=alsa_output.hdmi-stereo FF_TEST_MUSIC_SECONDS=30
+for _ in $(seq 50); do [ -s "$tmp_dir/pacat.log" ] && break; sleep 0.1; done
+kill -TERM "$aging_pid"; t0=$SECONDS; wait "$aging_pid" || true
+[ $((SECONDS - t0)) -lt 5 ] || fail "aging-sound waited for the clip to end before stopping"
+pgrep -f 'fake-pacat-playing' >/dev/null && fail "aging-sound left its playback running"
+[ "$(tail -n 1 "$tmp_dir/pactl.log")" = 'set-sink-mute alsa_output.hdmi-stereo 1 [/run/user/test]' ] || \
+  fail "aging-sound cut mid-play did not put the mute back: $(cat "$tmp_dir/pactl.log")"
+# Nothing to play: it says so and ends, and touches no volume.
+: > "$tmp_dir/pactl.log"
+out=$(FF_SPEAKER_MUSIC="$tmp_dir/absent.ogg" FF_TEST_SINK=alsa_output.hdmi-stereo run "$unit_checks" aging-sound 2>&1) && rc=0 || rc=$?
+[ "$rc" = 3 ] || fail "aging-sound without a clip must end with 3: $rc"
+expect "no clip" '^aging-sound: no music at ' "$out"
+out=$(FF_SPEAKER_MUSIC="$tmp_dir/music.ogg" FF_TEST_SINK=auto_null run "$unit_checks" aging-sound 2>&1) && fail "aging-sound on the dummy sink must fail"
+expect "dummy sink" '^aging-sound: no sound output \(auto_null\)' "$out"
+grep -q '^set-sink' "$tmp_dir/pactl.log" && fail "aging-sound changed a volume with nothing to play"
 
 # --- bluetooth: what a discovery heard, strongest first. Nothing heard fails:
 # hearing a device is the proof of the antenna lead.

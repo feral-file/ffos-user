@@ -199,6 +199,7 @@ printf '../x"; rm\n' >"$RUN_DIR/hardware.request"
   SCRIPTS="$tmp_dir/stubs" RESULTS="$tmp_dir/hw"; mkdir -p "$SCRIPTS" "$RESULTS"
   cat >"$SCRIPTS/unit-checks.sh" <<'STUB'
 echo "host label=$2 unit checks"
+[ -e "$FF_TEST_RUN_DIR/hardware.busy" ] && echo held >"$FF_TEST_RUN_DIR/busy-seen"
 printf '== %-10s %-6s %s\n' Brightness PASS "50 -> 80 -> 50" Speakers PLAYED "" Bluetooth FAIL "no adapter"
 echo "-- 蓝牙 失败"
 exit 1
@@ -209,7 +210,10 @@ echo "saved $6/wifi-$2.json"
 STUB
   wait_for_wifi() { echo wlan0; }
   copy_to_stick() { :; }
+  export FF_TEST_RUN_DIR="$RUN_DIR"
   run_hardware abc123
+  [ -e "$RUN_DIR/busy-seen" ] || fail "the aging music must be held off while the checks run"
+  [ -e "$RUN_DIR/hardware.busy" ] && fail "run_hardware must let the aging music start again when done"
   got=$(jq -c '[.id, .state, .run, (.checks | map(.name + " " + .status))]' "$RUN_DIR/hardware.json")
   [ "$got" = '["abc123","done",1,["Brightness PASS","Speakers PLAYED","Bluetooth FAIL","Wi-Fi PASS"]]' ] || fail "run_hardware: $got"
   [ "$(cat "$RUN_DIR/where")" = "$RESULTS" ] || fail "run_hardware must say where the results are"
@@ -249,6 +253,17 @@ rm -f "$RUN_DIR/screen"; [ -z "$(screen_now 1000)" ] || fail "screen_now with no
 [ "$(aging_step item-9 0)" = 0 ] && [ "$(aging_step item-9 -3)" = 0 ] || fail "aging_step non-positive"
 [ "$(aging_step item-9 600)" = "$REPORT_FRESH" ] || fail "aging_step must cap one sample at REPORT_FRESH"
 
+# blank_cursors: cage's theme, one clear pixel under every name it asks for,
+# in the Xcursor format (a 16-byte header, one entry, one 1x1 image chunk).
+blank_cursors "$tmp_dir/cursors" || fail "blank_cursors failed"
+cur="$tmp_dir/cursors/default/cursors"
+[ "$(od -An -v -tx1 "$cur/default" | tr -d ' \n')" = \
+  "58637572100000000000010001000000""0200fdff180000001c000000""240000000200fdff180000000100000001000000010000000000000000000000""00000000""00000000" ] || \
+  fail "the blank cursor is not a 1x1 clear Xcursor: $(od -An -v -tx1 "$cur/default")"
+for name in left_ptr text pointer; do [ "$(readlink "$cur/$name")" = default ] || fail "blank cursor $name missing"; done
+grep -q '^  XCURSOR_PATH="$RUN_DIR/cursors" XCURSOR_THEME=default XCURSOR_SIZE=24 \\$' "$burnin" || fail "cage must run with the blank cursor theme"
+grep -q '^blank_cursors "$RUN_DIR/cursors"' "$burnin" || fail "the blank cursor theme must be made before the screen starts"
+
 # The sampler itself, on a stubbed clock: each "sleep" moves the uptime on by
 # SAMPLE_SECONDS and plays the next step of the plan (a screen the page
 # reports then, or "-" for no report). The loop ends when the plan does.
@@ -271,16 +286,60 @@ run_sampler() {
   )
 }
 aging() { jq -c '[.aging_total, .aging_session, .screen, .boot_aging_done]' "$tmp_dir/www/status.json"; }
+# The aging music is a stand-in here that logs its start and its stop.
+SCRIPTS="$tmp_dir/fake-scripts"; mkdir -p "$SCRIPTS"
+export FF_TEST_SOUND_LOG="$tmp_dir/aging-sound.log"; : >"$FF_TEST_SOUND_LOG"
+cat >"$SCRIPTS/unit-checks.sh" <<'EOS'
+[ "$1" = aging-sound ] || exit 2
+trap 'echo stop >>"$FF_TEST_SOUND_LOG"; exit 143' TERM
+echo start >>"$FF_TEST_SOUND_LOG"
+while :; do sleep 0.1; done
+EOS
+sound() { paste -sd' ' "$FF_TEST_SOUND_LOG"; }
 echo 100 >"$tmp_dir/aging_seconds"; echo "boot-aging 1000" >"$RUN_DIR/screen"
 # 5 s of boot aging, then the page stops reporting: its last report stays
 # good for under 15 s (two more samples), and the fourth adds nothing.
 run_sampler boot-aging - - -
+# The music played while the report was good, once, and stopped with it.
+[ "$(sound)" = "start stop" ] || fail "the aging music must play once through boot aging and stop with the report: $(sound)"
+[ -e "$RUN_DIR/aging-sound.pid" ] && fail "a stopped aging music left its pid"
 [ "$(aging)" = '[115,15,null,false]' ] || fail "a stale report must add nothing: $(aging)"
 [ "$(cat "$tmp_dir/aging_seconds")" = 115 ] || fail "the total must be on disk once aging stops: $(cat "$tmp_dir/aging_seconds")"
 # A restart keeps the total; the menu adds nothing and marks boot aging done;
 # item 9 adds again.
 echo "menu 1000" >"$RUN_DIR/screen"
+: >"$FF_TEST_SOUND_LOG"
 run_sampler menu item-9 item-9
+# Off on the menu, on in item 9 and still on there; run_hardware's
+# aging_sound_off stops it and waits until it has.
+[ "$(sound)" = "start" ] || fail "the aging music must start in item 9, once: $(sound)"
+aging_sound_off
+[ "$(sound)" = "start stop" ] || fail "aging_sound_off must stop the music and wait for it: $(sound)"
+aging_sound_off # nothing playing: nothing to do
+# One that gives up (no sound output) is not restarted every sample.
+# (Its own sampler run; the aging state the checks below read is put back.)
+mkdir -p "$tmp_dir/keep"; cp -p "$tmp_dir/aging_seconds" "$tmp_dir/www/status.json" "$RUN_DIR/screen" "$tmp_dir/keep/"
+cp "$SCRIPTS/unit-checks.sh" "$tmp_dir/aging-sound.real"
+printf '%s\n' 'echo start >>"$FF_TEST_SOUND_LOG"; exit 1' >"$SCRIPTS/unit-checks.sh"
+: >"$FF_TEST_SOUND_LOG"; echo "item-9 1000" >"$RUN_DIR/screen"
+run_sampler item-9 item-9 item-9
+[ "$(sound)" = "start" ] || fail "an aging music that gave up was started again: $(sound)"
+aging_sound_off; mv "$tmp_dir/aging-sound.real" "$SCRIPTS/unit-checks.sh"
+cp -p "$tmp_dir/keep/aging_seconds" "$tmp_dir/aging_seconds"; cp -p "$tmp_dir/keep/status.json" "$tmp_dir/www/status.json"; cp -p "$tmp_dir/keep/screen" "$RUN_DIR/screen"
+grep -A5 '^run_hardware()' "$burnin" | grep -Fxq '  { flock 9; : >"$RUN_DIR/hardware.busy"; } 9>"$RUN_DIR/aging-sound.lock"' &&
+  grep -A6 '^run_hardware()' "$burnin" | grep -q '^  aging_sound_off$' || fail "run_hardware must hold the music off, then stop it, before the speaker check"
+# A sampler that decided on item 9 before the page reached item 7, and acts
+# after run_hardware stopped the music, starts nothing (PR #560 review F1).
+: >"$FF_TEST_SOUND_LOG"; : >"$RUN_DIR/hardware.busy"
+RESULTS="$tmp_dir" aging_sound_on
+[ -z "$(sound)" ] && [ ! -e "$RUN_DIR/aging-sound.pid" ] || fail "the aging music started during a hardware run: $(sound)"
+rm -f "$RUN_DIR/hardware.busy"
+# The player holds no lock: a hardware run can take it while music plays.
+RESULTS="$tmp_dir" aging_sound_on
+for _ in $(seq 50); do [ "$(sound)" = "start" ] && break; /bin/sleep 0.1; done # it starts in the background
+[ "$(sound)" = "start" ] || fail "the aging music must start again after the run: $(sound)"
+timeout 5 flock "$RUN_DIR/aging-sound.lock" true || fail "the aging music must not hold aging-sound.lock"
+aging_sound_off
 [ "$(aging)" = '[125,10,"item-9",true]' ] || fail "the total must carry over a restart and grow in item 9: $(aging)"
 [ -e "$RUN_DIR/boot_aging_done" ] || fail "the menu must mark boot aging done"
 # While aging runs the total reaches the disk every 30 s, not every sample:
@@ -456,9 +515,14 @@ const indexHtml = fs.readFileSync(process.env.PAGE_DIR + '/index.html', 'utf8');
 const inline = indexHtml.match(/<script>([\s\S]*?)<\/script>/g).pop().replace(/<\/?script>/g, '');
 assert.ok(inline.includes('B.step('), 'the inline script was not found');
 new (require('vm').Script)(inline, { filename: 'index.html' });
-// The running hardware card states what the station needs, in both languages.
-assert.ok(indexHtml.includes('The station must have a Bluetooth device and a Wi-Fi hotspot in range'), 'the hardware card must state the station requirement');
-assert.ok(indexHtml.includes('测试工位必须有可被搜到的蓝牙设备和 Wi-Fi 热点'), 'the hardware card must state the station requirement in Chinese');
+// The running hardware card states what the station needs, in both languages:
+// the marked position under FF-QC, and a Bluetooth device within 3 m (#554).
+assert.ok(indexHtml.includes('under its access point FF-QC (on, both bands), with a Bluetooth device within 3 m'), 'the hardware card must state the station requirement');
+assert.ok(indexHtml.includes('在 FF-QC 接入点（已开启、双频）正下方，3 米内要有蓝牙设备'), 'the hardware card must state the station requirement in Chinese');
+// The pointer never shows: a clear layer over everything, iframes included,
+// with no pointer of its own (owner, 2026-12-07).
+assert.ok(/#shield \{ position: fixed; inset: 0; z-index: 2147483647; cursor: none;/.test(indexHtml), 'the pointer shield must cover the page with cursor: none');
+assert.ok(/<div id="shield"><\/div>\s*<script/.test(indexHtml), 'the pointer shield must be the last element, over the card and the frame');
 // Keys of the frame are taken before the segment's page sees them, and aging
 // never judges a segment before the panel's rate is measured.
 assert.ok(inline.includes("contentWindow.addEventListener('keydown', onKey, true)"), 'frame keys must be taken in the capture phase');
