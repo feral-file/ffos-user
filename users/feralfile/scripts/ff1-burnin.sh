@@ -50,6 +50,19 @@ UPTIME="${FF_UPTIME:-/proc/uptime}"
 MOUNT=/mnt/ff1-burnin
 BURNIN_PORT=8180     # loopback only; nothing else listens on this boot
 SCANS=3              # Wi-Fi scans in the reading: enough for a median, and 10 took over a minute
+# The Wi-Fi bar: on each band the test station's own access point has to be
+# heard at that band's floor or stronger. The station keeps one dual-band
+# access point named WIFI_STATION_SSID on the ceiling above the assembly line,
+# and the unit is tested at the marked position under it: 14 dB is lost by
+# the far end of the line. The floors are what an FF1 reads at that station, less 10 dB
+# (a reading wanders that much between scans): the art panel has to hear what
+# an FF1 hears. At Senda on 2026-12-04 a panel with its antenna shut in the
+# aluminum rear box read -72 dBm on both bands, 24 dB under the FF1 beside
+# it, and passed on "an access point was seen". At the marked position an FF1
+# read -26 dBm on both bands (Senda, 2026-12-07).
+WIFI_STATION_SSID="FF-QC"
+WIFI_FLOOR_24_DBM=-36
+WIFI_FLOOR_5_DBM=-36
 SAMPLE_SECONDS=5
 KEEP_SESSIONS=20     # older session folders in LOG_ROOT are removed
 # The screens whose time counts as aging: boot aging and menu item 9. The
@@ -130,17 +143,25 @@ checks_json() {
     jq -R -s 'split("\n") | map(select(length > 0) | split("\t") | {name: .[0], status: .[1], detail: (.[2] // "")})'
 }
 
-# wifi_line <reading.json>: one result line from a wifi-reading.sh record, per
-# band the access points seen and the strongest median. No access point at
-# all is a FAIL: seeing one is the only proof of the antenna leads, so the
-# test station must keep a Wi-Fi hotspot in range. The line tells a card that
-# would not scan from a room with nothing in it.
+# wifi_line <reading.json>: one result line from a wifi-reading.sh record:
+# the station's access point on each band against that band's floor. Both
+# readings come first in the line, then the room (per band the access points
+# seen and the strongest, by name). A band where the station is not heard fails, and
+# a room with nothing in it tells a card that would not scan.
 wifi_line() {
-  jq -r '
-    (.summary | group_by(.band) | map("\(.[0].band): \(length) APs, best \(map(.median_dbm) | max | floor) dBm") | join("; ")) as $bands
-    | if (.summary | length) > 0 then "== Wi-Fi      PASS   \($bands)"
-      elif (.scans_taken // 0) > 0 then "== Wi-Fi      FAIL   no access point seen in \(.scans) scans: station needs a Wi-Fi hotspot in range, else check the antenna leads"
-      else "== Wi-Fi      FAIL   the Wi-Fi card took none of \(.scans) scans" end' "$1" 2>/dev/null || echo "== Wi-Fi      FAIL   the reading could not be read"
+  jq -r --arg ssid "$WIFI_STATION_SSID" --argjson f24 "$WIFI_FLOOR_24_DBM" --argjson f5 "$WIFI_FLOOR_5_DBM" '
+    . as $r
+    | ($r.summary | group_by(.band) | map((max_by(.median_dbm)) as $top | "\(.[0].band): \(length) APs, best \($top.median_dbm | floor) dBm \(($top.ssid // "") | if . == "" then "(hidden)" else . end)") | join("; ")) as $room
+    | [("2.4GHz", $f24), ("5GHz", $f5)] as [$b1, $n1, $b2, $n2]
+    | [[$b1, $n1], [$b2, $n2]] | map(. as [$b, $need]
+        | ([$r.summary[] | select(.band == $b and .ssid == $ssid) | .median_dbm] | max) as $m
+        | {ok: ($m != null and $m >= $need),
+           text: (if $m == null then "\($b) not heard (needs \($need))" else "\($b) \($m | floor) dBm (needs \($need))" end)}) as $bands
+    | ($bands | map(.text) | join(", ")) as $read
+    | if ($r.summary | length) == 0 and ($r.scans_taken // 0) == 0 then "== Wi-Fi      FAIL   the Wi-Fi card took none of \($r.scans) scans"
+      elif ($r.summary | length) == 0 then "== Wi-Fi      FAIL   no access point seen in \($r.scans) scans: station needs its access point \($ssid) on, else check the antenna leads"
+      elif ($bands | all(.ok)) then "== Wi-Fi      PASS   \($ssid) \($read). Room: \($room)"
+      else "== Wi-Fi      FAIL   \($ssid) \($read): check the antenna and where it sits. Room: \($room)" end' "$1" 2>/dev/null || echo "== Wi-Fi      FAIL   the reading could not be read"
 }
 
 # temps -> "cpu gpu nvme" in whole °C, "null" for a sensor that is not there.

@@ -316,7 +316,7 @@ function hardwareCard() {
   const mine = h.id === hw.id;   // status may still hold the run before this one
   const checks = mine ? status.checks || [] : [];
   const rows = checks.map(c =>
-    `<tr><td class="k">${esc(c.name)}</td><td class="k ${esc(c.status)}">${esc(c.status)}</td><td>${esc(clip(c.detail, 72))}</td></tr>`);
+    `<tr><td class="k">${esc(c.name)}</td><td class="k ${esc(c.status)}">${esc(c.status)}</td><td>${esc(c.detail)}</td></tr>`);
   const table = `<table>${rows.join('') || '<tr><td>…</td></tr>'}</table>`;
   if (hw.failed) return showCard(noStatusCard() + '<div>Any key returns to the menu. 按任意键返回菜单。</div>', 'bad');
   if (state.busy) {

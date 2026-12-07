@@ -30,6 +30,11 @@ TEST_VOLUME=63      # percent; the image's default volume (.start-services.sh)
 TONE_SECONDS=4
 TONE_GAP=2          # seconds of silence between the left and the right tone
 BT_WINDOW=12        # seconds; one BR/EDR inquiry is 10.24 s
+# The strongest device a discovery hears has to reach this level. The station
+# keeps a Bluetooth device within 3 m. At Senda on 2026-12-06 an FF1 heard
+# its strongest at -64 dBm and an art panel with its antenna against metal
+# at -78 to -82: hearing something is not enough.
+BT_FLOOR_DBM=-70
 AUDIO_USER="${FF_AUDIO_USER:-feralfile}" # owns the PulseAudio the player uses
 
 STATUS="" DETAIL="" DATA=null
@@ -434,17 +439,23 @@ check_bluetooth() {
   [ -n "$devices" ] || devices="[]"
   count=$(jq 'length' <<<"$devices")
   # Hearing a device is the only proof of the antenna lead, so nothing heard
-  # fails. The station must keep a Bluetooth device in range; the line says
-  # so, because an empty room and an unplugged lead read the same. The test
-  # page shows the first 72 characters, so the requirement comes first.
+  # fails, and so does a strongest device under BT_FLOOR_DBM: an antenna shut
+  # in metal still hears a device or two, faintly. The station must keep a
+  # Bluetooth device in range; the line says so, because an empty room and an
+  # unplugged lead read the same.
   if [ "$count" -eq 0 ]; then
     result Bluetooth FAIL "nothing heard in $BT_WINDOW s: station needs a Bluetooth device in range, else check the second antenna lead (adapter $address was discovering)" \
       "$BT_WINDOW 秒内在 $address 上没有搜到任何设备（适配器已在搜索）：测试工位必须有可被搜到的蓝牙设备；如已有，请检查第二根天线线"
   else
     strongest=$(jq '.[0].rssi_dbm' <<<"$devices")
     top=$(jq -r '.[:5] | map(.rssi_dbm | tostring) | join(" ")' <<<"$devices")
-    result Bluetooth PASS "adapter $address works; $count devices heard in $BT_WINDOW s, strongest $strongest dBm (top: $top)" \
-      "适配器 $address 工作正常；$BT_WINDOW 秒内搜到 $count 个设备，最强 $strongest dBm（前五：$top）"
+    if [ "$strongest" -lt "$BT_FLOOR_DBM" ]; then
+      result Bluetooth FAIL "too weak: strongest $strongest dBm (needs $BT_FLOOR_DBM), $count devices heard in $BT_WINDOW s: station keeps a Bluetooth device within 3 m, else check the antenna and where it sits (adapter $address)" \
+        "信号太弱：最强 $strongest dBm（需要 $BT_FLOOR_DBM），$BT_WINDOW 秒内搜到 $count 个设备：测试工位 3 米内须有蓝牙设备；如已有，请检查天线及其位置（适配器 $address）"
+    else
+      result Bluetooth PASS "adapter $address works; $count devices heard in $BT_WINDOW s, strongest $strongest dBm (top: $top)" \
+        "适配器 $address 工作正常；$BT_WINDOW 秒内搜到 $count 个设备，最强 $strongest dBm（前五：$top）"
+    fi
   fi
   json --arg status "$STATUS" --arg detail "$DETAIL" --arg address "$address" --argjson window "$BT_WINDOW" \
     --argjson devices "$devices" '

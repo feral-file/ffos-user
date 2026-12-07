@@ -273,6 +273,13 @@ $out"
 expect "bluetooth pass" '^== Bluetooth +PASS +adapter 3C:3B:AD:00:00:01 works; 2 devices heard in 12 s, strongest -48 dBm \(top: -48 -71\)' "$out"
 [ "$(cat "$tmp_dir/discovery.log")" = "/org/bluez/hci0 12" ] || fail "the discovery ran on the wrong adapter or window"
 
+# Heard, but faintly: an antenna shut in metal still hears a device or two.
+# The strongest has to reach the floor.
+grep -Eq '^BT_FLOOR_DBM=-70$' "$unit_checks" || fail "the Bluetooth floor must be -70 dBm"
+sed 's/"data":-48/"data":-78/; s/"data":-71/"data":-82/' "$tmp_dir/bluez.heard" > "$tmp_dir/bluez.faint"
+out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=faint check bluetooth) && fail "a discovery that heard only faint devices passed"
+expect "faint" '^== Bluetooth +FAIL +too weak: strongest -78 dBm \(needs -70\), 2 devices heard in 12 s: station keeps a Bluetooth device within 3 m, else check the antenna and where it sits \(adapter 3C:3B:AD:00:00:01\)' "$out"
+
 # Nothing heard fails, and the line names the station's requirement first.
 out=$(FF_TEST_BLUEZ=adapter FF_TEST_DISCOVERY=quiet check bluetooth) && fail "a discovery that heard nothing passed"
 expect "nothing heard" '^== Bluetooth +FAIL +nothing heard in 12 s: station needs a Bluetooth device in range, else check the second antenna lead \(adapter 3C:3B:AD:00:00:01 was discovering\)' "$out"
