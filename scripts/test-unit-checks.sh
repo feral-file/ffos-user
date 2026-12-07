@@ -66,7 +66,9 @@ case "$*" in
     echo "VCP 10 C $(cat "$state") 100" ;;
   # The other picture settings: a batch 2 board answers for all five; a panel
   # that lacks one says so and exits 1.
-  "getvcp 12 --brief") echo "VCP 12 C 50 100" ;;
+  "getvcp 12 --brief") echo "VCP 12 C $(cat "$FF_TEST_DIR/contrast" 2>/dev/null || echo 50) 100" ;;
+  "getvcp 62 --brief") echo "VCP 62 C $(cat "$FF_TEST_DIR/panel-volume" 2>/dev/null || echo 100) 100" ;;
+  "getvcp 8D --brief") echo "VCP 8D SNC x0$(cat "$FF_TEST_DIR/mute" 2>/dev/null || echo 2)" ;;
   "getvcp 14 --brief") echo "VCP 14 SNC x05" ;;
   "getvcp 16 --brief") echo "VCP 16 C 48 100" ;;
   "getvcp 18 --brief") echo "VCP 18 C 50 100" ;;
@@ -79,6 +81,10 @@ case "$*" in
       no-return) [ "${!#}" = 95 ] || echo "${!#}" > "$state" ;; # takes a test level, not the shipping one
       *) echo "${!#}" > "$state" ;;
     esac ;;
+  # FF_TEST_DDC_DEFAULTS=stuck: the board answers for these and does not take them.
+  "--noverify setvcp --sleep-multiplier 1.5 12 "*) [ "$FF_TEST_DDC_DEFAULTS" = stuck ] || echo "${!#}" > "$FF_TEST_DIR/contrast" ;;
+  "--noverify setvcp --sleep-multiplier 1.5 62 "*) [ "$FF_TEST_DDC_DEFAULTS" = stuck ] || echo "${!#}" > "$FF_TEST_DIR/panel-volume" ;;
+  "--noverify setvcp --sleep-multiplier 1.5 8D "*) [ "$FF_TEST_DDC_DEFAULTS" = stuck ] || echo "${!#}" > "$FF_TEST_DIR/mute" ;;
   "detect --brief")
     if [ "$FF_TEST_DDC" = no-display ]; then
       printf 'Invalid display\n   I2C bus:  /dev/i2c-3\n'
@@ -101,11 +107,22 @@ $out"
 expect "brightness pass" '^== Brightness +PASS .*set:read 25:25 75:75, left at 95 \(max 100, found at 40\)' "$out"
 [ "$(cat "$tmp_dir/brightness")" = 95 ] || fail "the panel was not left at its shipping level"
 # The panel's other picture settings are read for the record and never set.
-expect "panel settings on the brightness line" 'left at 95 \(max 100, found at 40\); contrast 50/100, color preset x05, gain R 48/100 G 50/100 B 44/100$' "$out"
-grep -Eq 'setvcp .* (12|14|16|18|1A) ' "$tmp_dir/ddcutil.log" && fail "a picture setting other than brightness was set"
+expect "panel settings on the brightness line" 'left at 95 \(max 100, found at 40\); contrast 50/100, color preset x05, gain R 48/100 G 50/100 B 44/100, panel volume 100/100, mute x02$' "$out"
+grep -Eq 'setvcp .* (12|62|8D) ' "$tmp_dir/ddcutil.log" && fail "a setting already at its shipping value was set again"
+grep -Eq 'setvcp .* (14|16|18|1A) ' "$tmp_dir/ddcutil.log" && fail "the color preset or a gain was set"
+# A board that holds other values is put at the shipping ones.
+echo 40 > "$tmp_dir/contrast"; echo 30 > "$tmp_dir/panel-volume"; echo 1 > "$tmp_dir/mute"
+out=$(FF_TEST_DDC=follow check brightness) || fail "a panel that takes its shipping settings did not pass:
+$out"
+expect "shipping settings on the line" 'contrast 50/100, .*panel volume 100/100, mute x02$' "$out"
+[ "$(cat "$tmp_dir/contrast") $(cat "$tmp_dir/panel-volume") $(cat "$tmp_dir/mute")" = "50 100 2" ] || fail "the shipping settings were not set"
+echo 40 > "$tmp_dir/contrast"; echo 1 > "$tmp_dir/mute"
+out=$(FF_TEST_DDC=follow FF_TEST_DDC_DEFAULTS=stuck check brightness) && fail "a panel that would not take a shipping setting passed"
+expect "a shipping setting not taken" '^== Brightness +FAIL +the panel would not take a shipping setting: contrast 50 \(reads 40/100\), mute off \(reads x01\); brightness left at 95' "$out"
+rm -f "$tmp_dir/contrast" "$tmp_dir/panel-volume" "$tmp_dir/mute"
 out=$(FF_TEST_DDC=follow FF_TEST_DDC_GAINS=partial check brightness) || fail "a panel that lacks a gain code did not pass:
 $out"
-expect "a setting the panel does not answer for" 'gain R 48/100 G 50/100 B \?$' "$out"
+expect "a setting the panel does not answer for" 'gain R 48/100 G 50/100 B \?, panel volume 100/100, mute x02$' "$out"
 
 echo 95 > "$tmp_dir/brightness"
 out=$(FF_TEST_DDC=stuck check brightness) && fail "a panel that does not follow passed"
@@ -411,7 +428,8 @@ jq -e '.label == "r1" and .serial == "B2-0007" and (.hostname | length > 0) and 
   and .checks.brightness.status == "PASS" and .checks.brightness.original == 95 and .checks.brightness.shipping == 95
   and .checks.brightness.steps == [{set: 25, read: 25}, {set: 75, read: 75}] and .checks.brightness.restored == 95
   and .checks.brightness.settings == {contrast: {value: 50, max: 100}, color_preset: "x05",
-      gain: {red: {value: 48, max: 100}, green: {value: 50, max: 100}, blue: {value: 44, max: 100}}}
+      gain: {red: {value: 48, max: 100}, green: {value: 50, max: 100}, blue: {value: 44, max: 100}},
+      panel_volume: {value: 100, max: 100}, mute: "x02"}
   and .checks.speakers.status == "PLAYED" and .checks.speakers.sink == "alsa_output.hdmi-stereo"
   and .checks.bluetooth.status == "READ" and .checks.bluetooth.count == 2 and .checks.bluetooth.strongest_dbm == -48
   and .checks.bluetooth.devices[0] == {address: "AA:00:00:00:00:02", rssi_dbm: -48, name: "phone"}' "$saved" >/dev/null || \

@@ -194,10 +194,15 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
 - The brightness check leaves every unit at one level, 95 % of the panel's
   range (`SHIP_BRIGHTNESS`). Nothing else sets brightness before the owner
   moves the slider in the app, so this is the brightness a unit ships at. The
-  line says the level it was found at.
-- The brightness line ends with the panel's other picture settings, read and
-  never set: contrast, color preset, and the red, green and blue gain (VCP 12,
-  14, 16, 18, 1A). The line and the saved record say what state a unit was
+  line says the level it was found at. The same check puts the contrast at
+  50 %, the board's own speaker volume at 100 % and its mute off
+  (`SHIP_CONTRAST`, `SHIP_PANEL_VOLUME`, `SHIP_MUTE`: what both batch 2 units
+  held), and fails on a setting the board answers for and will not take. The
+  unit's own volume needs nothing here: FF OS sets it at every boot.
+- The brightness line ends with the panel's other settings as the unit leaves
+  the check: contrast, color preset, the red, green and blue gain, and the
+  board's volume and mute (VCP 12, 14, 16, 18, 1A, 62, 8D). The color preset
+  and the gains are read and never set. The line and the saved record say what state a unit was
   measured and shipped in; a unit whose white looks wrong is first compared
   with these.
 - **The result carries a QR** (`factory-hw-floors.md`):
