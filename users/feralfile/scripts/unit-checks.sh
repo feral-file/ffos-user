@@ -48,10 +48,13 @@ BT_WINDOW=12        # seconds; one BR/EDR inquiry is 10.24 s
 AUDIO_USER="${FF_AUDIO_USER:-feralfile}" # owns the PulseAudio the player uses
 
 STATUS="" DETAIL="" DATA=null
-BRIGHTNESS_RESTORE=""                         # the level to put the panel back to
-# The same level on disk while the panel is away from it, so a later run (one
-# killed mid-check, then run again) still knows where the panel belongs.
-BRIGHTNESS_OWED="${FF_STATE_DIR:-${TMPDIR:-/tmp}}/unit-checks.brightness"
+# The brightness every unit leaves the check at, as a percentage of the panel's
+# range. Nothing else sets it before the owner moves the slider in the app
+# (feral-controld only sets brightness on command), so without this a unit
+# ships at whatever its driver board happened to hold: two batch 2 units on one
+# line read 95 and 90.
+SHIP_BRIGHTNESS=95
+BRIGHTNESS_RESTORE=""                         # the level the panel is owed: its shipping level
 AUDIO_SINK="" AUDIO_VOLUMES="" AUDIO_MUTE=""  # the sink's state to put back
 AUDIO_LEVEL=""                                # what audio_take played at
 PLAYER_PID=""                                 # aging-sound's playback, killed on exit
@@ -116,9 +119,8 @@ ddc_follow() {
   echo "${got:-none}"
 }
 
-# Put the panel back where it was. Stays armed until the panel reads the
-# original level again, so the exit trap has one more go at a panel that did
-# not take it.
+# Put the panel at its shipping level. Stays armed until the panel reads that
+# level, so the exit trap has one more go at a panel that did not take it.
 brightness_restore() {
   local i back=""
   [ -n "$BRIGHTNESS_RESTORE" ] || return 0
@@ -126,7 +128,6 @@ brightness_restore() {
     back=$(ddc_follow "$BRIGHTNESS_RESTORE")
     if [ "$back" = "$BRIGHTNESS_RESTORE" ]; then
       BRIGHTNESS_RESTORE=""
-      rm -f "$BRIGHTNESS_OWED"
       break
     fi
   done
@@ -149,9 +150,8 @@ ddc_read() {
 }
 
 # panel_settings: the picture settings the panel holds besides brightness, read
-# and never set. The color gains are the factory's own adjustment of each unit
-# (it brings the white point onto its target with them), so two units may
-# differ here; the reading says what state a unit was measured and shipped in.
+# and never set. The reading says what state a unit was measured and shipped
+# in; a unit whose white looks wrong is first compared with it.
 # VCP 12 contrast, 14 color preset, 16/18/1A red/green/blue gain (the board's
 # command list, Canon raw/datasheets). Sets SETTINGS_EN, SETTINGS_ZH and
 # SETTINGS_JSON.
@@ -167,7 +167,7 @@ panel_settings() {
 }
 
 check_brightness() {
-  local reading cur max low high target steps="" ok=1 back owed
+  local reading cur max found low high target steps="" ok=1 back
   local SETTINGS_EN="" SETTINGS_ZH="" SETTINGS_JSON=null
   DATA=null
   if ! have ddcutil; then result Brightness SKIP "ddcutil is not on this image" "此镜像没有 ddcutil"; return; fi
@@ -186,10 +186,6 @@ check_brightness() {
     return
   fi
   read -r cur max <<<"$reading"
-  # An earlier run left the panel away from its level: that level, not the one
-  # it reads now, is where this run starts from and returns to.
-  owed=$(cat "$BRIGHTNESS_OWED" 2>/dev/null) || owed=""
-  if [[ "$owed" =~ ^[0-9]+$ ]] && [ "$owed" -le "$max" ]; then cur=$owed; fi
   if [ "$max" -lt 4 ]; then
     result Brightness FAIL "the panel reports a brightness range of 0-$max, too small to step through" \
       "屏幕报告的亮度范围是 0-$max，太小，无法测试"
@@ -197,35 +193,36 @@ check_brightness() {
     return
   fi
   low=$((max / 4)) high=$((max * 3 / 4))
+  # From here on $cur is the level the unit ships at, not the one it was found at.
+  found=$cur cur=$((max * SHIP_BRIGHTNESS / 100))
 
-  echo "Brightness: the panel dims, brightens, and returns to $cur. Keep the power on until it has."
-  zh "亮度：屏幕会先变暗、再变亮，然后回到 $cur。完成前请勿断电。"
+  echo "Brightness: the panel dims, brightens, and ends at $cur. Keep the power on until it has."
+  zh "亮度：屏幕会先变暗、再变亮，最后设为 $cur。完成前请勿断电。"
   BRIGHTNESS_RESTORE=$cur
-  echo "$cur" >"$BRIGHTNESS_OWED" 2>/dev/null || true
   for target in "$low" "$high"; do
     back=$(ddc_follow "$target")
     steps+="${steps:+ }$target:$back"
     [ "$back" = "$target" ] || ok=0
   done
   back=$(brightness_restore)
-  # $(...) ran that in a subshell: disarm here only when it did put it back.
+  # $(...) ran that in a subshell: disarm here only when the panel took it.
   [ "$back" = "$cur" ] && BRIGHTNESS_RESTORE=""
 
   panel_settings
 
   if [ "$back" != "$cur" ]; then
-    result Brightness FAIL "the panel was at $cur and would not go back: it now reads $back; set:read $steps (max $max); $SETTINGS_EN" \
-      "屏幕原本是 $cur，调不回去：现在读到 $back；设置:读回 $steps（最大 $max）；$SETTINGS_ZH"
+    result Brightness FAIL "the panel would not take its shipping level $cur: it now reads $back; set:read $steps (max $max, found at $found); $SETTINGS_EN" \
+      "屏幕调不到出厂亮度 $cur：现在读到 $back；设置:读回 $steps（最大 $max，原为 $found）；$SETTINGS_ZH"
   elif [ "$ok" -eq 1 ]; then
-    result Brightness PASS "the panel follows the set value; set:read $steps, back at $cur (max $max); $SETTINGS_EN" \
-      "屏幕亮度跟随设置值；设置:读回 $steps，已回到 $cur（最大 $max）；$SETTINGS_ZH"
+    result Brightness PASS "the panel follows the set value; set:read $steps, left at $cur (max $max, found at $found); $SETTINGS_EN" \
+      "屏幕亮度跟随设置值；设置:读回 $steps，已设为 $cur（最大 $max，原为 $found）；$SETTINGS_ZH"
   else
-    result Brightness FAIL "the panel does not follow the set value; set:read $steps, back at $cur (max $max); $SETTINGS_EN" \
-      "屏幕亮度不跟随设置值；设置:读回 $steps，已回到 $cur（最大 $max）；$SETTINGS_ZH"
+    result Brightness FAIL "the panel does not follow the set value; set:read $steps, left at $cur (max $max, found at $found); $SETTINGS_EN" \
+      "屏幕亮度不跟随设置值；设置:读回 $steps，已设为 $cur（最大 $max，原为 $found）；$SETTINGS_ZH"
   fi
   json --arg status "$STATUS" --arg detail "$DETAIL" --arg steps "$steps" \
-    --argjson original "$cur" --argjson max "$max" --arg restored "$back" --argjson settings "$SETTINGS_JSON" '
-    {status: $status, detail: $detail, original: $original, max: $max,
+    --argjson original "$found" --argjson shipping "$cur" --argjson max "$max" --arg restored "$back" --argjson settings "$SETTINGS_JSON" '
+    {status: $status, detail: $detail, original: $original, shipping: $shipping, max: $max,
      steps: ($steps | split(" ") | map(split(":") | {set: (.[0] | tonumber), read: (.[1] | tonumber? // null)})),
      restored: ($restored | tonumber? // null), settings: $settings}'
 }
