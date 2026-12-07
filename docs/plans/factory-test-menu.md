@@ -191,6 +191,11 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
 - The result is held until a key. Keys are ignored while the checks run, so
   a check is never cut mid-way (the brightness check must put the panel back
   to its level).
+- The brightness line ends with the panel's other picture settings, read and
+  never set: contrast, color preset, and the red, green and blue gain (VCP 12,
+  14, 16, 18, 1A). The factory adjusts the gains unit by unit to bring the
+  white point onto its target, so they differ between units; the line and the
+  saved record say what state a unit was measured and shipped in.
 - **The result carries a QR** (`factory-hw-floors.md`):
   `FFT1|hw|<deviceID>|<brightness>|<wifi 2.4GHz>|<wifi 5GHz>|<bluetooth>`.
   - Brightness is the unit's own verdict: `ok`, `fail`, `noddc`, `skip`,
