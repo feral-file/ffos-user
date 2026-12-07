@@ -29,6 +29,10 @@ TEST_VOLUME=63      # percent; the image's default volume (.start-services.sh)
 # Long enough, and far enough apart, for a person at the panel to place each tone.
 TONE_SECONDS=4
 TONE_GAP=2          # seconds of silence between the left and the right tone
+MUSIC_SECONDS=20    # the speaker-test music, after the two tones
+# The music: burnin/speaker-test/electric-rock.ogg beside this folder on the
+# image (CC0, see its README). A missing file leaves the check at its tones.
+MUSIC_FILE="${FF_SPEAKER_MUSIC:-${BASH_SOURCE[0]%/*}/../burnin/speaker-test/electric-rock.ogg}"
 BT_WINDOW=12        # seconds; one BR/EDR inquiry is 10.24 s
 # The strongest device a discovery hears has to reach this level. The station
 # keeps a Bluetooth device within 3 m. At Senda on 2026-12-06 an FF1 heard
@@ -240,10 +244,19 @@ tone() {
   }'
 }
 
+# music <sink>: MUSIC_FILE on both speakers, MUSIC_SECONDS at most. The tones
+# tell left from right; music shakes the panel, so a buzz or a rattle shows.
+# Cut off by timeout (124) or ended by itself: both played.
+music() {
+  local rc=0
+  pa $((MUSIC_SECONDS + 10)) timeout $((MUSIC_SECONDS + 2)) pacat "--device=$1" --playback --file-format "$MUSIC_FILE" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]
+}
+
 play() { tone "$1" "$2" | pa 20 pacat "--device=$3" --playback --raw --format=s16le --rate=48000 --channels=2 --channel-map=front-left,front-right 2>/dev/null; }
 
 check_speakers() {
-  local i sink="" volumes="" mute="" level played=1
+  local i sink="" volumes="" mute="" level played=1 with_music=0
   DATA=null
   for i in pactl pacat gawk; do
     if ! have "$i"; then result Speakers SKIP "$i is not on this image" "此镜像没有 $i"; return; fi
@@ -298,9 +311,21 @@ check_speakers() {
   echo "Speakers: >>> RIGHT speaker, HIGH tone, now"
   zh "扬声器：>>> 右扬声器，高音，正在播放"
   play right 880 "$sink" || played=0
+  if [ "$played" -eq 1 ] && [ -r "$MUSIC_FILE" ]; then
+    sleep "$TONE_GAP"
+    echo "Speakers: >>> MUSIC, both speakers, $MUSIC_SECONDS s: listen for a buzz or a rattle"
+    zh "扬声器：>>> 音乐，左右同时播放 $MUSIC_SECONDS 秒：请听有没有杂音或震动声"
+    if music "$sink"; then with_music=1; else with_music=failed; fi
+  fi
   if ! audio_restore; then
     result Speakers FAIL "the tones played, but the volume could not be put back on $sink (it is at $level, unmuted)" \
       "测试音已播放，但 $sink 的音量调不回去（现在是 $level，未静音）"
+  elif [ "$with_music" = failed ]; then
+    result Speakers FAIL "the tones played, but the music could not be played to $sink" \
+      "测试音已播放，但无法向 $sink 播放音乐"
+  elif [ "$with_music" = 1 ]; then
+    result Speakers PLAYED "listen: low tone LEFT, then high tone RIGHT, each from its own side only; then music from both, with no buzz or rattle (output $sink, volume $level)" \
+      "请听：先是左边低音，再是右边高音，每个音只能从它那一侧发出；然后左右同时播放音乐，不能有杂音或震动声（输出 $sink，音量 $level）"
   elif [ "$played" -eq 1 ]; then
     result Speakers PLAYED "listen: low tone LEFT, then high tone RIGHT, each from its own side only (output $sink, volume $level)" \
       "请听：先是左边低音，再是右边高音，每个音只能从它那一侧发出（输出 $sink，音量 $level）"
@@ -308,7 +333,8 @@ check_speakers() {
     result Speakers FAIL "the tone could not be played to $sink" "无法向 $sink 播放测试音"
   fi
   json --arg status "$STATUS" --arg detail "$DETAIL" --arg sink "$sink" --arg volume "$level" \
-    '{status: $status, detail: $detail, sink: $sink, volume: $volume, left_hz: 440, right_hz: 880}'
+    --argjson music "$([ "$with_music" = 1 ] && echo true || echo false)" \
+    '{status: $status, detail: $detail, sink: $sink, volume: $volume, left_hz: 440, right_hz: 880, music: $music}'
 }
 
 # --- bluetooth --------------------------------------------------------------
