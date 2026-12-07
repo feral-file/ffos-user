@@ -78,37 +78,37 @@ source "$burnin"
 # wifi_line: the station's access point on each band against that band's
 # floor, the readings first, then the room. Another network, however strong,
 # does not pass a unit.
-grep -Eq '^WIFI_STATION_SSID="Testing Router"$' "$burnin" || fail "the station access point must be Testing Router"
+grep -Eq '^WIFI_STATION_SSID="FF-QC"$' "$burnin" || fail "the station access point must be FF-QC"
 grep -Eq '^WIFI_FLOOR_24_DBM=-50$' "$burnin" && grep -Eq '^WIFI_FLOOR_5_DBM=-56$' "$burnin" || fail "the Wi-Fi floors must be -50 and -56 dBm"
 cat >"$tmp_dir/ok.json" <<'JSON'
 {"scans": 3, "scans_taken": 3, "summary": [
-  {"band": "2.4GHz", "ssid": "neighbor", "median_dbm": -30}, {"band": "2.4GHz", "ssid": "Testing Router", "median_dbm": -41.5},
-  {"band": "5GHz", "ssid": "Testing Router", "median_dbm": -56}]}
+  {"band": "2.4GHz", "ssid": "neighbor", "median_dbm": -30}, {"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -41.5},
+  {"band": "5GHz", "ssid": "FF-QC", "median_dbm": -56}]}
 JSON
 got=$(wifi_line "$tmp_dir/ok.json")
-[ "$got" = "== Wi-Fi      PASS   Testing Router 2.4GHz -42 dBm (needs -50), 5GHz -56 dBm (needs -56). Room: 2.4GHz: 2 APs, best -30 dBm neighbor; 5GHz: 1 APs, best -56 dBm Testing Router" ] || fail "wifi_line ok: '$got'"
+[ "$got" = "== Wi-Fi      PASS   FF-QC 2.4GHz -42 dBm (needs -50), 5GHz -56 dBm (needs -56). Room: 2.4GHz: 2 APs, best -30 dBm neighbor; 5GHz: 1 APs, best -56 dBm FF-QC" ] || fail "wifi_line ok: '$got'"
 # The unit read at Senda with its antenna inside the box: both bands heard, at -72 dBm.
 cat >"$tmp_dir/weak.json" <<'JSON'
 {"scans": 3, "scans_taken": 3, "summary": [
-  {"band": "2.4GHz", "ssid": "Testing Router", "median_dbm": -72}, {"band": "2.4GHz", "ssid": "neighbor", "median_dbm": -40},
-  {"band": "5GHz", "ssid": "Testing Router", "median_dbm": -72}]}
+  {"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -72}, {"band": "2.4GHz", "ssid": "neighbor", "median_dbm": -40},
+  {"band": "5GHz", "ssid": "FF-QC", "median_dbm": -72}]}
 JSON
 got=$(wifi_line "$tmp_dir/weak.json")
-[ "$got" = "== Wi-Fi      FAIL   Testing Router 2.4GHz -72 dBm (needs -50), 5GHz -72 dBm (needs -56): check the antenna and where it sits. Room: 2.4GHz: 2 APs, best -40 dBm neighbor; 5GHz: 1 APs, best -72 dBm Testing Router" ] || fail "wifi_line weak: '$got'"
+[ "$got" = "== Wi-Fi      FAIL   FF-QC 2.4GHz -72 dBm (needs -50), 5GHz -72 dBm (needs -56): check the antenna and where it sits. Room: 2.4GHz: 2 APs, best -40 dBm neighbor; 5GHz: 1 APs, best -72 dBm FF-QC" ] || fail "wifi_line weak: '$got'"
 # One good band does not carry the other: the cellular antenna fitted there had no 5 GHz.
 cat >"$tmp_dir/weak5.json" <<'JSON'
 {"scans": 3, "scans_taken": 3, "summary": [
-  {"band": "2.4GHz", "ssid": "Testing Router", "median_dbm": -48}, {"band": "5GHz", "ssid": "Testing Router", "median_dbm": -56.5}]}
+  {"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -48}, {"band": "5GHz", "ssid": "FF-QC", "median_dbm": -56.5}]}
 JSON
 got=$(wifi_line "$tmp_dir/weak5.json")
-[[ "$got" == "== Wi-Fi      FAIL   Testing Router 2.4GHz -48 dBm (needs -50), 5GHz -57 dBm (needs -56): "* ]] || fail "wifi_line weak 5 GHz: '$got'"
+[[ "$got" == "== Wi-Fi      FAIL   FF-QC 2.4GHz -48 dBm (needs -50), 5GHz -57 dBm (needs -56): "* ]] || fail "wifi_line weak 5 GHz: '$got'"
 # The station not heard on a band fails, with other networks in the room.
-echo '{"scans": 3, "scans_taken": 3, "summary": [{"band": "2.4GHz", "ssid": "Testing Router", "median_dbm": -40}, {"band": "5GHz", "ssid": "neighbor", "median_dbm": -40}]}' >"$tmp_dir/oneband.json"
+echo '{"scans": 3, "scans_taken": 3, "summary": [{"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -40}, {"band": "5GHz", "ssid": "neighbor", "median_dbm": -40}]}' >"$tmp_dir/oneband.json"
 got=$(wifi_line "$tmp_dir/oneband.json")
-[[ "$got" == "== Wi-Fi      FAIL   Testing Router 2.4GHz -40 dBm (needs -50), 5GHz not heard (needs -56): "* ]] || fail "wifi_line one band: '$got'"
+[[ "$got" == "== Wi-Fi      FAIL   FF-QC 2.4GHz -40 dBm (needs -50), 5GHz not heard (needs -56): "* ]] || fail "wifi_line one band: '$got'"
 echo '{"scans": 3, "scans_taken": 2, "summary": []}' >"$tmp_dir/none.json"
 got=$(wifi_line "$tmp_dir/none.json")
-[ "$got" = "== Wi-Fi      FAIL   no access point seen in 3 scans: station needs its access point Testing Router on, else check the antenna leads" ] || fail "wifi_line none: '$got'"
+[ "$got" = "== Wi-Fi      FAIL   no access point seen in 3 scans: station needs its access point FF-QC on, else check the antenna leads" ] || fail "wifi_line none: '$got'"
 # A card that takes no scan is a different fault.
 echo '{"scans": 3, "scans_taken": 0, "summary": []}' >"$tmp_dir/dead.json"
 got=$(wifi_line "$tmp_dir/dead.json")
@@ -204,7 +204,7 @@ echo "-- 蓝牙 失败"
 exit 1
 STUB
   cat >"$SCRIPTS/wifi-reading.sh" <<'STUB'
-echo '{"scans": 10, "summary": [{"band": "2.4GHz", "ssid": "Testing Router", "median_dbm": -45}, {"band": "5GHz", "ssid": "Testing Router", "median_dbm": -50}]}' >"$6/wifi-$2.json"
+echo '{"scans": 10, "summary": [{"band": "2.4GHz", "ssid": "FF-QC", "median_dbm": -45}, {"band": "5GHz", "ssid": "FF-QC", "median_dbm": -50}]}' >"$6/wifi-$2.json"
 echo "saved $6/wifi-$2.json"
 STUB
   wait_for_wifi() { echo wlan0; }

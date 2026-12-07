@@ -59,7 +59,7 @@ SCANS=3              # Wi-Fi scans in the reading: enough for a median, and 10 t
 # aluminum rear box read -72 dBm on both bands, 24 dB under the FF1 beside
 # it, and passed on "an access point was seen". The numbers here are from
 # that room and are set again when the station is built.
-WIFI_STATION_SSID="Testing Router"
+WIFI_STATION_SSID="FF-QC"
 WIFI_FLOOR_24_DBM=-50
 WIFI_FLOOR_5_DBM=-56
 SAMPLE_SECONDS=5
