@@ -97,6 +97,30 @@ results_stick() {
   return 1
 }
 
+# music_from_stick: the station's music for the speaker check. A file named
+# QC_MUSIC on the results stick is copied to MUSIC_DIR and its path printed;
+# no stick or no file prints nothing, and the check plays its tones only.
+# Not RUN_DIR: that is root's alone (mode 0700), and the audio user plays it.
+# The music stays on the factory's stick: nothing licensed ships in the image.
+# The stick is mounted read-only and unmounted again at once.
+QC_MUSIC=qc-music.wav
+MUSIC_DIR="${FF_MUSIC_DIR:-/tmp}"
+QC_MUSIC_MAX=$((200 * 1024 * 1024))
+music_from_stick() {
+  local stick out="$MUSIC_DIR/ff1-$QC_MUSIC"
+  rm -f "$out"
+  stick=$(results_stick) || return 0
+  mkdir -p "$MOUNT"
+  mount -o ro "$stick" "$MOUNT" 2>/dev/null || return 0
+  if [ -f "$MOUNT/$QC_MUSIC" ] && [ "$(stat -c %s "$MOUNT/$QC_MUSIC" 2>/dev/null || echo 0)" -le "$QC_MUSIC_MAX" ] &&
+    cp "$MOUNT/$QC_MUSIC" "$out" 2>/dev/null && chmod 644 "$out"; then
+    echo "$out"
+  else
+    rm -f "$out"
+  fi
+  umount "$MOUNT" 2>/dev/null || true
+}
+
 # copy_to_stick <session_dir>: the session folder onto the results stick, then
 # unmount it. Prints where it went, or nothing. A stick that will not mount or
 # take the files (write-protected, full) changes nothing: the folder in
@@ -336,7 +360,7 @@ run_hardware() {
   local id=$1 n line progress="" lines out saved wifi iface copied
   n=$(($(read_count "$RUN_DIR/hardware.runs") + 1)); echo "$n" >"$RUN_DIR/hardware.runs"
   hardware_json "$id" running "$n" ""
-  bash "$SCRIPTS/unit-checks.sh" record "r$n" -o "$RESULTS" 2>&1 | tee "$RESULTS/unit-checks.r$n.log" |
+  FF_QC_MUSIC=$(music_from_stick) bash "$SCRIPTS/unit-checks.sh" record "r$n" -o "$RESULTS" 2>&1 | tee "$RESULTS/unit-checks.r$n.log" |
     while IFS= read -r line; do
       case "$line" in "== "*) progress+="$line"$'\n'; hardware_json "$id" running "$n" "$progress" ;; esac
     done

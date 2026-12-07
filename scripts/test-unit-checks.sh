@@ -137,6 +137,10 @@ EOF
   stub pacat <<'EOF'
 #!/usr/bin/env bash
 [ "${FF_TEST_PACAT:-ok}" = ok ] || exit 1
+case " $* " in *" --file-format=wav "*)
+  [ "${FF_TEST_MUSIC:-ok}" = ok ] || exit 1
+  echo "music ${*: -1}" >> "$FF_TEST_DIR/pacat.log"; exit 0 ;;
+esac
 od -An -v -tu1 -w4 | gawk '
   $1 + $2 > 0 { l = 1 } $3 + $4 > 0 { r = 1 }
   END { print NR, (l ? "left" : "") (r ? "right" : "") }' >> "$FF_TEST_DIR/pacat.log"
@@ -217,6 +221,23 @@ out=$(FF_TEST_SINK="" check speakers) && fail "no PulseAudio counted as played"
 expect "no PulseAudio" '^== Speakers +FAIL +no PulseAudio server answers' "$out"
 out=$(FF_TEST_SINK=alsa_output.hdmi-stereo FF_TEST_PACAT=broken check speakers) && fail "a failed playback counted as played"
 expect "failed playback" '^== Speakers +FAIL +the tone could not be played' "$out"
+
+# The station's music: a file the burn-in hands over plays after the tones, on
+# both speakers, and the line asks for the second listen. No file, tones only.
+: > "$tmp_dir/pacat.log"; echo RIFF > "$tmp_dir/qc-music.wav"
+out=$(FF_QC_MUSIC="$tmp_dir/qc-music.wav" FF_TEST_SINK=alsa_output.hdmi-stereo check speakers) || fail "speakers with music did not play:
+$out"
+expect "music announced" '^Speakers: >>> MUSIC, both speakers, 20 s' "$out"
+expect "music in the result" '^== Speakers +PLAYED .*each from its own side only; then music from both, with no buzz or rattle' "$out"
+[ "$(cat "$tmp_dir/pacat.log")" = "240000 left
+240000 right
+music $tmp_dir/qc-music.wav" ] || fail "the music did not follow the two tones: $(cat "$tmp_dir/pacat.log")"
+out=$(FF_QC_MUSIC="$tmp_dir/qc-music.wav" FF_TEST_MUSIC=broken FF_TEST_SINK=alsa_output.hdmi-stereo check speakers) && fail "music that would not play counted as played"
+expect "music failed" '^== Speakers +FAIL +the tones played, but the music file could not be played: qc-music.wav' "$out"
+: > "$tmp_dir/pacat.log"
+out=$(FF_QC_MUSIC="$tmp_dir/absent.wav" FF_TEST_SINK=alsa_output.hdmi-stereo check speakers) || fail "a missing music file failed the speakers"
+grep -q music "$tmp_dir/pacat.log" && fail "music played without a file"
+grep -Eq '^MUSIC_SECONDS=20 ' "$unit_checks" || fail "the music must play 20 s"
 
 # --- bluetooth: what a discovery heard, strongest first. Nothing heard fails:
 # hearing a device is the proof of the antenna lead.
