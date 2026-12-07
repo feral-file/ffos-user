@@ -64,6 +64,15 @@ case "$*" in
       no-display | no-read) echo "Display not found"; exit 1 ;;
     esac
     echo "VCP 10 C $(cat "$state") 100" ;;
+  # The other picture settings: a batch 2 board answers for all five; a panel
+  # that lacks one says so and exits 1.
+  "getvcp 12 --brief") echo "VCP 12 C 50 100" ;;
+  "getvcp 14 --brief") echo "VCP 14 SNC x05" ;;
+  "getvcp 16 --brief") echo "VCP 16 C 48 100" ;;
+  "getvcp 18 --brief") echo "VCP 18 C 50 100" ;;
+  "getvcp 1A --brief")
+    if [ "$FF_TEST_DDC_GAINS" = partial ]; then echo "VCP 1A ERR"; exit 1; fi
+    echo "VCP 1A C 44 100" ;;
   "--noverify setvcp --sleep-multiplier 1.5 10 "*)
     case "$FF_TEST_DDC" in
       stuck) ;;
@@ -91,6 +100,12 @@ out=$(FF_TEST_DDC=follow check brightness) || fail "a panel that follows did not
 $out"
 expect "brightness pass" '^== Brightness +PASS .*set:read 25:25 75:75, back at 40 \(max 100\)' "$out"
 [ "$(cat "$tmp_dir/brightness")" = 40 ] || fail "brightness was not put back"
+# The panel's other picture settings are read for the record and never set.
+expect "panel settings on the brightness line" 'back at 40 \(max 100\); contrast 50/100, color preset x05, gain R 48/100 G 50/100 B 44/100$' "$out"
+grep -Eq 'setvcp .* (12|14|16|18|1A) ' "$tmp_dir/ddcutil.log" && fail "a picture setting other than brightness was set"
+out=$(FF_TEST_DDC=follow FF_TEST_DDC_GAINS=partial check brightness) || fail "a panel that lacks a gain code did not pass:
+$out"
+expect "a setting the panel does not answer for" 'gain R 48/100 G 50/100 B \?$' "$out"
 
 out=$(FF_TEST_DDC=stuck check brightness) && fail "a panel that does not follow passed"
 expect "brightness fail" '^== Brightness +FAIL .*does not follow.*set:read 25:40 75:40, back at 40' "$out"
@@ -395,6 +410,8 @@ $out"
 jq -e '.label == "r1" and .serial == "B2-0007" and (.hostname | length > 0) and (.recorded_at | length > 0)
   and .checks.brightness.status == "PASS" and .checks.brightness.original == 40
   and .checks.brightness.steps == [{set: 25, read: 25}, {set: 75, read: 75}] and .checks.brightness.restored == 40
+  and .checks.brightness.settings == {contrast: {value: 50, max: 100}, color_preset: "x05",
+      gain: {red: {value: 48, max: 100}, green: {value: 50, max: 100}, blue: {value: 44, max: 100}}}
   and .checks.speakers.status == "PLAYED" and .checks.speakers.sink == "alsa_output.hdmi-stereo"
   and .checks.bluetooth.status == "READ" and .checks.bluetooth.count == 2 and .checks.bluetooth.strongest_dbm == -48
   and .checks.bluetooth.devices[0] == {address: "AA:00:00:00:00:02", rssi_dbm: -48, name: "phone"}' "$saved" >/dev/null || \

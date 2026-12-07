@@ -133,8 +133,42 @@ brightness_restore() {
   echo "$back"
 }
 
+# ddc_read <code> -> what the panel reports for one VCP code: "<current>/<max>"
+# for a continuous setting, the raw value ("x05") for a table one, "?" when
+# the panel does not answer for it. One try and one retry: these readings are
+# for the record, and a panel that lacks a code must not hold the check up.
+ddc_read() {
+  local i out
+  for i in 1 2; do
+    out=$(run 15 ddcutil getvcp "$1" --brief 2>/dev/null | gawk -v c="$1" '
+      $1 == "VCP" && toupper($2) == toupper(c) && $3 == "C" && $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+$/ { print $4 "/" $5; exit }
+      $1 == "VCP" && toupper($2) == toupper(c) && $3 == "SNC" && $4 ~ /^x[0-9A-Fa-f]+$/ { print $4; exit }')
+    if [ -n "$out" ]; then echo "$out"; return 0; fi
+  done
+  echo "?"
+}
+
+# panel_settings: the picture settings the panel holds besides brightness, read
+# and never set. The color gains are the factory's own adjustment of each unit
+# (it brings the white point onto its target with them), so two units may
+# differ here; the reading says what state a unit was measured and shipped in.
+# VCP 12 contrast, 14 color preset, 16/18/1A red/green/blue gain (the board's
+# command list, Canon raw/datasheets). Sets SETTINGS_EN, SETTINGS_ZH and
+# SETTINGS_JSON.
+panel_settings() {
+  local contrast preset r g b
+  contrast=$(ddc_read 12) preset=$(ddc_read 14) r=$(ddc_read 16) g=$(ddc_read 18) b=$(ddc_read 1A)
+  SETTINGS_EN="contrast $contrast, color preset $preset, gain R $r G $g B $b"
+  SETTINGS_ZH="对比度 $contrast，色温预设 $preset，增益 红 $r 绿 $g 蓝 $b"
+  SETTINGS_JSON=$(jq -n --arg contrast "$contrast" --arg preset "$preset" --arg r "$r" --arg g "$g" --arg b "$b" '
+    def level: if test("^[0-9]+/[0-9]+$") then (split("/") | {value: (.[0] | tonumber), max: (.[1] | tonumber)}) else null end;
+    {contrast: ($contrast | level), color_preset: (if $preset == "?" then null else $preset end),
+     gain: {red: ($r | level), green: ($g | level), blue: ($b | level)}}' 2>/dev/null) || SETTINGS_JSON=null
+}
+
 check_brightness() {
   local reading cur max low high target steps="" ok=1 back owed
+  local SETTINGS_EN="" SETTINGS_ZH="" SETTINGS_JSON=null
   DATA=null
   if ! have ddcutil; then result Brightness SKIP "ddcutil is not on this image" "此镜像没有 ddcutil"; return; fi
   # ddcutil's package loads i2c-dev at boot; make sure before blaming the panel.
@@ -177,21 +211,23 @@ check_brightness() {
   # $(...) ran that in a subshell: disarm here only when it did put it back.
   [ "$back" = "$cur" ] && BRIGHTNESS_RESTORE=""
 
+  panel_settings
+
   if [ "$back" != "$cur" ]; then
-    result Brightness FAIL "the panel was at $cur and would not go back: it now reads $back; set:read $steps (max $max)" \
-      "屏幕原本是 $cur，调不回去：现在读到 $back；设置:读回 $steps（最大 $max）"
+    result Brightness FAIL "the panel was at $cur and would not go back: it now reads $back; set:read $steps (max $max); $SETTINGS_EN" \
+      "屏幕原本是 $cur，调不回去：现在读到 $back；设置:读回 $steps（最大 $max）；$SETTINGS_ZH"
   elif [ "$ok" -eq 1 ]; then
-    result Brightness PASS "the panel follows the set value; set:read $steps, back at $cur (max $max)" \
-      "屏幕亮度跟随设置值；设置:读回 $steps，已回到 $cur（最大 $max）"
+    result Brightness PASS "the panel follows the set value; set:read $steps, back at $cur (max $max); $SETTINGS_EN" \
+      "屏幕亮度跟随设置值；设置:读回 $steps，已回到 $cur（最大 $max）；$SETTINGS_ZH"
   else
-    result Brightness FAIL "the panel does not follow the set value; set:read $steps, back at $cur (max $max)" \
-      "屏幕亮度不跟随设置值；设置:读回 $steps，已回到 $cur（最大 $max）"
+    result Brightness FAIL "the panel does not follow the set value; set:read $steps, back at $cur (max $max); $SETTINGS_EN" \
+      "屏幕亮度不跟随设置值；设置:读回 $steps，已回到 $cur（最大 $max）；$SETTINGS_ZH"
   fi
   json --arg status "$STATUS" --arg detail "$DETAIL" --arg steps "$steps" \
-    --argjson original "$cur" --argjson max "$max" --arg restored "$back" '
+    --argjson original "$cur" --argjson max "$max" --arg restored "$back" --argjson settings "$SETTINGS_JSON" '
     {status: $status, detail: $detail, original: $original, max: $max,
      steps: ($steps | split(" ") | map(split(":") | {set: (.[0] | tonumber), read: (.[1] | tonumber? // null)})),
-     restored: ($restored | tonumber? // null)}'
+     restored: ($restored | tonumber? // null), settings: $settings}'
 }
 
 # --- speakers ---------------------------------------------------------------
