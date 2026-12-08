@@ -555,9 +555,11 @@ const inline = indexHtml.match(/<script>([\s\S]*?)<\/script>/g).pop().replace(/<
 assert.ok(inline.includes('B.step('), 'the inline script was not found');
 new (require('vm').Script)(inline, { filename: 'index.html' });
 // The running hardware card states what the station needs, in both languages:
-// the marked position under FF-QC, and a Bluetooth device within 3 m (#554).
-assert.ok(indexHtml.includes('under its access point FF-QC (on, both bands), with a Bluetooth device within 3 m'), 'the hardware card must state the station requirement');
-assert.ok(indexHtml.includes('在 FF-QC 接入点（已开启、双频）正下方，3 米内要有蓝牙设备'), 'the hardware card must state the station requirement in Chinese');
+// the unit where it sits on the line, FF-QC on and not moved, and the
+// operator's phone within 1 m with Bluetooth on.
+assert.ok(indexHtml.includes("Test the unit where it sits on the line. The station's access point FF-QC must be on (both bands) and stay where it is, and the operator's phone, Bluetooth on, stays within 1 m of the unit"), 'the hardware card must state the station requirement');
+assert.ok(indexHtml.includes('机器在产线上原位测试，不用搬动。测试工位的 FF-QC 接入点必须开启（双频）且不能移动位置；操作员的手机打开蓝牙，放在机器 1 米以内'), 'the hardware card must state the station requirement in Chinese');
+assert.ok(!indexHtml.includes('marked position') && !indexHtml.includes('标记位置'), 'the hardware card must not send the unit to one marked position');
 // The hardware result: the QR ff1-burnin.sh made (hardware.qr), drawn only for
 // this run; never a green card, since the verdict is the phone's
 // (docs/plans/factory-hw-floors.md); the app version it needs is named.

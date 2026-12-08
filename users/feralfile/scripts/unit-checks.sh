@@ -10,8 +10,8 @@
 #               Hearing nothing is a FAIL, a fault no level can tune. What is
 #               heard is READ, not judged: the factory app judges the strongest
 #               against the floor set in its admin page (docs/plans/
-#               factory-hw-floors.md), so the station keeps a Bluetooth device
-#               within 3 m.
+#               factory-hw-floors.md), so the operator's phone, Bluetooth on,
+#               stays within 1 m of the unit.
 #
 #   unit-checks.sh brightness | speakers | bluetooth
 #   unit-checks.sh record <label> [-o OUT_DIR] [-s SERIAL] [-x CHECK]...
