@@ -242,16 +242,18 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
     floor is a reading taken with it there.
   - The Wi-Fi floors are what a good unit reads at the weakest position on
     the line, less 6 dB for the scan-to-scan wander. They are moved in the
-    admin page. At Senda on 2026-12-08 a panel read -57 and -56 dBm on
-    2.4 GHz and -45 and -48 on 5 GHz at the far end of the line (-40 and
-    -31 under the access point), and the floors were set to -63 and -51.
+    admin page. At Senda on 2026-12-08 a panel read -57, -56 and -56 dBm
+    on 2.4 GHz and -45, -48 and -48 on 5 GHz in three runs at the far end
+    of the line (-40 and -31 under the access point), and the floors were
+    set to -63 and -54.
   - A floor set at the weakest position catches less near the access
     point, where a unit about 20 dB down still passes. The reading under
     the access point, against an FF1 there (-26 on both bands at Senda on
     2026-12-07), is the one that measures an antenna design.
-  - The Bluetooth floor is -70 dBm. The operator's phone, Bluetooth on,
-    stays within 1 m of the unit; that close it proves the radio and its
-    lead, and the 2.4 GHz Wi-Fi line is what proves the antenna.
+  - The operator's phone, Bluetooth on, stays within 1 m of the unit. The
+    Bluetooth floor is the weakest such reading less 6 dB: -72 dBm, from
+    -46, -62 and -66 in the same three runs. It proves the radio and its
+    lead; the 2.4 GHz Wi-Fi line is what proves the antenna.
   - No credentials are needed. The Wi-Fi reading takes 3 scans.
 - The session folder and the copy to a results stick stay as they are.
 
