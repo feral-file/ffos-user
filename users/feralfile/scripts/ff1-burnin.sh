@@ -52,13 +52,14 @@ BURNIN_PORT=8180     # loopback only; nothing else listens on this boot
 SCANS=3              # Wi-Fi scans in the reading: enough for a median, and 10 took over a minute
 # The Wi-Fi reading is of the test station's own access point, on each band.
 # The station keeps one dual-band access point named WIFI_STATION_SSID on the
-# ceiling above the assembly line, and the unit is tested at the marked
-# position under it: 14 dB is lost by the far end of the line. The unit only
-# reads the level: the factory app judges it against the floors set in its
-# admin page (docs/plans/factory-hw-floors.md), so the line can move them
-# without an image. At Senda on 2026-12-04 a panel with its antenna shut in
-# the aluminum rear box read -72 dBm on both bands, 24 dB under the FF1 beside
-# it; at the marked position an FF1 read -26 dBm on both (2026-12-07).
+# ceiling above the assembly line, and a unit is tested where it sits on the
+# line: 14 dB or more is lost by the far end, so the floors are set from a
+# good unit's reading there. The unit only reads the level: the factory app
+# judges it against the floors set in its admin page
+# (docs/plans/factory-hw-floors.md), so the line can move them without an
+# image. At Senda on 2026-12-04 a panel with its antenna shut in the aluminum
+# rear box read -72 dBm on both bands, 24 dB under the FF1 beside it; under
+# the access point an FF1 read -26 dBm on both (2026-12-07).
 WIFI_STATION_SSID="FF-QC"
 SAMPLE_SECONDS=5
 KEEP_SESSIONS=20     # older session folders in LOG_ROOT are removed
