@@ -308,9 +308,8 @@ func TestCommandHandler_DownloadPlaylistItem_Displayed_URLSeriesKeepsItsEditions
 	ts.mockDP1.EXPECT().FetchPlaylist(ts.ctx, playlistURL).Return(fetched, published, nil).Times(1)
 	ts.mockDP1.EXPECT().ResolveSeriesDownloadPlan(ts.ctx, *fetched, published, true).Return(plan, []int{0}).Times(1)
 	mockOfflineCache.EXPECT().CurrentPlaylistClearGeneration("playlist-s").Return(uint64(2)).Times(1)
-	mockOfflineCache.EXPECT().DownloadItem(ts.ctx, e1).Return(nil).Times(1)
 	mockOfflineCache.EXPECT().
-		IndexPlaylistForOfflineDisplay(published, playlistURL, uint64(2), map[string]json.RawMessage{"item-series": json.RawMessage(`{"total":2}`)}).
+		DownloadEdition(ts.ctx, e1, published, playlistURL, map[string]json.RawMessage{"item-series": json.RawMessage(`{"total":2}`)}, gomock.Any()).
 		Return(nil).Times(1)
 
 	result, err := ts.handler.Process(ts.ctx, commands.Command{

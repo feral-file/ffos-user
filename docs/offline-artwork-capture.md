@@ -1290,8 +1290,11 @@ There is deliberately **no** top-level manifest, no separate
   queued either way, and only the separate by-URL fallback record would
   be missing if indexing fails — a failure there is logged, not
   propagated to the caller. A series edition the playlist body does not
-  list is the exception: the record and its editions are written before
-  `DownloadItem`, and a failure there fails the request with nothing queued.
+  list is the exception: `Service.DownloadEdition` writes the record and its
+  editions and then queues, and a failure to write fails the request with
+  nothing queued. It takes the request's `ClearBarrier` and reads the item's
+  clear-epoch before the record is written, so a clear landing at any point
+  of the request wins.
 - `downloadPlaylistItem` with `displayed` (feral-file/feral-file#3633) is
   for a controller that names an on-screen item by position because it never
   held the document. `commandrouter/offlinecache_displayed.go` handles it and

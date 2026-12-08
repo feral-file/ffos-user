@@ -2161,9 +2161,8 @@ func TestCommandHandler_DownloadPlaylistItem_SeriesRecordFailureQueuesNothing(t 
 			Editions: []dp1playlist.PlaylistItem{edition}, Resolved: true, Answer: answer,
 		}}}}, []int{0}).Times(1)
 	mockOfflineCache.EXPECT().CurrentPlaylistClearGeneration("playlist-1").Return(uint64(0)).Times(1)
-	mockOfflineCache.EXPECT().IndexPlaylistForOfflineDisplay(gomock.Any(), playlistURL, uint64(0), map[string]json.RawMessage{"series-1": answer}).
-		Return(errors.New("disk full")).Times(1)
-	mockOfflineCache.EXPECT().DownloadItem(gomock.Any(), gomock.Any()).Times(0)
+	mockOfflineCache.EXPECT().DownloadEdition(gomock.Any(), edition, gomock.Any(), playlistURL, map[string]json.RawMessage{"series-1": answer}, gomock.Any()).
+		Return(fmt.Errorf("%w: disk full", offlinecache.ErrEditionNotRecorded)).Times(1)
 
 	result, err := ts.handler.Process(ts.ctx, commands.Command{
 		Type:      commands.CMD_DOWNLOAD_PLAYLIST_ITEM,

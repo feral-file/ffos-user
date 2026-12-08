@@ -177,6 +177,20 @@ func (mr *MockOfflineCacheServiceMockRecorder) CurrentPlaylistClearGeneration(pl
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CurrentPlaylistClearGeneration", reflect.TypeOf((*MockOfflineCacheService)(nil).CurrentPlaylistClearGeneration), playlistID)
 }
 
+// DownloadEdition mocks base method.
+func (m *MockOfflineCacheService) DownloadEdition(ctx context.Context, item playlist.PlaylistItem, playlistRaw json.RawMessage, sourceURL string, editions map[string]json.RawMessage, barrier uint64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DownloadEdition", ctx, item, playlistRaw, sourceURL, editions, barrier)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DownloadEdition indicates an expected call of DownloadEdition.
+func (mr *MockOfflineCacheServiceMockRecorder) DownloadEdition(ctx, item, playlistRaw, sourceURL, editions, barrier interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DownloadEdition", reflect.TypeOf((*MockOfflineCacheService)(nil).DownloadEdition), ctx, item, playlistRaw, sourceURL, editions, barrier)
+}
+
 // DownloadItem mocks base method.
 func (m *MockOfflineCacheService) DownloadItem(ctx context.Context, item playlist.PlaylistItem) error {
 	m.ctrl.T.Helper()

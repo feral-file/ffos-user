@@ -155,31 +155,37 @@ func (h *handler) handleDownloadPlaylistItem(ctx context.Context, args map[strin
 	// an inline item than for a downloaded one, not less.
 	// An item the playlist body does not list is a series edition, a member
 	// only through the edition cache: its record is required, and written
-	// before anything is queued. A listed item is found through the body.
+	// before anything is queued. The service owns that sequence so a clear
+	// cannot land between the two unnoticed. A listed item is found through
+	// the body.
 	_, listed := findPlaylistItemBySource(playlist, source)
-	recorded := !listed
-	if recorded {
-		if err := h.indexResolvedPlaylistForOfflineDisplay(resolved, sourceURL, clearGen); err != nil {
-			if errors.Is(err, offlinecache.ErrPlaylistSaveClearedRace) {
-				return errorResponse("busy", err.Error(), true), nil
-			}
-			return errorResponse("internal", "edition not recorded, nothing queued: "+err.Error(), true), nil
-		}
+	var downloadErr error
+	if listed {
+		downloadErr = h.offlineCache.DownloadItem(ctx, item)
+	} else {
+		downloadErr = h.offlineCache.DownloadEdition(ctx, item, resolved.raw, sourceURL, resolved.editions, barrier)
 	}
 
 	status := "queued"
 	inline := false
-	if err := h.offlineCache.DownloadItem(ctx, item); err != nil {
-		if !errors.Is(err, offlinecache.ErrItemInlineNotQueued) {
-			return offlineCacheErrorResponse(err), nil
-		}
+	switch {
+	case downloadErr == nil:
+	case errors.Is(downloadErr, offlinecache.ErrItemInlineNotQueued):
 		// Reported distinctly so a client does not wait for a progress
 		// notification that will never arrive.
 		status = "not_queued_inline"
 		inline = true
+	case errors.Is(downloadErr, offlinecache.ErrPlaylistSaveClearedRace):
+		return errorResponse("busy", downloadErr.Error(), true), nil
+	case errors.Is(downloadErr, offlinecache.ErrEditionNotRecorded):
+		h.logger.Warn("offline cache: failed to record a series edition",
+			zap.String("playlist_url", sourceURL), zap.Error(downloadErr))
+		return errorResponse("internal", downloadErr.Error(), true), nil
+	default:
+		return offlineCacheErrorResponse(downloadErr), nil
 	}
 
-	if recorded {
+	if !listed {
 		return map[string]any{"ok": true, "status": status, "source": source}, nil
 	}
 

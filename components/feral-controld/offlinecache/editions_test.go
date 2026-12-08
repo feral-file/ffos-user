@@ -11,10 +11,12 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zaptest"
 
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 
 	"github.com/feral-file/ffos-user/components/feral-controld/offlinecache"
+	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
 )
 
 // The record is the published playlist and the editions sit beside it; a later
@@ -146,4 +148,89 @@ func TestService_DownloadPlaylist_BodySaveFailureRestoresPreviousEditions(t *tes
 	editions, err := ts.store.LoadPlaylistEditions("playlist-1")
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"items":[{"source":"https://example.com/old"}]}`, string(editions["monday"]))
+}
+
+// afterSaveStore runs a hook right after the playlist body is written.
+type afterSaveStore struct {
+	offlinecache.Store
+	afterSave func()
+}
+
+func (s *afterSaveStore) SavePlaylist(playlistID string, raw json.RawMessage) error {
+	err := s.Store.SavePlaylist(playlistID, raw)
+	s.afterSave()
+	return err
+}
+
+// A clear landing between an edition's record and its enqueue wins: a capture
+// made afterwards would belong to no playlist.
+func TestService_DownloadEdition_ClearAfterTheRecordQueuesNothing(t *testing.T) {
+	ts := setupService(t, 0, nil)
+	const source = "https://example.com/monday/1"
+	store := &afterSaveStore{Store: ts.store}
+	svc := offlinecache.NewService(store, ts.mockClassifier, ts.mockCapturer, ts.mockMediaCapturer,
+		wrapper.NewJSON(), 5000, 0, nil, offlinecache.AdmissionOptions{}, zaptest.NewLogger(t))
+	require.NoError(t, svc.Start(context.Background()))
+	defer svc.Stop()
+	store.afterSave = func() { assert.ErrorIs(t, svc.ClearItem(source), offlinecache.ErrItemNotFound) }
+	ts.mockClassifier.EXPECT().Classify(gomock.Any(), source).Return(offlinecache.ClassMedia, nil)
+
+	err := svc.DownloadEdition(context.Background(), dp1playlist.PlaylistItem{Source: source},
+		json.RawMessage(`{"id":"playlist-1","items":[]}`), "", nil, svc.ClearBarrier())
+
+	assert.ErrorIs(t, err, offlinecache.ErrClearedDuringDownload)
+}
+
+// A clear that completed after the request began leaves no record behind.
+func TestService_DownloadEdition_ClearSinceTheBarrierRecordsNothing(t *testing.T) {
+	ts := setupService(t, 0, nil)
+	require.NoError(t, ts.service.Start(context.Background()))
+	defer ts.service.Stop()
+	barrier := ts.service.ClearBarrier()
+	assert.Error(t, ts.service.ClearPlaylist("playlist-1"))
+
+	err := ts.service.DownloadEdition(context.Background(), dp1playlist.PlaylistItem{Source: "https://example.com/monday/1"},
+		json.RawMessage(`{"id":"playlist-1","items":[]}`), "", nil, barrier)
+
+	assert.ErrorIs(t, err, offlinecache.ErrClearedDuringDownload)
+	_, err = ts.store.LoadPlaylist("playlist-1")
+	assert.ErrorIs(t, err, offlinecache.ErrPlaylistNotFound)
+}
+
+// So does a clear of the edition itself, which advances no playlist epoch.
+func TestService_DownloadEdition_ItemClearSinceTheBarrierRecordsNothing(t *testing.T) {
+	ts := setupService(t, 0, nil)
+	require.NoError(t, ts.service.Start(context.Background()))
+	defer ts.service.Stop()
+	const source = "https://example.com/monday/1"
+	barrier := ts.service.ClearBarrier()
+	assert.ErrorIs(t, ts.service.ClearItem(source), offlinecache.ErrItemNotFound)
+
+	err := ts.service.DownloadEdition(context.Background(), dp1playlist.PlaylistItem{Source: source},
+		json.RawMessage(`{"id":"playlist-1","items":[]}`), "", nil, barrier)
+
+	assert.ErrorIs(t, err, offlinecache.ErrClearedDuringDownload)
+	_, err = ts.store.LoadPlaylist("playlist-1")
+	assert.ErrorIs(t, err, offlinecache.ErrPlaylistNotFound)
+}
+
+// A clear during classify also wins for the outcomes that queue nothing, so an
+// inline edition is not reported as held after its playlist was cleared.
+func TestService_DownloadEdition_ClearDuringClassifyWinsWhenNothingWouldQueue(t *testing.T) {
+	for _, class := range []offlinecache.MediaClass{offlinecache.ClassInline, offlinecache.ClassStreaming} {
+		ts := setupService(t, 0, nil)
+		require.NoError(t, ts.service.Start(context.Background()))
+		const source = "data:text/html,monday"
+		ts.mockClassifier.EXPECT().Classify(gomock.Any(), source).DoAndReturn(
+			func(context.Context, string) (offlinecache.MediaClass, error) {
+				assert.ErrorIs(t, ts.service.ClearItem(source), offlinecache.ErrItemNotFound)
+				return class, nil
+			})
+
+		err := ts.service.DownloadEdition(context.Background(), dp1playlist.PlaylistItem{Source: source},
+			json.RawMessage(`{"id":"playlist-1","items":[]}`), "", nil, ts.service.ClearBarrier())
+
+		assert.ErrorIs(t, err, offlinecache.ErrClearedDuringDownload, "class %v", class)
+		ts.service.Stop()
+	}
 }

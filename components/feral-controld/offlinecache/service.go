@@ -163,6 +163,10 @@ var ErrPlaylistSaveClearedRace = errors.New("offline cache: a clear for this pla
 // but not its edition cache, so no edition of it may be queued.
 var ErrPlaylistEditionsNotSaved = errors.New("offline cache: playlist editions not saved")
 
+// ErrEditionNotRecorded reports a DownloadEdition that stopped at the record
+// write, so nothing was queued. It wraps the cause.
+var ErrEditionNotRecorded = errors.New("offline cache: edition not recorded, nothing queued")
+
 // ErrItemInlineNotQueued reports that an item needed no download because
 // its bytes are already inline in the playlist body (a data: URI — see
 // ClassInline). It is NOT a failure: the caller asked for the item to be
@@ -461,6 +465,14 @@ type Service interface {
 	// if Start was never called or failed, rather than queueing a job
 	// nothing will ever process.
 	DownloadItem(ctx context.Context, item dp1playlist.PlaylistItem) error
+	// DownloadEdition is DownloadItem for a series edition the playlist body
+	// does not list: it records playlistRaw and editions, then queues item.
+	// It is one operation so that a clear landing at any point after barrier
+	// (see ClearBarrier) wins: the item's clear-epoch is taken before the
+	// record exists, never after it. Returns ErrClearedDuringDownload or
+	// ErrPlaylistSaveClearedRace when a clear won, ErrEditionNotRecorded when
+	// the record could not be written, and otherwise what DownloadItem returns.
+	DownloadEdition(ctx context.Context, item dp1playlist.PlaylistItem, playlistRaw json.RawMessage, sourceURL string, editions map[string]json.RawMessage, barrier uint64) error
 	// DownloadPlaylist stores playlistRaw exactly as given by the caller
 	// (no further marshaling/unmarshaling happens here) and queues every
 	// item it contains that does not classify as ClassStreaming (see
@@ -1630,7 +1642,43 @@ func isBrokenOnlineCoverage(reason string) bool {
 	return true
 }
 
+func (s *service) DownloadEdition(ctx context.Context, item dp1playlist.PlaylistItem, playlistRaw json.RawMessage, sourceURL string, editions map[string]json.RawMessage, barrier uint64) error {
+	if !s.started.Load() {
+		return ErrServiceNotStarted
+	}
+	var playlist dp1.Playlist
+	if err := s.json.Unmarshal(playlistRaw, &playlist); err != nil {
+		return fmt.Errorf("%w: parse playlist: %w", ErrEditionNotRecorded, err)
+	}
+	key := PlaylistRecordKey(playlist.ID, sourceURL, playlist.Items)
+	sourceKey := SourceKey(item.Source)
+
+	// Both epochs and the barrier check share one critical section: a clear
+	// is either already visible here, or advances an epoch that the save or
+	// enqueue below compares against.
+	s.mu.RLock()
+	playlistEpoch, itemEpoch := s.playlistClearEpoch[key], s.downloadEpoch[sourceKey]
+	s.mu.RUnlock()
+	if playlistEpoch > barrier || itemEpoch > barrier {
+		return ErrClearedDuringDownload
+	}
+
+	if err := s.IndexPlaylistForOfflineDisplay(playlistRaw, sourceURL, playlistEpoch, editions); err != nil {
+		if errors.Is(err, ErrPlaylistSaveClearedRace) {
+			return err
+		}
+		return fmt.Errorf("%w: %w", ErrEditionNotRecorded, err)
+	}
+	return s.downloadItemSince(ctx, item, itemEpoch)
+}
+
 func (s *service) DownloadItem(ctx context.Context, item dp1playlist.PlaylistItem) error {
+	return s.downloadItemSince(ctx, item, s.currentEpoch(SourceKey(item.Source)))
+}
+
+// downloadItemSince queues item unless its source was cleared after epoch was
+// sampled.
+func (s *service) downloadItemSince(ctx context.Context, item dp1playlist.PlaylistItem, epoch uint64) error {
 	if !s.started.Load() {
 		return ErrServiceNotStarted
 	}
@@ -1641,19 +1689,18 @@ func (s *service) DownloadItem(ctx context.Context, item dp1playlist.PlaylistIte
 	if item.Source == "" {
 		return errors.New("offline cache: item must have a source")
 	}
-	// Bound BEFORE the epoch sample and classify below, so an oversized
+	// Bound BEFORE the classify below, so an oversized
 	// source never reaches sourceByKey, a queued job, or a notification —
 	// see MaxSourceURLBytes for why the bound lives at admission.
 	if err := checkSourceLength(item.Source); err != nil {
 		return err
 	}
 
-	// Sample the clear-epoch BEFORE the (network-bound) classify below,
-	// then hand it to enqueue: a ClearItem/ClearPlaylist for this source
-	// that lands anywhere in the classify window bumps the epoch, so
-	// enqueue aborts instead of resurrecting a record the clear just
-	// deleted and reported success for — see downloadEpoch's doc.
-	epoch := s.currentEpoch(SourceKey(item.Source))
+	// epoch was sampled BEFORE the (network-bound) classify below and is
+	// handed to enqueue: a ClearItem/ClearPlaylist for this source that
+	// lands anywhere since bumps it, so enqueue aborts instead of
+	// resurrecting a record the clear just deleted and reported success
+	// for — see downloadEpoch's doc.
 
 	// Bounded by the same per-item budget the playlist path uses, so a
 	// single dead origin cannot pin this call for the client's whole
@@ -1679,7 +1726,13 @@ func (s *service) DownloadItem(ctx context.Context, item dp1playlist.PlaylistIte
 	// because a bare nil is indistinguishable from "queued" at the
 	// caller, and the caller then promises a progress notification that
 	// nothing will ever send.
+	// The two outcomes below never reach enqueue, which is where a clear
+	// since epoch is otherwise caught.
+	cleared := func() bool { return s.currentEpoch(SourceKey(item.Source)) != epoch }
 	if class == ClassStreaming {
+		if cleared() {
+			return ErrClearedDuringDownload
+		}
 		return ErrUnsupportedMediaClass
 	}
 	// A device-local work (onchfs, web3) is resolved from chain when it is
@@ -1687,6 +1740,9 @@ func (s *service) DownloadItem(ctx context.Context, item dp1playlist.PlaylistIte
 	// fetch, so it is reported the way an inline item is: already handled,
 	// not queued.
 	if IsDeviceHeldClass(class) {
+		if cleared() {
+			return ErrClearedDuringDownload
+		}
 		return ErrItemInlineNotQueued
 	}
 
