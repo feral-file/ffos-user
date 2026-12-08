@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	go_http "net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -402,7 +403,6 @@ func (d *downloader) start(ctx context.Context) error {
 	args := []string{
 		fmt.Sprintf("--remote-debugging-port=%d", d.debugPort),
 		"--remote-debugging-address=127.0.0.1",
-		"--headless=new",
 		// WebGL context creation must SUCCEED here (plain --disable-gpu
 		// forces it to fail outright rather than fall back to software
 		// rendering — see below), because an artwork that feature-detects
@@ -452,7 +452,13 @@ func (d *downloader) start(ctx context.Context) error {
 		// kiosk, or those requests never fire during capture.
 		"--autoplay-policy=no-user-gesture-required",
 		"--user-data-dir=" + d.userDataDir,
-		"about:blank",
+	}
+	if filepath.Base(d.binaryPath) == "feral-display" {
+		args = append(args, "--cef", "--ffos-headless", "--ozone-platform=headless")
+	} else {
+		// Older full images may still run a package-updated controld with
+		// their existing Chromium configuration.
+		args = append(args, "--headless=new", "about:blank")
 	}
 
 	// Wrap the spawn in a resource-capped transient systemd scope when

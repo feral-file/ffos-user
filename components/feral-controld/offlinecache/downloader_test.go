@@ -41,6 +41,10 @@ type downloaderTestSetup struct {
 }
 
 func setupDownloader(t *testing.T, idleTeardown time.Duration) *downloaderTestSetup {
+	return setupDownloaderWithBrowser(t, idleTeardown, "/usr/bin/chromium")
+}
+
+func setupDownloaderWithBrowser(t *testing.T, idleTeardown time.Duration, binaryPath string) *downloaderTestSetup {
 	ctrl := gomock.NewController(t)
 	mockExec := mocks.NewMockExec(ctrl)
 	mockOS := mocks.NewMockOS(ctrl)
@@ -52,7 +56,7 @@ func setupDownloader(t *testing.T, idleTeardown time.Duration) *downloaderTestSe
 	// Limits are disabled here so the existing suite exercises the plain
 	// spawn path unchanged; scope behavior has its own tests below.
 	d := offlinecache.NewDownloader(
-		"/usr/bin/chromium", "/tmp/offline-cache-headless", 9223,
+		binaryPath, "/tmp/offline-cache-headless", 9223,
 		idleTeardown, offlinecache.HeadlessLimits{}, mockExec, mockOS, wrapper.NewClock(), mockHTTP, logger,
 	)
 
@@ -64,6 +68,10 @@ func setupDownloader(t *testing.T, idleTeardown time.Duration) *downloaderTestSe
 // context passed to CommandContext so tests can assert it is canceled on
 // teardown.
 func (ts *downloaderTestSetup) expectSuccessfulStart(t *testing.T) (procCtx *context.Context) {
+	return ts.expectSuccessfulStartFor(t, "/usr/bin/chromium")
+}
+
+func (ts *downloaderTestSetup) expectSuccessfulStartFor(t *testing.T, binaryPath string) *context.Context {
 	t.Helper()
 	var captured context.Context
 	mockCmd := mocks.NewMockExecCmd(ts.ctrl)
@@ -78,7 +86,7 @@ func (ts *downloaderTestSetup) expectSuccessfulStart(t *testing.T) (procCtx *con
 	}).AnyTimes()
 
 	ts.mockExec.EXPECT().
-		CommandContext(gomock.Any(), "/usr/bin/chromium", gomock.Any()).
+		CommandContext(gomock.Any(), binaryPath, gomock.Any()).
 		DoAndReturn(func(ctx context.Context, name string, args ...string) wrapper.ExecCmd {
 			captured = ctx
 			ts.lastStartArgs = args
@@ -134,6 +142,25 @@ func TestDownloader_Start_UsesSoftwareWebGLAndMatchesKioskAutoplay(t *testing.T)
 	assert.Contains(t, ts.lastStartArgs, "--enable-unsafe-webgpu")
 	assert.Contains(t, ts.lastStartArgs, "--enable-unsafe-swiftshader")
 	assert.Contains(t, ts.lastStartArgs, "--autoplay-policy=no-user-gesture-required")
+}
+
+func TestDownloader_StartsFeralDisplayOffScreen(t *testing.T) {
+	const binaryPath = "/usr/bin/feral-display"
+	ts := setupDownloaderWithBrowser(t, time.Hour, binaryPath)
+	defer ts.ctrl.Finish()
+	defer func() { _ = ts.downloader.Close() }()
+	ts.expectSuccessfulStartFor(t, binaryPath)
+
+	_, err := ts.downloader.Acquire(context.Background())
+	require.NoError(t, err)
+
+	assert.Contains(t, ts.lastStartArgs, "--cef")
+	assert.Contains(t, ts.lastStartArgs, "--ffos-headless")
+	assert.Contains(t, ts.lastStartArgs, "--ozone-platform=headless")
+	assert.Contains(t, ts.lastStartArgs, "--remote-debugging-address=127.0.0.1")
+	assert.Contains(t, ts.lastStartArgs, "--use-angle=swiftshader")
+	assert.NotContains(t, ts.lastStartArgs, "--no-sandbox")
+	assert.NotContains(t, ts.lastStartArgs, "--headless=new")
 }
 
 func TestDownloader_Acquire_ReusesRunningProcess(t *testing.T) {
