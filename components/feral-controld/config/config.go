@@ -251,8 +251,8 @@ type OfflineCacheConfig struct {
 	// activity before finalizing; <=0 uses the capturer's own default.
 	CaptureWindowMs int `json:"captureWindowMs,omitempty"`
 	// HeadlessBinaryPath/HeadlessUserDataDir/HeadlessDebugPort configure
-	// the browser process shared by offline capture and nightly L1 renders.
-	// It uses a separate profile and DevTools endpoint from the kiosk.
+	// the browser runtime and DevTools endpoint for offline capture and L1.
+	// The nightly probe runs feral-display with a fresh profile per render.
 	HeadlessBinaryPath          string `json:"headlessBinaryPath,omitempty"`
 	HeadlessUserDataDir         string `json:"headlessUserDataDir,omitempty"`
 	HeadlessDebugPort           int    `json:"headlessDebugPort,omitempty"`

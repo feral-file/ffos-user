@@ -278,6 +278,10 @@ func (d *downloader) endpoint() string {
 	return fmt.Sprintf("http://127.0.0.1:%d", d.debugPort)
 }
 
+func (d *downloader) usesFeralDisplay() bool {
+	return filepath.Base(d.binaryPath) == "feral-display"
+}
+
 // Acquire reserves the capture slot and ensures Chromium is running. If a
 // prior generation was killed (Close/idle-teardown) but has not finished
 // being reaped yet, Acquire waits for that reap before starting a
@@ -287,6 +291,10 @@ func (d *downloader) endpoint() string {
 // a race that is otherwise easy to hit because stopLocked's kill is
 // asynchronous (cmd.Wait() completing is what actually frees them).
 func (d *downloader) Acquire(ctx context.Context) (string, error) {
+	return d.acquire(ctx, false)
+}
+
+func (d *downloader) acquire(ctx context.Context, fresh bool) (string, error) {
 	select {
 	case d.sem <- struct{}{}:
 	case <-ctx.Done():
@@ -307,9 +315,13 @@ func (d *downloader) Acquire(ctx context.Context) (string, error) {
 			d.teardownCancel = nil
 		}
 		if d.cmd != nil {
-			// A live generation is already running; reuse it.
-			d.mu.Unlock()
-			return d.endpoint(), nil
+			if !fresh {
+				d.mu.Unlock()
+				return d.endpoint(), nil
+			}
+			// A probe needs its own profile and the browser's initial
+			// off-screen page. Keep the slot while the old process exits.
+			d.stopLocked()
 		}
 		waitDone := d.procDone
 		d.mu.Unlock()
@@ -326,7 +338,7 @@ func (d *downloader) Acquire(ctx context.Context) (string, error) {
 		}
 	}
 
-	if err := d.start(ctx); err != nil {
+	if err := d.start(ctx, fresh); err != nil {
 		<-d.sem
 		return "", err
 	}
@@ -352,6 +364,10 @@ func (d *downloader) Acquire(ctx context.Context) (string, error) {
 // already recorded and can correctly cancel it (see Acquire's own
 // teardownCancel check) instead of racing past it.
 func (d *downloader) Release() {
+	d.release(false)
+}
+
+func (d *downloader) release(stopNow bool) <-chan struct{} {
 	defer func() {
 		select {
 		case <-d.sem:
@@ -364,15 +380,21 @@ func (d *downloader) Release() {
 	}()
 
 	d.mu.Lock()
+	if stopNow {
+		done := d.stopLocked()
+		d.mu.Unlock()
+		return done
+	}
 	if d.closed || d.cmd == nil {
 		d.mu.Unlock()
-		return
+		return nil
 	}
 	teardownCtx, cancel := context.WithCancel(context.Background())
 	d.teardownCancel = cancel
 	d.mu.Unlock()
 
 	go d.scheduleTeardown(teardownCtx)
+	return nil
 }
 
 func (d *downloader) scheduleTeardown(ctx context.Context) {
@@ -394,8 +416,15 @@ func (d *downloader) scheduleTeardown(ctx context.Context) {
 	}
 }
 
-func (d *downloader) start(ctx context.Context) error {
-	if err := d.os.MkdirAll(d.userDataDir, dirPerm); err != nil {
+func (d *downloader) start(ctx context.Context, fresh bool) error {
+	profile := d.userDataDir
+	if fresh {
+		profile = filepath.Join(profile, "l1-probe")
+		if err := d.os.RemoveAll(profile); err != nil {
+			return fmt.Errorf("offline cache: clear the nightly probe profile: %w", err)
+		}
+	}
+	if err := d.os.MkdirAll(profile, dirPerm); err != nil {
 		return fmt.Errorf("offline cache: create headless chromium user-data-dir: %w", err)
 	}
 
@@ -451,9 +480,9 @@ func (d *downloader) start(ctx context.Context) error {
 		// "autoplay always allowed" behavior here as it does live on the
 		// kiosk, or those requests never fire during capture.
 		"--autoplay-policy=no-user-gesture-required",
-		"--user-data-dir=" + d.userDataDir,
+		"--user-data-dir=" + profile,
 	}
-	if filepath.Base(d.binaryPath) == "feral-display" {
+	if d.usesFeralDisplay() {
 		args = append(args, "--cef", "--ffos-headless", "--ozone-platform=headless")
 	} else {
 		// Older full images may still run a package-updated controld with
@@ -492,6 +521,9 @@ func (d *downloader) start(ctx context.Context) error {
 	}
 	if err := cmd.Start(); err != nil {
 		cancel()
+		if fresh {
+			d.removeProbeProfile(profile)
+		}
 		return fmt.Errorf("offline cache: start headless chromium: %w", err)
 	}
 
@@ -501,6 +533,10 @@ func (d *downloader) start(ctx context.Context) error {
 	d.procCancel = cancel
 	d.procDone = done
 	d.scopeUnit = scopeUnit
+	closed := d.closed
+	if closed {
+		d.stopLocked()
+	}
 	d.mu.Unlock()
 
 	// CommandContext ties the process to procCtx: canceling it (stopLocked)
@@ -515,9 +551,15 @@ func (d *downloader) start(ctx context.Context) error {
 		if waitErr != nil {
 			d.logger.Debug("offline cache: headless chromium process exited", zap.Error(waitErr))
 		}
+		if fresh {
+			d.removeProbeProfile(profile)
+		}
 		d.reapCompleted(done)
 	}()
 
+	if closed {
+		return ErrDownloaderClosed
+	}
 	if err := d.waitForDebugEndpoint(ctx); err != nil {
 		d.mu.Lock()
 		waitDone := d.stopLocked()
@@ -533,6 +575,12 @@ func (d *downloader) start(ctx context.Context) error {
 		d.warnOnScopeEscape(scopeUnit, cmd.Pid())
 	}
 	return nil
+}
+
+func (d *downloader) removeProbeProfile(profile string) {
+	if err := d.os.RemoveAll(profile); err != nil {
+		d.logger.Warn("offline cache: remove nightly probe profile", zap.Error(err))
+	}
 }
 
 // scopeRunArgs builds the systemd-run argument list for one capture

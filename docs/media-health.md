@@ -567,13 +567,13 @@ would hide real art, the worst outcome here.
   sources first, then by the `l1.next` due time. The `l1` due time is not in
   the recheck index on purpose: the L0 lookahead and sweep must not pick L1
   work up.
-- **Render** (`offlinecache.NewMediaHealthRenderer`, the capturer's own
-  browser and source guard): each render runs in its **own disposable
-  browser context** (`Target.createBrowserContext` on the browser session,
-  a page created in it, attached flat, disposed on every exit path), so
-  storage the page or any of its frames wrote — a frame removed mid-render
-  included — dies with the context and can never reach a later render or an
-  offline capture, which share the browser process but never a context.
+- **Render** (`offlinecache.NewMediaHealthRenderer`): each CEF render
+  takes the offline capture slot and starts a worker with a fresh profile.
+  It captures the worker's initial off-screen page. A tab created later via
+  DevTools can load static content and then stall on the screenshot. The
+  worker exits and its profile is removed before the next job can start.
+  Older images configured with standalone Chromium isolate each render in a
+  disposable browser context. Both paths use the same source guard.
   Viewport pinned to 1024×1024 (the pHash is only comparable at one
   geometry, and it matches the indexer's), the same reserved-address guard
   on every request the page makes, child targets included; navigate, settle
