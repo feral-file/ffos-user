@@ -90,6 +90,10 @@ scan_once() {
   while IFS=$'\t' read -r _ bssid freq level _ ssid; do
     [[ "$bssid" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || continue
     [[ "$ssid" =~ ^(\\x00)+$ ]] && ssid="" # hidden network
+    # wpa_supplicant writes every byte outside printable ASCII as \xNN, so a
+    # name in Chinese arrives as escapes. Turn them back into the name, less
+    # any control character, which would break a line of the table.
+    [[ "$ssid" == *\\* ]] && ssid=$(printf '%b' "$ssid" | tr -d '\000-\037\177')
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "$bssid" "$freq" "$(band "$freq")" "$level" "${ssid:-}"
   done <<<"$fresh"
 }

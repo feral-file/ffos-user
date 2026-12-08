@@ -28,6 +28,8 @@ cat > "$tmp_dir/bss" <<'EOF'
 7	66:cf:84:ae:a0:71	5180	-44	120	brdn_wifi
 8	aa:fa:c4:76:a5:65	2437	-68	0	\x00\x00\x00\x00
 12	60:cf:84:ae:b9:05	5745	-48	0	key=value net
+15	60:cf:84:ae:b9:06	5200	-42	0	\xe8\xbd\xa6\xe9\x97\xb401
+16	60:cf:84:ae:b9:07	5220	-50	0	a\\b\tc 100%
 20	e4:fa:c4:76:a5:63	5955	-70	0	six
 EOF
 
@@ -55,6 +57,8 @@ scan() {
 expected=$'1\t66:cf:84:ae:a0:70\t2412\t2.4GHz\t-37\tbrdn_wifi
 1\taa:fa:c4:76:a5:65\t2437\t2.4GHz\t-68\t
 1\t60:cf:84:ae:b9:05\t5745\t5GHz\t-48\tkey=value net
+1\t60:cf:84:ae:b9:06\t5200\t5GHz\t-42\t车间01
+1\t60:cf:84:ae:b9:07\t5220\t5GHz\t-50\ta\\bc 100%
 1\te4:fa:c4:76:a5:63\t5955\t6GHz\t-70\tsix'
 actual=$(scan "$tmp_dir/bss")
 [ "$actual" = "$expected" ] || fail "scan sample is wrong:
