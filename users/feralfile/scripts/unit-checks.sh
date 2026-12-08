@@ -10,16 +10,19 @@
 #               Hearing nothing is a FAIL, a fault no level can tune. What is
 #               heard is READ, not judged: the factory app judges the strongest
 #               against the floor set in its admin page (docs/plans/
-#               factory-hw-floors.md), so the station keeps a Bluetooth device
-#               within 3 m.
+#               factory-hw-floors.md), so the operator's phone, Bluetooth on,
+#               stays within 1 m of the unit.
 #
 #   unit-checks.sh brightness | speakers | bluetooth
 #   unit-checks.sh record <label> [-o OUT_DIR] [-s SERIAL] [-x CHECK]...
 #   unit-checks.sh aging-sound
+#   unit-checks.sh ship
 #
 # aging-sound is not a check: it plays the speaker-test music on both
 # speakers, over and over, until it is killed (ff1-burnin.sh, while a unit
-# ages), then puts the volume back.
+# ages), then puts the volume back. ship is not a check either: it puts the
+# panel at its shipping settings before anything is measured (ff1-burnin.sh,
+# at the start of the session; see ship_settings).
 #
 # record runs all three (-x leaves one out), prints one "== " line per check and
 # saves them as JSON. A check that cannot run says SKIP or FAIL and the next one
@@ -48,10 +51,20 @@ BT_WINDOW=12        # seconds; one BR/EDR inquiry is 10.24 s
 AUDIO_USER="${FF_AUDIO_USER:-feralfile}" # owns the PulseAudio the player uses
 
 STATUS="" DETAIL="" DATA=null
-BRIGHTNESS_RESTORE=""                         # the level to put the panel back to
-# The same level on disk while the panel is away from it, so a later run (one
-# killed mid-check, then run again) still knows where the panel belongs.
-BRIGHTNESS_OWED="${FF_STATE_DIR:-${TMPDIR:-/tmp}}/unit-checks.brightness"
+# The brightness every unit leaves the check at, as a percentage of the panel's
+# range. Nothing else sets it before the owner moves the slider in the app
+# (feral-controld only sets brightness on command), so without this a unit
+# ships at whatever its driver board happened to hold: two batch 2 units on one
+# line read 95 and 90.
+SHIP_BRIGHTNESS=95
+# The same holds for the board's contrast and for its own speaker volume and
+# mute (separate from the unit's volume, which FF OS sets at every boot): a
+# unit ships with what the board holds. These are what both batch 2 units read
+# held, as percentages of the panel's range; mute 2 is "not muted" (MCCS).
+SHIP_CONTRAST=50
+SHIP_PANEL_VOLUME=100
+SHIP_MUTE=2
+BRIGHTNESS_RESTORE=""                         # the level the panel is owed: its shipping level
 AUDIO_SINK="" AUDIO_VOLUMES="" AUDIO_MUTE=""  # the sink's state to put back
 AUDIO_LEVEL=""                                # what audio_take played at
 PLAYER_PID=""                                 # aging-sound's playback, killed on exit
@@ -102,7 +115,8 @@ ddc_get() {
 }
 
 # The flags feral-controld sets brightness with; the read-back is done here.
-ddc_set() { run 15 ddcutil --noverify setvcp --sleep-multiplier 1.5 10 "$1" >/dev/null 2>&1; }
+ddc_set() { ddc_setvcp 10 "$1"; }
+ddc_setvcp() { run 15 ddcutil --noverify setvcp --sleep-multiplier 1.5 "$1" "$2" >/dev/null 2>&1; }
 
 # ddc_follow <value> -> the value the panel reports after being set to it.
 ddc_follow() {
@@ -116,9 +130,8 @@ ddc_follow() {
   echo "${got:-none}"
 }
 
-# Put the panel back where it was. Stays armed until the panel reads the
-# original level again, so the exit trap has one more go at a panel that did
-# not take it.
+# Put the panel at its shipping level. Stays armed until the panel reads that
+# level, so the exit trap has one more go at a panel that did not take it.
 brightness_restore() {
   local i back=""
   [ -n "$BRIGHTNESS_RESTORE" ] || return 0
@@ -126,15 +139,113 @@ brightness_restore() {
     back=$(ddc_follow "$BRIGHTNESS_RESTORE")
     if [ "$back" = "$BRIGHTNESS_RESTORE" ]; then
       BRIGHTNESS_RESTORE=""
-      rm -f "$BRIGHTNESS_OWED"
       break
     fi
   done
   echo "$back"
 }
 
+# ddc_read <code> -> what the panel reports for one VCP code: "<current>/<max>"
+# for a continuous setting, the raw value ("x05") for a table one, "?" when
+# the panel does not answer for it. One try and one retry: these readings are
+# for the record, and a panel that lacks a code must not hold the check up.
+ddc_read() {
+  local i out
+  for i in 1 2; do
+    out=$(run 15 ddcutil getvcp "$1" --brief 2>/dev/null | gawk -v c="$1" '
+      $1 == "VCP" && toupper($2) == toupper(c) && $3 == "C" && $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+$/ { print $4 "/" $5; exit }
+      $1 == "VCP" && toupper($2) == toupper(c) && $3 == "SNC" && $4 ~ /^x[0-9A-Fa-f]+$/ { print $4; exit }')
+    if [ -n "$out" ]; then echo "$out"; return 0; fi
+  done
+  echo "?"
+}
+
+# panel_defaults: put the contrast and the board's own speaker volume and mute
+# at their shipping values. A code the panel does not answer for is left alone
+# (a bench monitor); one it answers for and will not take is named in
+# DEFAULTS_BAD_EN / DEFAULTS_BAD_ZH, and the check fails on it.
+panel_defaults() {
+  local code pct en zh r want
+  DEFAULTS_BAD_EN="" DEFAULTS_BAD_ZH=""
+  while read -r code pct en zh; do
+    r=$(ddc_read "$code")
+    [[ "$r" =~ ^([0-9]+)/([0-9]+)$ ]] || continue
+    want=$((BASH_REMATCH[2] * pct / 100))
+    [ "${BASH_REMATCH[1]}" = "$want" ] && continue
+    ddc_setvcp "$code" "$want" || true
+    r=$(ddc_read "$code")
+    if [ "${r%%/*}" != "$want" ]; then
+      DEFAULTS_BAD_EN+="${DEFAULTS_BAD_EN:+, }$en $want (reads $r)" DEFAULTS_BAD_ZH+="${DEFAULTS_BAD_ZH:+，}$zh $want（读到 $r）"
+    fi
+  done <<EOF
+12 $SHIP_CONTRAST contrast 对比度
+62 $SHIP_PANEL_VOLUME panel-volume 屏幕音量
+EOF
+  r=$(ddc_read 8D)
+  if [[ "$r" =~ ^x[0-9A-Fa-f]+$ ]] && [ "$((16#${r#x}))" != "$SHIP_MUTE" ]; then
+    ddc_setvcp 8D "$SHIP_MUTE" || true
+    r=$(ddc_read 8D)
+    if ! [[ "$r" =~ ^x[0-9A-Fa-f]+$ ]] || [ "$((16#${r#x}))" != "$SHIP_MUTE" ]; then
+      DEFAULTS_BAD_EN+="${DEFAULTS_BAD_EN:+, }mute off (reads $r)" DEFAULTS_BAD_ZH+="${DEFAULTS_BAD_ZH:+，}取消静音（读到 $r）"
+    fi
+  fi
+}
+
+# panel_settings: the settings the panel holds besides brightness, as the unit
+# leaves the check. The color preset and gains are read and never set. The reading says what state a unit was measured and shipped
+# in; a unit whose white looks wrong is first compared with it.
+# VCP 12 contrast, 14 color preset, 16/18/1A red/green/blue gain, 62 the
+# board's speaker volume, 8D its mute (the board's command list, Canon
+# raw/datasheets). Sets SETTINGS_EN, SETTINGS_ZH and
+# SETTINGS_JSON.
+panel_settings() {
+  local contrast preset r g b volume mute
+  contrast=$(ddc_read 12) preset=$(ddc_read 14) r=$(ddc_read 16) g=$(ddc_read 18) b=$(ddc_read 1A)
+  volume=$(ddc_read 62) mute=$(ddc_read 8D)
+  SETTINGS_EN="contrast $contrast, color preset $preset, gain R $r G $g B $b, panel volume $volume, mute $mute"
+  SETTINGS_ZH="对比度 $contrast，色温预设 $preset，增益 红 $r 绿 $g 蓝 $b，屏幕音量 $volume，静音 $mute"
+  SETTINGS_JSON=$(jq -n --arg contrast "$contrast" --arg preset "$preset" --arg r "$r" --arg g "$g" --arg b "$b" \
+    --arg volume "$volume" --arg mute "$mute" '
+    def level: if test("^[0-9]+/[0-9]+$") then (split("/") | {value: (.[0] | tonumber), max: (.[1] | tonumber)}) else null end;
+    {contrast: ($contrast | level), color_preset: (if $preset == "?" then null else $preset end),
+     gain: {red: ($r | level), green: ($g | level), blue: ($b | level)},
+     panel_volume: ($volume | level), mute: (if $mute == "?" then null else $mute end)}' 2>/dev/null) || SETTINGS_JSON=null
+}
+
+# ship_settings: put the panel at the settings it ships with (brightness
+# SHIP_BRIGHTNESS, then panel_defaults) and print one "ship:" line with what
+# it was found at. ff1-burnin.sh runs it before the test page opens: items 1-6
+# measure the white and black fields, item 7 comes after them in the menu,
+# and the acceptance spec asks for readings at the settings the unit ships
+# with (PR #565 review F2). Item 7 still sets and checks the same values and
+# is the verdict; this one only reports. Returns 1 when the panel would not
+# take a setting, 3 when there is no DDC/CI brightness to set (a bench
+# monitor: it is then measured as it is).
+ship_settings() {
+  local reading cur max want back contrast
+  local SETTINGS_EN="" SETTINGS_ZH="" SETTINGS_JSON=null DEFAULTS_BAD_EN="" DEFAULTS_BAD_ZH=""
+  if ! have ddcutil; then echo "ship: ddcutil is not on this image; the panel is measured as it is"; return 3; fi
+  if is_root && ! compgen -G '/dev/i2c-*' >/dev/null; then run 15 modprobe i2c-dev 2>/dev/null || true; fi
+  if ! reading=$(ddc_get); then echo "ship: no DDC/CI brightness; the panel is measured as it is"; return 3; fi
+  read -r cur max <<<"$reading"
+  want=$((max * SHIP_BRIGHTNESS / 100)) back=$cur
+  if [ "$cur" != "$want" ]; then
+    BRIGHTNESS_RESTORE=$want
+    back=$(brightness_restore)
+    # $(...) ran that in a subshell: disarm here only when the panel took it.
+    [ "$back" = "$want" ] && BRIGHTNESS_RESTORE=""
+  fi
+  # Read before panel_defaults moves it: the only record of where it was.
+  contrast=$(ddc_read 12)
+  panel_defaults
+  panel_settings
+  echo "ship: brightness $back of $want (max $max, found at $cur, contrast found at $contrast); $SETTINGS_EN${DEFAULTS_BAD_EN:+; not taken: $DEFAULTS_BAD_EN}"
+  [ "$back" = "$want" ] && [ -z "$DEFAULTS_BAD_EN" ]
+}
+
 check_brightness() {
-  local reading cur max low high target steps="" ok=1 back owed
+  local reading cur max found low high target steps="" ok=1 back
+  local SETTINGS_EN="" SETTINGS_ZH="" SETTINGS_JSON=null DEFAULTS_BAD_EN="" DEFAULTS_BAD_ZH=""
   DATA=null
   if ! have ddcutil; then result Brightness SKIP "ddcutil is not on this image" "此镜像没有 ddcutil"; return; fi
   # ddcutil's package loads i2c-dev at boot; make sure before blaming the panel.
@@ -152,10 +263,6 @@ check_brightness() {
     return
   fi
   read -r cur max <<<"$reading"
-  # An earlier run left the panel away from its level: that level, not the one
-  # it reads now, is where this run starts from and returns to.
-  owed=$(cat "$BRIGHTNESS_OWED" 2>/dev/null) || owed=""
-  if [[ "$owed" =~ ^[0-9]+$ ]] && [ "$owed" -le "$max" ]; then cur=$owed; fi
   if [ "$max" -lt 4 ]; then
     result Brightness FAIL "the panel reports a brightness range of 0-$max, too small to step through" \
       "屏幕报告的亮度范围是 0-$max，太小，无法测试"
@@ -163,35 +270,42 @@ check_brightness() {
     return
   fi
   low=$((max / 4)) high=$((max * 3 / 4))
+  # From here on $cur is the level the unit ships at, not the one it was found at.
+  found=$cur cur=$((max * SHIP_BRIGHTNESS / 100))
 
-  echo "Brightness: the panel dims, brightens, and returns to $cur. Keep the power on until it has."
-  zh "亮度：屏幕会先变暗、再变亮，然后回到 $cur。完成前请勿断电。"
+  echo "Brightness: the panel dims, brightens, and ends at $cur. Keep the power on until it has."
+  zh "亮度：屏幕会先变暗、再变亮，最后设为 $cur。完成前请勿断电。"
   BRIGHTNESS_RESTORE=$cur
-  echo "$cur" >"$BRIGHTNESS_OWED" 2>/dev/null || true
   for target in "$low" "$high"; do
     back=$(ddc_follow "$target")
     steps+="${steps:+ }$target:$back"
     [ "$back" = "$target" ] || ok=0
   done
   back=$(brightness_restore)
-  # $(...) ran that in a subshell: disarm here only when it did put it back.
+  # $(...) ran that in a subshell: disarm here only when the panel took it.
   [ "$back" = "$cur" ] && BRIGHTNESS_RESTORE=""
 
+  panel_defaults
+  panel_settings
+
   if [ "$back" != "$cur" ]; then
-    result Brightness FAIL "the panel was at $cur and would not go back: it now reads $back; set:read $steps (max $max)" \
-      "屏幕原本是 $cur，调不回去：现在读到 $back；设置:读回 $steps（最大 $max）"
+    result Brightness FAIL "the panel would not take its shipping level $cur: it now reads $back; set:read $steps (max $max, found at $found); $SETTINGS_EN" \
+      "屏幕调不到出厂亮度 $cur：现在读到 $back；设置:读回 $steps（最大 $max，原为 $found）；$SETTINGS_ZH"
+  elif [ -n "$DEFAULTS_BAD_EN" ]; then
+    result Brightness FAIL "the panel would not take a shipping setting: $DEFAULTS_BAD_EN; brightness left at $cur (max $max, found at $found); $SETTINGS_EN" \
+      "屏幕调不到出厂设置：$DEFAULTS_BAD_ZH；亮度已设为 $cur（最大 $max，原为 $found）；$SETTINGS_ZH"
   elif [ "$ok" -eq 1 ]; then
-    result Brightness PASS "the panel follows the set value; set:read $steps, back at $cur (max $max)" \
-      "屏幕亮度跟随设置值；设置:读回 $steps，已回到 $cur（最大 $max）"
+    result Brightness PASS "the panel follows the set value; set:read $steps, left at $cur (max $max, found at $found); $SETTINGS_EN" \
+      "屏幕亮度跟随设置值；设置:读回 $steps，已设为 $cur（最大 $max，原为 $found）；$SETTINGS_ZH"
   else
-    result Brightness FAIL "the panel does not follow the set value; set:read $steps, back at $cur (max $max)" \
-      "屏幕亮度不跟随设置值；设置:读回 $steps，已回到 $cur（最大 $max）"
+    result Brightness FAIL "the panel does not follow the set value; set:read $steps, left at $cur (max $max, found at $found); $SETTINGS_EN" \
+      "屏幕亮度不跟随设置值；设置:读回 $steps，已设为 $cur（最大 $max，原为 $found）；$SETTINGS_ZH"
   fi
   json --arg status "$STATUS" --arg detail "$DETAIL" --arg steps "$steps" \
-    --argjson original "$cur" --argjson max "$max" --arg restored "$back" '
-    {status: $status, detail: $detail, original: $original, max: $max,
+    --argjson original "$found" --argjson shipping "$cur" --argjson max "$max" --arg restored "$back" --argjson settings "$SETTINGS_JSON" '
+    {status: $status, detail: $detail, original: $original, shipping: $shipping, max: $max,
      steps: ($steps | split(" ") | map(split(":") | {set: (.[0] | tonumber), read: (.[1] | tonumber? // null)})),
-     restored: ($restored | tonumber? // null)}'
+     restored: ($restored | tonumber? // null), settings: $settings}'
 }
 
 # --- speakers ---------------------------------------------------------------
@@ -628,8 +742,9 @@ trap 'exit 143' TERM
 case "${1:-}" in
   brightness | speakers | bluetooth) one "$1" ;;
   aging-sound) aging_sound ;;
+  ship) ship_settings ;;
   record)
     if [ $# -lt 2 ]; then echo "unit-checks: record needs a label" >&2; exit 2; fi
     shift; record "$@" ;;
-  *) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
