@@ -232,16 +232,26 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
   - no access point at all;
   - nothing heard on Bluetooth;
   - no adapter.
-- **The station has its own access point and a Bluetooth device, and the
-  unit sits at the marked position.** The antennas are proved by how
-  strongly they hear, not by hearing something: an antenna shut in the rear
-  box still hears a little.
+- **The station has its own access point, and a unit is tested where it
+  sits on the line.** A batch is tested in place, many units at once, so no
+  unit is carried to one spot. The antenna is proved by how strongly it
+  hears, not by hearing something: an antenna shut in the rear box still
+  hears a little.
   - Wi-Fi reads only the station's `FF-QC`, so another network, however
-    strong, counts for nothing.
-  - The floors start at -36 dBm on each band and -70 dBm for Bluetooth: an
-    FF1 at the marked position read -26 at Senda on 2026-12-07, less 10 dB
-    for the scan-to-scan wander. They are moved in the admin page.
-  - The station keeps a Bluetooth device within 3 m.
+    strong, counts for nothing. The access point stays where it is: every
+    floor is a reading taken with it there.
+  - The Wi-Fi floors are what a good unit reads at the weakest position on
+    the line, less 6 dB for the scan-to-scan wander. They are moved in the
+    admin page. At Senda on 2026-12-08 a panel read -57 and -56 dBm on
+    2.4 GHz and -45 and -48 on 5 GHz at the far end of the line (-40 and
+    -31 under the access point), and the floors were set to -63 and -51.
+  - A floor set at the weakest position catches less near the access
+    point, where a unit about 20 dB down still passes. The reading under
+    the access point, against an FF1 there (-26 on both bands at Senda on
+    2026-12-07), is the one that measures an antenna design.
+  - The Bluetooth floor is -70 dBm. The operator's phone, Bluetooth on,
+    stays within 1 m of the unit; that close it proves the radio and its
+    lead, and the 2.4 GHz Wi-Fi line is what proves the antenna.
   - No credentials are needed. The Wi-Fi reading takes 3 scans.
 - The session folder and the copy to a results stick stay as they are.
 
