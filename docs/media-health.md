@@ -528,7 +528,9 @@ sighting for the item at `index` counts as one failure per mount (stage
 ## L1: the nightly render probe (experiment, off by default)
 
 `mediahealth.L1` renders software-class sources in the offline cache's
-headless Chromium while the panel sleeps and classifies the frame. It is an
+off-screen `feral-display` CEF worker while the panel sleeps and classifies
+the frame. Offline capture and L1 both use `offlineCache.headlessBinaryPath`.
+It is an
 experiment behind `mediaHealth.l1.enabled` (absent = off): its verdicts are
 stored under the record's `l1` sub-record and shown to the app as `suspect`,
 and they are **never** a hint and **never** count toward display rejection — a
