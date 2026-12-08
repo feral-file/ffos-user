@@ -52,10 +52,13 @@
   #card li.cur { background: #fff; color: #000; font-weight: 700; }
   .PASS { color: #9f9; } .FAIL { color: #ff8a8a; font-weight: 700; } .SKIP, .PLAYED { color: #ffd27a; } .READ { color: #9cf; }
   #card.bad .FAIL { color: #fff; background: #c00; padding: 0 .6vmin; }
-  #qr { background: #fff; padding: 1.5vmin; align-self: flex-start; line-height: 0; flex: 0 0 auto; }
-  /* Text and QR side by side on any panel, the square 1920×1920 one
-     included: 90vmin inside the padding = text + 3vmin gap + 43vmin QR. */
-  #qr svg { width: 40vmin; height: 40vmin; }
+  /* The QR is sized for a phone held 15 to 30 cm from the panel: 14vmin is
+     83 mm on the 33.2" square panel (596 mm a side), so the code fills about
+     half the phone's view at 20 cm. The three codes are 25 to 33 modules, so
+     a module is 2.5 mm or more. The 2vmin white margin is the quiet zone,
+     four modules of the coarsest code. */
+  #qr { background: #fff; padding: 2vmin; align-self: flex-start; line-height: 0; flex: 0 0 auto; }
+  #qr svg { width: 14vmin; height: 14vmin; }
   .row { display: flex; gap: 3vmin; align-items: flex-start; }
   .row > :first-child { flex: 1 1 auto; min-width: 0; overflow-wrap: break-word; }
   #dot { position: fixed; z-index: 10; display: flex; align-items: center; gap: 1vmin; padding: .6vmin 1.2vmin;
