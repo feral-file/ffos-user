@@ -240,3 +240,28 @@ func TestResolveSeries_OfflineKeepsInlineEditions(t *testing.T) {
 	}
 	assert.Equal(t, []string{inline.Source, captured.Source}, got)
 }
+
+// An item without displayAt is always due, but it must not spend the whole cap
+// ahead of the scheduled release: the player would then show an older day.
+func TestResolveSeries_ScheduledReleaseTakesTheCapFirst(t *testing.T) {
+	ts := setup(t)
+	defer ts.teardown()
+	realCodecs(ts)
+	pinDay(ts, "2026-12-07T10:00:00Z")
+	serveOnce(ts, uid("archive"), bigSeries("archive"))
+
+	daily := dailyPlaylist()
+	past, today := daily.Items[0], daily.Items[2]
+	always := daily.Items[1]
+	always.ID, always.DisplayAt = uid("archive"), nil
+	today.Provenance, past.Provenance = nil, nil
+	daily.Items = []dp1playlist.PlaylistItem{past, always, today}
+
+	plan := ts.client.ResolveSeriesCastPlan(ts.ctx, daily, nil, nil, dp1.CAST_PLAYLIST_ITEMS_LIMIT)
+	items := plan.Narrow(nil)
+
+	require.Len(t, items, 255+1, "255 due items plus the past day as published")
+	assert.Equal(t, past.ID, items[0].ID)
+	assert.Equal(t, today.ID, items[255].ID, "today stays, in document order")
+	assert.Equal(t, []int{1, 254, 1}, plan.Quota(nil))
+}

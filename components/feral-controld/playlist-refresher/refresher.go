@@ -1863,11 +1863,18 @@ func (r *refresher) narrowStable(plan dp1.CastPlan, device *dp1.SeriesPlaybackMo
 	// on this fix, 2026-11-12).
 	seen := make(map[dp1.SeriesGroupKey]struct{}, len(plan.Segments))
 	// parts keeps each segment's own contribution, for plan.Assemble to apply
-	// the cast item cap exactly as Narrow does.
+	// the cast item cap exactly as Narrow does. It is cut to the cap here too,
+	// so items stays the list the player receives and later groups' positions
+	// in it are right.
 	parts := make([][]dp1playlist.PlaylistItem, len(plan.Segments))
+	quota := plan.Quota(device)
 	for i, seg := range plan.Segments {
 		start := len(items)
-		keep := func() { parts[i] = items[start:len(items):len(items)] }
+		keep := func() {
+			end := min(len(items), start+quota[i])
+			items, active = items[:end], active[:end]
+			parts[i] = items[start:end:end]
+		}
 		if seg.Item != nil {
 			items = append(items, *seg.Item)
 			active = append(active, scheduleActive[i])

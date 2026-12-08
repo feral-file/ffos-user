@@ -280,6 +280,14 @@ type CastPlan struct {
 	maxItems int
 }
 
+// WithCap returns the plan bounded to maxItems due items. resolveSeriesCastPlan
+// sets the cap itself; this is for a test outside this package that builds a
+// plan by hand and needs the capped shape.
+func (p CastPlan) WithCap(maxItems int) CastPlan {
+	p.maxItems = maxItems
+	return p
+}
+
 // HasSeriesGroups reports whether this plan carries any GENUINELY RESOLVED
 // series group — commandrouter's rememberSeriesCast reads this to decide
 // whether a display request is worth caching for a later, network-free re-narrow
@@ -332,33 +340,64 @@ func (p CastPlan) Narrow(device *SeriesPlaybackMode) []dp1playlist.PlaylistItem 
 }
 
 // Assemble joins each segment's chosen items (parts[i] belongs to
-// Segments[i]) into the list to send, applying the cast item cap. Only due
-// segments count against it; a deferred one is always kept, so a later day is
-// never lost to an earlier day's size. Exported for playlist-refresher, which
-// chooses random editions itself and must cap exactly as Narrow does.
+// Segments[i]) into the list to send, applying the cast item cap (allot).
+// Exported for playlist-refresher, which chooses random editions itself and
+// must cap exactly as Narrow does.
 func (p CastPlan) Assemble(parts [][]dp1playlist.PlaylistItem) []dp1playlist.PlaylistItem {
+	counts := make([]int, min(len(parts), len(p.Segments)))
+	for i := range counts {
+		counts[i] = len(parts[i])
+	}
 	items := make([]dp1playlist.PlaylistItem, 0, len(p.Segments))
-	due := 0
-	for i, seg := range p.Segments {
-		if i >= len(parts) {
-			break
-		}
-		part := parts[i]
-		if !seg.Deferred {
-			part = part[:p.room(len(part), due)]
-			due += len(part)
-		}
-		items = append(items, part...)
+	for i, n := range p.allot(counts) {
+		items = append(items, parts[i][:n]...)
 	}
 	return mapDeviceLocalSources(items) // catalog editions are an exit too (devicelocal.go)
 }
 
-// room is how many of n further due items the cap still admits.
-func (p CastPlan) room(n, taken int) int {
-	if p.maxItems <= 0 {
-		return n
+// Quota is how many items each segment keeps when the plan is narrowed under
+// device. A caller that walks the narrowed list by position needs it before
+// the list exists: the cap can shorten a segment that others still follow.
+func (p CastPlan) Quota(device *SeriesPlaybackMode) []int {
+	counts := make([]int, len(p.Segments))
+	for i, seg := range p.Segments {
+		counts[i] = 1
+		if seg.Group != nil {
+			mode := ResolveSeriesPlaybackMode(seg.Group.DocumentMode, device)
+			counts[i] = narrowedCount(mode, seg.Group.ArtworkModel, seg.Group.Editions)
+		}
 	}
-	return max(min(n, p.maxItems-taken), 0)
+	return p.allot(counts)
+}
+
+// allot applies the cast item cap to counts[i], the size of Segments[i]. Only
+// due segments count against it; a deferred one is always kept, so a later day
+// is never lost to an earlier day's size. The scheduled release takes the cap
+// before the items without displayAt: if they could spend it all first, the
+// release would leave the list and the player would show an older day.
+func (p CastPlan) allot(counts []int) []int {
+	kept := slices.Clone(counts)
+	if p.maxItems <= 0 {
+		return kept
+	}
+	left := p.maxItems
+	for _, scheduled := range []bool{true, false} {
+		for i := range kept {
+			if seg := p.Segments[i]; !seg.Deferred && seg.scheduled() == scheduled {
+				kept[i] = min(kept[i], left)
+				left -= kept[i]
+			}
+		}
+	}
+	return kept
+}
+
+// scheduled reports whether the segment's published item carries displayAt.
+func (s CastSegment) scheduled() bool {
+	if s.Item != nil {
+		return s.Item.DisplayAt != nil
+	}
+	return s.Group.Representative.DisplayAt != nil
 }
 
 // RandomGroupPick is one SeriesPlaybackRandom group's resolved edition, as
@@ -425,18 +464,15 @@ func narrowedCount(mode SeriesPlaybackMode, artworkModel SeriesArtworkModel, edi
 // tell the two cases apart.
 func (p CastPlan) RandomPicksFromNarrowed(device *SeriesPlaybackMode, items []dp1playlist.PlaylistItem) []RandomGroupPick {
 	var picks []RandomGroupPick
-	idx, due := 0, 0
-	for _, seg := range p.Segments {
+	idx := 0
+	quota := p.Quota(device)
+	for i, seg := range p.Segments {
 		if idx >= len(items) {
 			break
 		}
-		if seg.Deferred {
-			idx++
-			continue
-		}
-		if seg.Item != nil {
-			n := p.room(1, due)
-			idx, due = idx+n, due+n
+		n := quota[i]
+		if seg.Item != nil || n == 0 {
+			idx += n
 			continue
 		}
 		mode := ResolveSeriesPlaybackMode(seg.Group.DocumentMode, device)
@@ -453,10 +489,6 @@ func (p CastPlan) RandomPicksFromNarrowed(device *SeriesPlaybackMode, items []dp
 		// corrupting the very pick this fix exists to protect, with no
 		// setSeriesPlayback change involved at all (run-reviewer
 		// consolidated F1 on pass 5 of this fix, 2026-11-16).
-		n := p.room(narrowedCount(mode, seg.Group.ArtworkModel, seg.Group.Editions), due)
-		if n == 0 {
-			continue
-		}
 		if seg.Group.Resolved && mode == SeriesPlaybackRandom && seg.Group.ArtworkModel.hasDistinctEditions() && len(seg.Group.Editions) > 0 {
 			picks = append(picks, RandomGroupPick{
 				Key:          seg.Group.Key,
@@ -464,7 +496,7 @@ func (p CastPlan) RandomPicksFromNarrowed(device *SeriesPlaybackMode, items []dp
 				ArtworkModel: seg.Group.ArtworkModel,
 			})
 		}
-		idx, due = idx+n, due+n
+		idx += n
 	}
 	return picks
 }
