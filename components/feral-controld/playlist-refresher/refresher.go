@@ -2307,12 +2307,9 @@ func nativeRefreshMatches(s *status.PlayerStatus, fence *playerlink.Precondition
 	if r.Instance != fence.Instance || r.Generation != fence.Generation {
 		return false
 	}
-	if r.Presented == nil {
-		return r.Selected == nil && r.WaitingForSource
+	var presented *uint64
+	if r.Presented != nil {
+		presented = &r.Presented.Generation
 	}
-	if r.PresentedOwnsCast != nil {
-		return *r.PresentedOwnsCast
-	}
-	// Older hosts omit cast ownership. Keep the conservative generation check.
-	return r.Presented.Generation == fence.Generation
+	return playerlink.PresentsCast(fence.Generation, presented, r.PresentedOwnsCast, r.Selected == nil && r.WaitingForSource)
 }

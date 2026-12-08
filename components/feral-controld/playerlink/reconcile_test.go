@@ -2,6 +2,7 @@ package playerlink
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -156,6 +157,44 @@ func TestReconcilerScheduleHook(t *testing.T) {
 		case <-fired:
 			require.True(t, step.fires, "step %d fired", i)
 		case <-time.After(50 * time.Millisecond):
+			require.False(t, step.fires, "step %d did not fire", i)
+		}
+	}
+}
+
+// The execution arrives while the outgoing work can still be on screen, where a
+// refresh refuses to act, so the hook runs again once the new cast owns it.
+func TestReconcilerScheduleHookRetriesWhenTheNewCastIsPresented(t *testing.T) {
+	w := &watchFeed{updates: make(chan SnapshotDelivery)}
+	r := &Reconciler{Source: w, Logger: zap.NewNop()}
+	fired := make(chan struct{}, 4)
+	r.SetScheduleHook(func() { fired <- struct{}{} })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { r.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	outgoing, incoming := false, true
+	for i, step := range []struct {
+		execution string
+		owns      *bool
+		fires     bool
+	}{
+		{"midnight", &outgoing, true},
+		{"midnight", &outgoing, false},
+		{"midnight", &incoming, true},
+		{"midnight", &incoming, false},
+		{"next-midnight", &incoming, true},
+		{"next-midnight", &incoming, false},
+	} {
+		w.updates <- SnapshotDelivery{Snapshot: Snapshot{Instance: "one", Generation: 1, Revision: 1, Host: "responsive",
+			Presented:         &Occurrence{ID: "work", Generation: 1, Stage: "presented", NavigationCommitted: true},
+			PresentedPlaylist: json.RawMessage(`{}`), PresentedOwnsCast: step.owns,
+			ScheduleOutcome: &ScheduleOutcome{ID: step.execution}}}
+		select {
+		case <-fired:
+			require.True(t, step.fires, "step %d fired", i)
+		case <-time.After(waitFor(step.fires)):
 			require.False(t, step.fires, "step %d did not fire", i)
 		}
 	}
