@@ -199,6 +199,14 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
   (`SHIP_CONTRAST`, `SHIP_PANEL_VOLUME`, `SHIP_MUTE`: what both batch 2 units
   held), and fails on a setting the board answers for and will not take. The
   unit's own volume needs nothing here: FF OS sets it at every boot.
+- **The same settings go on first, before the page opens** (`unit-checks.sh
+  ship`, run by `ff1-burnin.sh` before the screen starts): items 1-6 measure
+  the white and black fields before item 7 in the menu, and the acceptance
+  spec asks for readings at the settings a unit ships with (PR #565 review
+  F2). Its line, with the brightness and contrast the board was found at, is
+  `ship-settings.log` in the session folder; since the panel is already at
+  its shipping level by item 7, item 7's "found at" reads that level. Item 7
+  stays the verdict: it sets and checks the same values again.
 - The brightness line ends with the panel's other settings as the unit leaves
   the check: contrast, color preset, the red, green and blue gain, and the
   board's volume and mute (VCP 12, 14, 16, 18, 1A, 62, 8D). The color preset
@@ -329,6 +337,8 @@ menu.
 2. Every item opens and returns; the cursor moves on.
 3. The box measures 1536 px and sits centered; circles sit at 10/50/90 %.
 4. Item 7 run twice gives two results; the panel is left at its shipping brightness both times.
+   A unit started away from its shipping brightness or contrast is already
+   at them when the menu opens (`ship-settings.log` says where it was found).
 5. The aging total survives a power pull within 30 s and keeps counting.
 6. Both QR codes scan with the factory app on a factory phone.
 7. A normal boot after the test: kiosk up, owner state unchanged.

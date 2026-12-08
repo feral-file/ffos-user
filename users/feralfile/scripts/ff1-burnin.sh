@@ -557,6 +557,16 @@ echo "$RESULTS" >"$RUN_DIR/where"
 python3 "$SCRIPTS/ff1-burnin-server.py" --port "$BURNIN_PORT" --www "$WWW" --run-dir "$RUN_DIR" --uptime "$UPTIME" >/dev/null 2>&1 &
 sample_loop &
 wait_for_port "$BURNIN_PORT"
+# The panel goes to its shipping settings before the page can open a
+# measured field: items 1-6 come before the hardware test (item 7) in the
+# menu, and the spec asks for readings at the settings the unit ships with.
+# Before the screen starts, so no key can reach a field first. Its line,
+# with the level the board was found at, is in the session folder; item 7
+# sets and checks the same values again and gives the verdict. About 15 s on
+# a panel that answers; capped, because the screen waits on it and a wedged
+# DDC/CI bus could hold each of its reads to the full retry budget.
+echo "FF1 factory test: setting the panel to its shipping settings"
+timeout -k 10 90 bash "$SCRIPTS/unit-checks.sh" ship >"$RESULTS/ship-settings.log" 2>&1 || true
 screen_loop &
 
 # The server, the screen and the sampler run until the power is pulled; this
