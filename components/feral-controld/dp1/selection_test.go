@@ -176,10 +176,12 @@ func TestResolveSeries_OfflineKeepsToWhatWasDownloaded(t *testing.T) {
 	random := dp1.SeriesPlaybackRandom
 
 	for name, tc := range map[string]struct {
-		held []string
-		mode *dp1.SeriesPlaybackMode
-		want []string
+		inline string // replaces the representative's source
+		held   []string
+		mode   *dp1.SeriesPlaybackMode
+		want   []string
 	}{
+		"inline representative":       {inline: "DATA:text/html,rep", want: []string{"DATA:text/html,rep"}},
 		"representative only":         {held: []string{representative}, want: []string{representative}},
 		"representative only, random": {held: []string{representative}, mode: &random, want: []string{representative}},
 		"some editions":               {held: []string{representative, b}, want: []string{b}},
@@ -198,7 +200,11 @@ func TestResolveSeries_OfflineKeepsToWhatWasDownloaded(t *testing.T) {
 			dp1.SetEditionStore(ts.client, heldStore{editionStore{uid("today"): encjson.RawMessage(body)}, held})
 			ts.mockHTTP.EXPECT().GetContext(gomock.Any(), gomock.Any()).Return(nil, errors.New("offline")).Times(1)
 
-			plan := ts.client.ResolveSeriesCastPlan(ts.ctx, dailyPlaylist(), nil, tc.mode, dp1.CAST_PLAYLIST_ITEMS_LIMIT)
+			playlist := dailyPlaylist()
+			if tc.inline != "" {
+				playlist.Items[2].Source = tc.inline
+			}
+			plan := ts.client.ResolveSeriesCastPlan(ts.ctx, playlist, nil, tc.mode, dp1.CAST_PLAYLIST_ITEMS_LIMIT)
 
 			var got []string
 			for i, seg := range plan.Segments {

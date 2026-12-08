@@ -635,9 +635,9 @@ func (d *dp1) resolveSeriesCastPlan(ctx context.Context, playlist Playlist, rawP
 }
 
 // keepReplayable limits a display plan's cache-read series to what this device
-// holds: the captured editions, or the series item alone when it is the only
-// capture. Otherwise full or random would replace a downloaded work with
-// editions that were never fetched. A series with nothing captured keeps the
+// holds: the captured or inline editions, or the series item alone when only it
+// is captured or inline. Otherwise full or random would replace a downloaded work with
+// editions that were never fetched. A series with none of those keeps the
 // whole answer — the catalog can be down while the artwork origins are not.
 // The download plan is not narrowed: it is what fetches the missing ones.
 func (d *dp1) keepReplayable(plan CastPlan) {
@@ -648,19 +648,24 @@ func (d *dp1) keepReplayable(plan CastPlan) {
 		}
 		var held []dp1playlist.PlaylistItem
 		for _, edition := range group.Editions {
-			// An inline edition carries its own bytes: never captured, so the
-			// store reports it absent, yet it always plays.
-			if strings.HasPrefix(strings.ToLower(edition.Source), "data:") || d.editions.HasReplayableItem(edition.Source) {
+			if d.playsOffline(edition.Source) {
 				held = append(held, edition)
 			}
 		}
 		switch {
 		case len(held) > 0:
 			group.Editions = held
-		case d.editions.HasReplayableItem(mapDeviceLocalSources([]dp1playlist.PlaylistItem{group.Representative})[0].Source):
+		case d.playsOffline(mapDeviceLocalSources([]dp1playlist.PlaylistItem{group.Representative})[0].Source):
 			plan.Segments[i] = CastSegment{Group: unresolvedSeriesGroup(group.Representative, group.DocumentMode)}
 		}
 	}
+}
+
+// playsOffline reports whether source plays with no origin reachable. An
+// inline source carries its own bytes: never captured, so the store reports it
+// absent, yet it always plays.
+func (d *dp1) playsOffline(source string) bool {
+	return strings.HasPrefix(strings.ToLower(source), "data:") || d.editions.HasReplayableItem(source)
 }
 
 // ResolveSeriesDownloadPlan: see the DP1 interface.
