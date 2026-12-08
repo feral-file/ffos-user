@@ -76,6 +76,9 @@ func (ts *downloaderTestSetup) expectSuccessfulStartFor(t *testing.T, binaryPath
 	var captured context.Context
 	mockCmd := mocks.NewMockExecCmd(ts.ctrl)
 	mockCmd.EXPECT().Start().Return(nil).Times(1)
+	if binaryPath == offlinecache.DefaultHeadlessBinaryPath {
+		mockCmd.EXPECT().Terminate().Return(nil).Times(1)
+	}
 	// AnyTimes (rather than exactly once): production code always calls
 	// Wait() on the reaper goroutine it spawns, but that goroutine's
 	// completion is not synchronized with test teardown, so asserting an

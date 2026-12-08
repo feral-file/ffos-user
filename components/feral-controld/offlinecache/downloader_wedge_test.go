@@ -36,6 +36,8 @@ func (c *probeTestCmd) Wait() error {
 	return c.ctx.Err()
 }
 
+func (c *probeTestCmd) Terminate() error { return os.ErrProcessDone }
+
 func TestDownloader_FreshProbeReplacesTheCaptureProcessAndClearsItsProfile(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -87,6 +89,7 @@ func (f *fakeExecCmd) Wait() error                     { return nil }
 func (f *fakeExecCmd) Output() ([]byte, error)         { return nil, nil }
 func (f *fakeExecCmd) CombinedOutput() ([]byte, error) { return nil, nil }
 func (f *fakeExecCmd) Pid() int                        { return 0 }
+func (f *fakeExecCmd) Terminate() error                { return nil }
 
 // TestDownloader_ReapCompleted_DoesNotClobberNewerGeneration is a
 // white-box regression test (package offlinecache, not offlinecache_test

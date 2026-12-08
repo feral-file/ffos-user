@@ -91,6 +91,8 @@ const (
 	// teardowns (scheduleTeardown) still wait unbounded — only shutdown
 	// is budget-constrained.
 	scopeCloseWait = 1 * time.Second
+	// Let CEF close its browser and helpers before escalating to a scope stop.
+	feralDisplayExitGrace = 500 * time.Millisecond
 	// scopeStopWait bounds how long stopScope waits for the reaper after
 	// issuing `systemctl --user stop` before falling back to killing
 	// systemd-run directly. Longer than scopeStopTimeoutSec so the
@@ -222,14 +224,14 @@ type downloader struct {
 	mu         sync.Mutex
 	cmd        wrapper.ExecCmd
 	procCancel context.CancelFunc
-	// scopeUnit is the transient systemd scope the CURRENT generation's
-	// Chromium runs in ("" = plain spawn). stopLocked needs it to tear
-	// the process down via `systemctl --user stop`: with a scope, cmd is
-	// systemd-run — Chromium's PARENT — and killing it via procCancel
-	// would orphan Chromium inside the scope, still holding the debug
-	// port and profile lock (exactly the race Acquire's reap-wait exists
-	// to prevent).
+	// scopeUnit is the current generation's transient systemd scope (empty
+	// for a plain spawn). Stopping the unit also cleans up any helpers that
+	// survived the browser process.
 	scopeUnit string
+	// procExited closes when the browser itself exits. scopeStopped waits
+	// for systemd to stop any helpers left in a feral-display scope.
+	procExited   chan struct{}
+	scopeStopped chan struct{}
 	// procDone identifies the CURRENT process generation and is closed
 	// once that generation's reaper goroutine (start()'s go func) has
 	// observed cmd.Wait() return. Unlike cmd/procCancel, stopLocked does
@@ -528,10 +530,17 @@ func (d *downloader) start(ctx context.Context, fresh bool) error {
 	}
 
 	done := make(chan struct{})
+	exited := make(chan struct{})
+	var scopeStopped chan struct{}
+	if scopeUnit != "" && d.usesFeralDisplay() {
+		scopeStopped = make(chan struct{})
+	}
 	d.mu.Lock()
 	d.cmd = cmd
 	d.procCancel = cancel
 	d.procDone = done
+	d.procExited = exited
+	d.scopeStopped = scopeStopped
 	d.scopeUnit = scopeUnit
 	closed := d.closed
 	if closed {
@@ -548,8 +557,18 @@ func (d *downloader) start(ctx context.Context, fresh bool) error {
 	// of proceeding while it is still exiting in the background.
 	go func() {
 		waitErr := cmd.Wait()
+		close(exited)
 		if waitErr != nil {
 			d.logger.Debug("offline cache: headless chromium process exited", zap.Error(waitErr))
+		}
+		if scopeStopped != nil {
+			d.mu.Lock()
+			if d.procDone == done && d.cmd != nil {
+				// The browser exited on its own. Reap its scope too.
+				d.stopLocked()
+			}
+			d.mu.Unlock()
+			<-scopeStopped
 		}
 		if fresh {
 			d.removeProbeProfile(profile)
@@ -982,7 +1001,8 @@ func (d *downloader) probeDebugEndpoint(ctx context.Context) bool {
 // d.mu; it is safe to call when no process is running (returns nil).
 //
 // Plain spawn: cancels the process context (killing Chromium via
-// CommandContext's contract) synchronously.
+// CommandContext's contract) synchronously. Feral-display gets a short
+// window to handle SIGTERM before the same fallback on either spawn path.
 //
 // Scoped spawn: `systemd-run --scope` creates the unit and then execs in
 // place, so cmd is NOT a surviving systemd-run parent — the PID it holds
@@ -1008,7 +1028,9 @@ func (d *downloader) probeDebugEndpoint(ctx context.Context) bool {
 // lock.
 func (d *downloader) stopLocked() <-chan struct{} {
 	done := d.procDone
-	if d.scopeUnit != "" && d.cmd != nil {
+	if d.cmd != nil && d.usesFeralDisplay() {
+		go d.stopFeralDisplay(d.cmd, d.scopeUnit, d.procExited, d.scopeStopped, d.procCancel)
+	} else if d.scopeUnit != "" && d.cmd != nil {
 		go d.stopScope(d.scopeUnit, done, d.procCancel)
 	} else if d.procCancel != nil {
 		d.procCancel()
@@ -1017,6 +1039,26 @@ func (d *downloader) stopLocked() <-chan struct{} {
 	d.procCancel = nil
 	d.scopeUnit = ""
 	return done
+}
+
+func (d *downloader) stopFeralDisplay(cmd wrapper.ExecCmd, unit string, exited <-chan struct{}, scopeStopped chan<- struct{}, backstop context.CancelFunc) {
+	defer backstop()
+	// The browser owns its renderer and GPU child shutdown. Sending SIGTERM
+	// to all of them at once can crash CEF while it is closing the page.
+	if cmd.Terminate() == nil {
+		timer := time.NewTimer(feralDisplayExitGrace)
+		defer timer.Stop()
+		select {
+		case <-exited:
+		case <-timer.C:
+		}
+	}
+	if scopeStopped != nil {
+		defer close(scopeStopped)
+		// An exact glob lets systemctl stop leftover helpers and succeeds
+		// when systemd already collected the empty scope.
+		d.stopScope(strings.TrimSuffix(unit, ".scope")+".scop[e]", exited, backstop)
+	}
 }
 
 // reapCompleted runs once a process generation's cmd.Wait() has actually
@@ -1040,6 +1082,8 @@ func (d *downloader) reapCompleted(done chan struct{}) {
 		d.cmd = nil
 		d.procCancel = nil
 		d.procDone = nil
+		d.procExited = nil
+		d.scopeStopped = nil
 		// A scoped generation that exits on its own (crash, cgroup OOM
 		// kill) never went through stopLocked, so clear the unit here
 		// too; --collect garbage-collects the dead scope on the systemd
@@ -1065,9 +1109,9 @@ func (d *downloader) Close() error {
 		return nil
 	}
 	if hadLiveCmd && !scoped {
-		// THIS Close call sent a plain-spawn SIGKILL: the reap is
-		// near-immediate, so waiting for it keeps the strongest
-		// guarantee at zero real cost. hadLiveCmd matters: a nil cmd
+		// THIS Close call stopped a plain spawn. Its stop signal is
+		// followed by a direct kill after at most feralDisplayExitGrace.
+		// Wait for the reap to keep the shutdown guarantee. A nil cmd
 		// with a live procDone means a teardown was ALREADY in flight
 		// when Close ran (idle teardown or a readiness-failure stop) and
 		// its kind is no longer knowable here — stopLocked cleared

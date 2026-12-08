@@ -48,6 +48,7 @@ func (c scriptedCmd) Output() ([]byte, error) {
 }
 func (c scriptedCmd) CombinedOutput() ([]byte, error) { return c.Output() }
 func (c scriptedCmd) Pid() int                        { return 0 }
+func (c scriptedCmd) Terminate() error                { return nil }
 
 func leaseBlock(dev, typ, state string, extra ...string) string {
 	b := "GENERAL.DEVICE:" + dev + "\nGENERAL.TYPE:" + typ + "\nGENERAL.STATE:" + state + "\n"
