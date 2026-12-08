@@ -47,7 +47,7 @@ const CmdCaptureScreenshot = "captureScreenshot"
 // src/models/cast_info.model.ts + CDPRequestHandler.ts), so a new command
 // cannot ship untiered.
 var commandTiers = map[string]Tier{
-	// --- owner: device ownership, setup, remote shell, input injection ---
+	// --- owner: device ownership, setup, remote shell ---
 	string(commands.CMD_DISPLAY_CAPSULE):            TierOwner,
 	string(commands.CMD_SSH_ACCESS):                 TierOwner,
 	string(commands.CMD_CLEAR_DISPLAY_CACHE):        TierOwner,
@@ -70,15 +70,8 @@ var commandTiers = map[string]Tier{
 	string(commands.CMD_BETA_FEATURES_TOGGLE): TierOwner,
 	// shutdown is the one power command nobody on the LAN can undo: the
 	// device stays off until a person presses its button (feral-file#3551).
-	string(commands.CMD_SHUTDOWN):                   TierOwner,
-	string(commands.CMD_KEYBOARD_EVENT):             TierOwner,
-	string(commands.CMD_MOUSE_TAP_EVENT):            TierOwner,
-	string(commands.CMD_MOUSE_DOUBLE_TAP_EVENT):     TierOwner,
-	string(commands.CMD_MOUSE_LONG_PRESS_EVENT):     TierOwner,
-	string(commands.CMD_MOUSE_DRAG_EVENT):           TierOwner,
-	string(commands.CMD_MOUSE_CLICK_AND_DRAG_EVENT): TierOwner,
-	string(commands.CMD_ZOOM_GESTURE):               TierOwner,
-	CmdApproveController:                            TierOwner,
+	string(commands.CMD_SHUTDOWN): TierOwner,
+	CmdApproveController:          TierOwner,
 	// revokeController naming the signer's own ctl is the one form a
 	// controller may send (self-revoke, §5.5); admitCmd checks it.
 	CmdRevokeController:   TierOwner,
@@ -87,11 +80,9 @@ var commandTiers = map[string]Tier{
 	CmdReleaseOwnership:   TierOwner,
 	CmdSetLanControl:      TierOwner,
 	CmdCaptureScreenshot:  TierOwner,
-	// Player CastCommand names that reach the player over the CDP
-	// fallthrough. cursorUpdate is pointer injection like the gestures;
-	// disconnect tears down the player's command session.
-	"cursorUpdate": TierOwner,
-	"disconnect":   TierOwner,
+	// A player CastCommand name that reaches the player over the CDP
+	// fallthrough: disconnect tears down the player's command session.
+	"disconnect": TierOwner,
 
 	// --- controller: playback, display, power, read-only status ---
 	//
@@ -138,6 +129,22 @@ var commandTiers = map[string]Tier{
 	string(commands.CMD_RUN_NETWORK_DIAGNOSTICS): TierController,
 	string(commands.CMD_GET_CONTENT_POLICY):      TierController,
 	string(commands.CMD_GET_SERIES_PLAYBACK):     TierController,
+	// Input to the work on screen (Interact). The native input lane hands
+	// each event to the player's input.dispatch for the presented work only,
+	// never to the OS. Anyone on the LAN may already load any page with
+	// displayPlaylist; input adds only user activation and the presented
+	// work's in-progress state (spec §7.1). Keeping input owner-only bought
+	// little protection and kept every non-owner out of interactive works. The
+	// owner's switch (setLanControl) is what closes the LAN on a network the
+	// owner does not trust, for input and playback alike.
+	string(commands.CMD_KEYBOARD_EVENT):             TierController,
+	string(commands.CMD_MOUSE_TAP_EVENT):            TierController,
+	string(commands.CMD_MOUSE_DOUBLE_TAP_EVENT):     TierController,
+	string(commands.CMD_MOUSE_LONG_PRESS_EVENT):     TierController,
+	string(commands.CMD_MOUSE_DRAG_EVENT):           TierController,
+	string(commands.CMD_MOUSE_CLICK_AND_DRAG_EVENT): TierController,
+	string(commands.CMD_ZOOM_GESTURE):               TierController,
+	"cursorUpdate":                                  TierController,
 	// uploadLogs changes nothing on the device; "Send log" must work for a
 	// phone without a grant and for a device nobody owns yet.
 	string(commands.CMD_UPLOAD_LOGS): TierController,

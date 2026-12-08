@@ -18,9 +18,18 @@
 namespace {
 volatile std::sig_atomic_t stopping=0;
 void stop(int){stopping=1;}
-class Client final : public CefClient,public CefLifeSpanHandler {
+class Client final : public CefClient,public CefLifeSpanHandler,public CefContextMenuHandler {
  public:
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override{return this;}
+  CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override{return this;}
+  // Context menus are denied (docs/ARCHITECTURE.md), as in ArtworkClient. A
+  // right button reaches this view from any phone on the device's network
+  // (input is LAN-open, ffos-user control/tiers.go); CEF's default menu would
+  // put Back, Print and View Source over the work, outside the presented work.
+  void OnBeforeContextMenu(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                           CefRefPtr<CefContextMenuParams>, CefRefPtr<CefMenuModel> model) override {
+    model->Clear();
+  }
   // This process owns one artwork. A popup must never take the display or
   // trigger the main window's shutdown path when the host dismisses it.
   bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int, const CefString&,
