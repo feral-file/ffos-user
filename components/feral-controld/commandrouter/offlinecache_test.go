@@ -2142,3 +2142,69 @@ func TestCommandHandler_Download_RefusesRepeatedMemberOnWireBytes(t *testing.T) 
 		})
 	}
 }
+
+// A series edition is a member only through the edition cache, so its record is
+// written before the item is queued, and nothing is queued if that fails.
+func TestCommandHandler_DownloadPlaylistItem_SeriesRecordFailureQueuesNothing(t *testing.T) {
+	ts, mockOfflineCache := setupOfflineCache(t)
+	defer ts.teardown()
+
+	playlistURL := "https://example.com/playlist.json"
+	edition := dp1playlist.PlaylistItem{ID: "edition-1", Source: "https://example.com/edition-1"}
+	playlist := &dp1.Playlist{Playlist: dp1playlist.Playlist{ID: "playlist-1", Items: []dp1playlist.PlaylistItem{{ID: "series-1"}}}}
+	marshaled := []byte(`{"id":"playlist-1"}`)
+	answer := json.RawMessage(`{"items":[]}`)
+
+	ts.mockDP1.EXPECT().FetchPlaylist(ts.ctx, playlistURL).Return(playlist, json.RawMessage(marshaled), nil).Times(1)
+	ts.mockDP1.EXPECT().ResolveSeriesDownloadPlan(ts.ctx, *playlist, gomock.Any(), gomock.Any()).
+		Return(dp1.CastPlan{Segments: []dp1.CastSegment{{Group: &dp1.ResolvedSeriesGroup{
+			Editions: []dp1playlist.PlaylistItem{edition}, Resolved: true, Answer: answer,
+		}}}}, []int{0}).Times(1)
+	mockOfflineCache.EXPECT().CurrentPlaylistClearGeneration("playlist-1").Return(uint64(0)).Times(1)
+	mockOfflineCache.EXPECT().IndexPlaylistForOfflineDisplay(gomock.Any(), playlistURL, uint64(0), map[string]json.RawMessage{"series-1": answer}).
+		Return(errors.New("disk full")).Times(1)
+	mockOfflineCache.EXPECT().DownloadItem(gomock.Any(), gomock.Any()).Times(0)
+
+	result, err := ts.handler.Process(ts.ctx, commands.Command{
+		Type:      commands.CMD_DOWNLOAD_PLAYLIST_ITEM,
+		Arguments: map[string]any{"playlistUrl": playlistURL, "source": edition.Source},
+	})
+
+	require.NoError(t, err)
+	assert.Contains(t, fmt.Sprint(result), "nothing queued")
+}
+
+// A listed item is a member through the playlist body, so a failed record write
+// does not block it, even when the playlist also holds a series.
+func TestCommandHandler_DownloadPlaylistItem_ListedItemBesideSeriesSurvivesRecordFailure(t *testing.T) {
+	ts, mockOfflineCache := setupOfflineCache(t)
+	defer ts.teardown()
+
+	playlistURL := "https://example.com/playlist.json"
+	plain := dp1playlist.PlaylistItem{ID: "plain-1", Source: "https://example.com/plain-1"}
+	edition := dp1playlist.PlaylistItem{ID: "edition-1", Source: "https://example.com/edition-1"}
+	playlist := &dp1.Playlist{Playlist: dp1playlist.Playlist{ID: "playlist-1", Items: []dp1playlist.PlaylistItem{{ID: "series-1"}, plain}}}
+	answer := json.RawMessage(`{"items":[]}`)
+
+	ts.mockDP1.EXPECT().FetchPlaylist(ts.ctx, playlistURL).Return(playlist, json.RawMessage(`{"id":"playlist-1"}`), nil).Times(1)
+	ts.mockDP1.EXPECT().ResolveSeriesDownloadPlan(ts.ctx, *playlist, gomock.Any(), gomock.Any()).
+		Return(dp1.CastPlan{Segments: []dp1.CastSegment{
+			{Group: &dp1.ResolvedSeriesGroup{Editions: []dp1playlist.PlaylistItem{edition}, Resolved: true, Answer: answer}},
+			{Item: &plain},
+		}}, []int{0, 1}).Times(1)
+	mockOfflineCache.EXPECT().CurrentPlaylistClearGeneration("playlist-1").Return(uint64(0)).Times(1)
+	gomock.InOrder(
+		mockOfflineCache.EXPECT().DownloadItem(gomock.Any(), plain).Return(nil),
+		mockOfflineCache.EXPECT().IndexPlaylistForOfflineDisplay(gomock.Any(), playlistURL, uint64(0), map[string]json.RawMessage{"series-1": answer}).
+			Return(errors.New("disk full")),
+	)
+
+	result, err := ts.handler.Process(ts.ctx, commands.Command{
+		Type:      commands.CMD_DOWNLOAD_PLAYLIST_ITEM,
+		Arguments: map[string]any{"playlistUrl": playlistURL, "source": plain.Source},
+	})
+
+	require.NoError(t, err)
+	assert.Contains(t, fmt.Sprint(result), "queued")
+	assert.NotContains(t, fmt.Sprint(result), "nothing queued")
+}

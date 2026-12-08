@@ -25,7 +25,7 @@ func TestSeriesRequestHonorsOperationCancellation(t *testing.T) {
 		return nil, r.Context().Err()
 	})})}
 	done := make(chan error, 1)
-	go func() { _, _, _, err := d.seriesEditions(ctx, "playlist", itemAsSeries()); done <- err }()
+	go func() { _, _, _, _, err := d.seriesEditions(ctx, "playlist", itemAsSeries()); done <- err }()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):

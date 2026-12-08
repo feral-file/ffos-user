@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -157,6 +158,10 @@ var ErrClearedDuringDownload = errors.New("offline cache: a clear for this item 
 // That caller maps this to the same retryable "busy" the queued path
 // already reports via ErrClearedDuringDownload.
 var ErrPlaylistSaveClearedRace = errors.New("offline cache: a clear for this playlist landed while it was being saved, so nothing was persisted")
+
+// ErrPlaylistEditionsNotSaved reports a save that persisted the playlist body
+// but not its edition cache, so no edition of it may be queued.
+var ErrPlaylistEditionsNotSaved = errors.New("offline cache: playlist editions not saved")
 
 // ErrItemInlineNotQueued reports that an item needed no download because
 // its bytes are already inline in the playlist body (a data: URI — see
@@ -2018,7 +2023,30 @@ func (s *service) DownloadPlaylist(ctx context.Context, playlistRaw json.RawMess
 	// enqueue loop below would abort every item anyway, so it is reported
 	// as a clean 0-queued/no-error outcome.
 	saved, err := s.savePlaylistAndURLIndex(key, playlistRaw, sourceURL, plEpoch, editions)
-	if err != nil {
+	var refusedErr error
+	switch {
+	case errors.Is(err, ErrPlaylistEditionsNotSaved):
+		// The body is saved, so what it lists can still be downloaded and
+		// cleared. An edition is a member only through the cache that just
+		// failed, so it is refused.
+		listed := func(item dp1playlist.PlaylistItem) bool {
+			return slices.ContainsFunc(playlist.Items, func(member dp1playlist.PlaylistItem) bool {
+				return member.Source == item.Source || dp1.SameDeviceLocalWork(member.Source, item.Source)
+			})
+		}
+		refused := 0
+		for _, item := range considered {
+			if !listed(item) {
+				refused++
+			}
+		}
+		toQueue = slices.DeleteFunc(toQueue, func(q queuedItem) bool { return !listed(q.item) })
+		if refused > 0 {
+			refusedErr = fmt.Errorf("offline cache: %d series edition(s) not queued: %w", refused, err)
+		} else {
+			s.logger.Warn("offline cache: playlist saved without its edition cache", zap.Error(err))
+		}
+	case err != nil:
 		// Nothing has been enqueued yet at this point — a save failure
 		// here starts no background work at all, matching this error
 		// return exactly.
@@ -2062,7 +2090,7 @@ func (s *service) DownloadPlaylist(ctx context.Context, playlistRaw json.RawMess
 			queued++
 		}
 	}
-	return queued, total, nil
+	return queued, total, refusedErr
 }
 
 // savePlaylistAndURLIndex is the shared save+index step DownloadPlaylist
@@ -2083,9 +2111,11 @@ func (s *service) DownloadPlaylist(ctx context.Context, playlistRaw json.RawMess
 // editions is the edition cache for this body. It is merged over what was
 // cached before, keeping only items the body still lists: a later download
 // that no longer fetches a past day must not forget which sources that day's
-// download cached, or ClearPlaylist could not reach them. Best-effort — the
-// body is already safely saved, and a missing edition cache only means a
-// series plays its representative offline.
+// download cached, or ClearPlaylist could not reach them. The editions are
+// written first. If that fails the body is still saved and the result is
+// saved=true with ErrPlaylistEditionsNotSaved: the body lists no editions, so
+// a caller must not queue them. A failed body save puts the previous editions
+// back, since nothing reclaims an edition file that has no body.
 func (s *service) savePlaylistAndURLIndex(playlistID string, playlistRaw json.RawMessage, sourceURL string, sampledEpoch uint64, editions map[string]json.RawMessage) (bool, error) {
 	s.playlistRecordMu.Lock()
 	defer s.playlistRecordMu.Unlock()
@@ -2093,12 +2123,25 @@ func (s *service) savePlaylistAndURLIndex(playlistID string, playlistRaw json.Ra
 	if s.currentPlaylistEpoch(playlistID) != sampledEpoch {
 		return false, nil
 	}
+	previous, all, listed, editionsErr := s.mergeEditionsLocked(playlistID, playlistRaw, editions)
+	if editionsErr == nil {
+		editionsErr = s.store.SavePlaylistEditions(playlistID, all)
+	}
 	if err := s.store.SavePlaylist(playlistID, playlistRaw); err != nil {
+		if editionsErr == nil {
+			if undo := s.store.SavePlaylistEditions(playlistID, previous); undo != nil {
+				s.logger.Warn("offline cache: failed to restore playlist editions",
+					zap.String("playlist_id", playlistID), zap.Error(undo))
+			}
+		}
 		return false, fmt.Errorf("offline cache: save playlist %s: %w", playlistID, err)
 	}
-	if err := s.store.SavePlaylistEditions(playlistID, s.mergeEditionsLocked(playlistID, playlistRaw, editions)); err != nil {
-		s.logger.Warn("offline cache: failed to save playlist edition cache",
-			zap.String("playlist_id", playlistID), zap.Error(err))
+	if editionsErr == nil && len(listed) != len(all) {
+		// Best-effort: a leftover answer only names captures already made.
+		if err := s.store.SavePlaylistEditions(playlistID, listed); err != nil {
+			s.logger.Warn("offline cache: failed to drop unlisted playlist editions",
+				zap.String("playlist_id", playlistID), zap.Error(err))
+		}
 	}
 	if sourceURL != "" {
 		// Best-effort: the playlist itself is already safely saved above
@@ -2121,6 +2164,9 @@ func (s *service) savePlaylistAndURLIndex(playlistID string, playlistRaw json.Ra
 		s.logger.Info("offline cache: pruned old playlist records past the retention bound",
 			zap.Int("pruned", pruned), zap.Int("keep", MaxPlaylistRecords))
 	}
+	if editionsErr != nil {
+		return true, fmt.Errorf("%w for %s: %w", ErrPlaylistEditionsNotSaved, playlistID, editionsErr)
+	}
 	return true, nil
 }
 
@@ -2132,32 +2178,39 @@ func (s *service) savePlaylistAndURLIndex(playlistID string, playlistRaw json.Ra
 // this index write follows, so a ClearPlaylist racing that sequence is
 // honored rather than undone here — see savePlaylistAndURLIndex and
 // playlistRecordMu's docs.
-// mergeEditionsLocked is the edition cache to store beside playlistRaw: the
-// previously cached answers for items it still lists, overlaid with fresh.
-// Caller holds playlistRecordMu.
-func (s *service) mergeEditionsLocked(playlistID string, playlistRaw json.RawMessage, fresh map[string]json.RawMessage) map[string]json.RawMessage {
-	previous, err := s.store.LoadPlaylistEditions(playlistID)
-	if err != nil {
-		if !errors.Is(err, ErrPlaylistNotFound) {
-			s.logger.Warn("offline cache: failed to load playlist edition cache",
-				zap.String("playlist_id", playlistID), zap.Error(err))
-		}
-		return fresh
+// mergeEditionsLocked overlays fresh on the previously cached answers: all
+// keeps every one of them, listed only those for items playlistRaw still lists.
+// previous is what was cached, nil when there was nothing readable.
+// An unreadable previous file fails a save that brings editions: it may name
+// captures. A save that brings none drops it instead, or one bad file would
+// refuse every later download of the playlist. Caller holds playlistRecordMu.
+func (s *service) mergeEditionsLocked(playlistID string, playlistRaw json.RawMessage, fresh map[string]json.RawMessage) (previous, all, listed map[string]json.RawMessage, err error) {
+	previous, err = s.store.LoadPlaylistEditions(playlistID)
+	switch {
+	case errors.Is(err, ErrPlaylistNotFound):
+		return nil, fresh, fresh, nil
+	case err != nil && len(fresh) == 0:
+		s.logger.Warn("offline cache: replacing an unreadable playlist edition cache",
+			zap.String("playlist_id", playlistID), zap.Error(err))
+		return nil, nil, nil, nil
+	case err != nil:
+		return nil, nil, nil, err
 	}
 	var playlist dp1.Playlist
 	if err := s.json.Unmarshal(playlistRaw, &playlist); err != nil {
-		return fresh
+		return nil, nil, nil, err
 	}
-	merged := make(map[string]json.RawMessage, len(previous)+len(fresh))
+	all = make(map[string]json.RawMessage, len(previous)+len(fresh))
+	listed = make(map[string]json.RawMessage, len(previous)+len(fresh))
+	maps.Copy(all, previous)
 	for _, item := range playlist.Items {
 		if answer, ok := previous[item.ID]; ok {
-			merged[item.ID] = answer
+			listed[item.ID] = answer
 		}
 	}
-	for id, answer := range fresh {
-		merged[id] = answer
-	}
-	return merged
+	maps.Copy(all, fresh)
+	maps.Copy(listed, fresh)
+	return previous, all, listed, nil
 }
 
 func (s *service) CachedSeriesEditions(playlistID, itemID string) (json.RawMessage, error) {

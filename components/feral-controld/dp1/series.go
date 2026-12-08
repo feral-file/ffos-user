@@ -299,7 +299,7 @@ func (d *dp1) expandSeriesEditions(ctx context.Context, playlist Playlist, maxIt
 
 		default:
 			attempts++
-			if editions, _, _, err := d.seriesEditions(ctx, playlist.ID, item); err == nil && len(editions) > 0 {
+			if editions, _, _, _, err := d.seriesEditions(ctx, playlist.ID, item); err == nil && len(editions) > 0 {
 				d.logger.Info("expanded a series into its editions",
 					zap.String("playlist_id", playlist.ID),
 					zap.String("item_slug", item.Slug),
@@ -511,10 +511,10 @@ func inheritInstanceFields(item dp1playlist.PlaylistItem, editions []dp1playlist
 //
 // The catalog's raw answer is returned too: it is what the offline edition
 // cache stores, and what that cache hands back here when the catalog cannot
-// be asked.
-func (d *dp1) seriesEditions(ctx context.Context, playlistID string, item dp1playlist.PlaylistItem) ([]dp1playlist.PlaylistItem, SeriesArtworkModel, json.RawMessage, error) {
+// be asked. fromCache says the answer came from that cache.
+func (d *dp1) seriesEditions(ctx context.Context, playlistID string, item dp1playlist.PlaylistItem) (_ []dp1playlist.PlaylistItem, _ SeriesArtworkModel, _ json.RawMessage, fromCache bool, _ error) {
 	if playlistID == "" || item.ID == "" {
-		return nil, "", nil, fmt.Errorf("series item has no playlist id and item id to resolve editions by")
+		return nil, "", nil, false, fmt.Errorf("series item has no playlist id and item id to resolve editions by")
 	}
 
 	body, err := d.fetchSeriesEditions(ctx, playlistID, item.ID)
@@ -530,12 +530,12 @@ func (d *dp1) seriesEditions(ctx context.Context, playlistID string, item dp1pla
 				d.logger.Info("series editions read from the offline cache",
 					zap.String("playlist_id", playlistID), zap.String("item_slug", item.Slug),
 					zap.NamedError("catalog_error", err))
-				body, err = cached, nil
+				body, err, fromCache = cached, nil, true
 			}
 		}
 	}
 	if err != nil {
-		return nil, "", nil, err
+		return nil, "", nil, false, err
 	}
 
 	// The catalog has already merged each edition with its series item, so
@@ -556,7 +556,7 @@ func (d *dp1) seriesEditions(ctx context.Context, playlistID string, item dp1pla
 			zap.Int("editions", len(editions)),
 			zap.Int("total", answer.Total))
 	}
-	return editions, answer.Series.ArtworkModel, body, nil
+	return editions, answer.Series.ArtworkModel, body, fromCache, nil
 }
 
 // fetchSeriesEditions is the catalog round trip behind seriesEditions.

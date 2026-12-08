@@ -33,6 +33,7 @@ type serviceTestSetup struct {
 	mockCapturer      *mocks.MockOfflineCacheCapturer
 	mockMediaCapturer *mocks.MockOfflineCacheMediaCapturer
 	service           offlinecache.Service
+	dir               string // the fsStore's root
 }
 
 // setupService wires a Service against a real fsStore (so item/blob/GC
@@ -42,7 +43,7 @@ type serviceTestSetup struct {
 func setupService(t *testing.T, maxDiskBytes int64, observer offlinecache.ProgressObserver) *serviceTestSetup {
 	t.Helper()
 	ctrl := gomock.NewController(t)
-	store, _ := newTestStore(t)
+	store, dir := newTestStore(t)
 	mockClassifier := mocks.NewMockOfflineCacheClassifier(ctrl)
 	mockCapturer := mocks.NewMockOfflineCacheCapturer(ctrl)
 	mockMediaCapturer := mocks.NewMockOfflineCacheMediaCapturer(ctrl)
@@ -59,7 +60,7 @@ func setupService(t *testing.T, maxDiskBytes int64, observer offlinecache.Progre
 
 	return &serviceTestSetup{
 		t: t, ctrl: ctrl, store: store, mockClassifier: mockClassifier, mockCapturer: mockCapturer,
-		mockMediaCapturer: mockMediaCapturer, service: svc,
+		mockMediaCapturer: mockMediaCapturer, service: svc, dir: dir,
 	}
 }
 
@@ -845,6 +846,8 @@ func TestService_DownloadPlaylist_SavePlaylistFailureStartsNoWork(t *testing.T) 
 	require.NoError(t, err)
 
 	mockClassifier.EXPECT().Classify(gomock.Any(), "https://example.com/a.html").Return(offlinecache.ClassSoftware, nil).Times(1)
+	mockStore.EXPECT().LoadPlaylistEditions("playlist-1").Return(nil, offlinecache.ErrPlaylistNotFound).Times(1)
+	mockStore.EXPECT().SavePlaylistEditions("playlist-1", gomock.Nil()).Return(nil).Times(2) // written, then put back
 	mockStore.EXPECT().SavePlaylist("playlist-1", json.RawMessage(raw)).Return(assertError("disk full")).Times(1)
 	// Deliberately no SavePlaylistSeriesSegments, SavePlaylistURLIndex, or
 	// Capture expectation: a SavePlaylist failure must short-circuit

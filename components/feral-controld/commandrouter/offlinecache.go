@@ -153,6 +153,20 @@ func (h *handler) handleDownloadPlaylistItem(ctx context.Context, args map[strin
 	// nothing was queued. It must still fall through to the index step
 	// below — indexing is what persists that body, so it matters MORE for
 	// an inline item than for a downloaded one, not less.
+	// An item the playlist body does not list is a series edition, a member
+	// only through the edition cache: its record is required, and written
+	// before anything is queued. A listed item is found through the body.
+	_, listed := findPlaylistItemBySource(playlist, source)
+	recorded := !listed
+	if recorded {
+		if err := h.indexResolvedPlaylistForOfflineDisplay(resolved, sourceURL, clearGen); err != nil {
+			if errors.Is(err, offlinecache.ErrPlaylistSaveClearedRace) {
+				return errorResponse("busy", err.Error(), true), nil
+			}
+			return errorResponse("internal", "edition not recorded, nothing queued: "+err.Error(), true), nil
+		}
+	}
+
 	status := "queued"
 	inline := false
 	if err := h.offlineCache.DownloadItem(ctx, item); err != nil {
@@ -165,8 +179,12 @@ func (h *handler) handleDownloadPlaylistItem(ctx context.Context, args map[strin
 		inline = true
 	}
 
-	// Best-effort, and deliberately after the queue above already
-	// succeeded: persist the resolved playlist, and — when the request
+	if recorded {
+		return map[string]any{"ok": true, "status": status, "source": source}, nil
+	}
+
+	// For a listed item the order is the reverse. Best-effort, and deliberately
+	// after the queue above already succeeded: persist the resolved playlist, and — when the request
 	// carried a playlistUrl — index it by that URL for the SAME
 	// displayPlaylist-by-URL offline fallback DownloadPlaylist's
 	// sourceURL already provides; see
@@ -185,7 +203,9 @@ func (h *handler) handleDownloadPlaylistItem(ctx context.Context, args map[strin
 	// bytes exist solely inside this playlist body — so reporting
 	// ok:true after the save failed would tell a client the item is
 	// cached offline when in fact nothing was written anywhere.
-	if err := h.indexResolvedPlaylistForOfflineDisplay(resolved, sourceURL, clearGen); err != nil && inline {
+	// A failed edition cache alone still saved the body, so an inline item is kept.
+	if err := h.indexResolvedPlaylistForOfflineDisplay(resolved, sourceURL, clearGen); err != nil && inline &&
+		!errors.Is(err, offlinecache.ErrPlaylistEditionsNotSaved) {
 		// ErrPlaylistSaveClearedRace is a skipped write, not a broken
 		// one: a ClearPlaylist landed inside the sample->save window and
 		// won. Reported as retryable "busy" to match how the QUEUED path

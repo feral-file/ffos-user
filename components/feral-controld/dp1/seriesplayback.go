@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"strings"
 
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 	"go.uber.org/zap"
@@ -250,6 +251,9 @@ type ResolvedSeriesGroup struct {
 	// Answer is the catalog's raw editions answer behind this group, nil when
 	// there is none. The offline-cache download stores it as it is.
 	Answer json.RawMessage
+	// fromCache marks editions read from the offline edition cache because
+	// the catalog could not be asked.
+	fromCache bool
 }
 
 // CastSegment is one position in a playlist as resolveSeriesCastPlan walked
@@ -625,8 +629,38 @@ func (d *dp1) resolveSeriesCastPlan(ctx context.Context, playlist Playlist, rawP
 		maxItems = 0
 	}
 	plan := d.expandPlan(ctx, playlist, rawPlaylist, order, deviceMode)
+	d.keepReplayable(plan)
 	plan.maxItems = maxItems
 	return plan
+}
+
+// keepReplayable limits a display plan's cache-read series to what this device
+// holds: the captured editions, or the series item alone when it is the only
+// capture. Otherwise full or random would replace a downloaded work with
+// editions that were never fetched. A series with nothing captured keeps the
+// whole answer — the catalog can be down while the artwork origins are not.
+// The download plan is not narrowed: it is what fetches the missing ones.
+func (d *dp1) keepReplayable(plan CastPlan) {
+	for i, seg := range plan.Segments {
+		group := seg.Group
+		if group == nil || !group.fromCache {
+			continue
+		}
+		var held []dp1playlist.PlaylistItem
+		for _, edition := range group.Editions {
+			// An inline edition carries its own bytes: never captured, so the
+			// store reports it absent, yet it always plays.
+			if strings.HasPrefix(strings.ToLower(edition.Source), "data:") || d.editions.HasReplayableItem(edition.Source) {
+				held = append(held, edition)
+			}
+		}
+		switch {
+		case len(held) > 0:
+			group.Editions = held
+		case d.editions.HasReplayableItem(mapDeviceLocalSources([]dp1playlist.PlaylistItem{group.Representative})[0].Source):
+			plan.Segments[i] = CastSegment{Group: unresolvedSeriesGroup(group.Representative, group.DocumentMode)}
+		}
+	}
 }
 
 // ResolveSeriesDownloadPlan: see the DP1 interface.
@@ -684,7 +718,7 @@ func (d *dp1) expandPlan(ctx context.Context, playlist Playlist, rawPlaylist jso
 			continue
 		}
 		attempts++
-		editions, artworkModel, answer, err := d.seriesEditions(ctx, playlist.ID, item)
+		editions, artworkModel, answer, fromCache, err := d.seriesEditions(ctx, playlist.ID, item)
 		if err != nil || len(editions) == 0 {
 			if err != nil {
 				d.logger.Warn("series item kept unexpanded; its representative still plays",
@@ -701,7 +735,7 @@ func (d *dp1) expandPlan(ctx context.Context, playlist Playlist, rawPlaylist jso
 		// sees one spelling: Narrow, the refresher's narrowStable (which
 		// re-narrows the plan itself), and random-pick matching by source.
 		inherited := mapDeviceLocalSources(inheritInstanceFields(item, editions))
-		group := &ResolvedSeriesGroup{Representative: item, Editions: inherited, Resolved: true, ArtworkModel: artworkModel, DocumentMode: documentModes[i], Answer: answer}
+		group := &ResolvedSeriesGroup{Representative: item, Editions: inherited, Resolved: true, ArtworkModel: artworkModel, DocumentMode: documentModes[i], Answer: answer, fromCache: fromCache}
 		if key, ok := seriesGroupKey(item); ok {
 			group.Key = key
 		}

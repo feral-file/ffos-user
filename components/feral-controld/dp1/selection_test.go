@@ -107,6 +107,23 @@ func (s editionStore) CachedSeriesEditions(_, itemID string) (encjson.RawMessage
 	return nil, errors.New("not cached")
 }
 
+func (editionStore) HasReplayableItem(...string) bool { return false }
+
+// heldStore is an editionStore with some sources captured on disk.
+type heldStore struct {
+	editionStore
+	held map[string]bool
+}
+
+func (s heldStore) HasReplayableItem(sources ...string) bool {
+	for _, source := range sources {
+		if s.held[source] {
+			return true
+		}
+	}
+	return false
+}
+
 // Offline, the same resolver over the cached answer yields the same items as
 // online, even once the walk's deadline has passed.
 func TestResolveSeries_OfflineMatchesOnline(t *testing.T) {
@@ -148,4 +165,72 @@ func TestResolveSeriesDownloadPlan_OrdersByDate(t *testing.T) {
 	assert.Equal(t, []int{2, 1}, order)
 	assert.NotEmpty(t, plan.Segments[1].Group.Answer, "the answer is what the edition cache stores")
 	assert.Nil(t, plan.Segments[0].Group, "a past day is not fetched")
+}
+
+// Read from the cache, a series never trades a captured work for editions that
+// were not downloaded; with nothing captured it keeps the whole answer.
+func TestResolveSeries_OfflineKeepsToWhatWasDownloaded(t *testing.T) {
+	const representative = "https://example.com/today/representative.mp4"
+	body := editionsBodyWithModel(2, dp1.SeriesArtworkModelMultiUnique, editionItem("a"), editionItem("b"))
+	a, b := editionItem("a").Source, editionItem("b").Source
+	random := dp1.SeriesPlaybackRandom
+
+	for name, tc := range map[string]struct {
+		held []string
+		mode *dp1.SeriesPlaybackMode
+		want []string
+	}{
+		"representative only":         {held: []string{representative}, want: []string{representative}},
+		"representative only, random": {held: []string{representative}, mode: &random, want: []string{representative}},
+		"some editions":               {held: []string{representative, b}, want: []string{b}},
+		"some editions, random":       {held: []string{representative, b}, mode: &random, want: []string{b}},
+		"nothing captured":            {want: []string{a, b}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ts := setup(t)
+			defer ts.teardown()
+			realCodecs(ts)
+			pinDay(ts, "2026-12-07T10:00:00Z")
+			held := map[string]bool{}
+			for _, source := range tc.held {
+				held[source] = true
+			}
+			dp1.SetEditionStore(ts.client, heldStore{editionStore{uid("today"): encjson.RawMessage(body)}, held})
+			ts.mockHTTP.EXPECT().GetContext(gomock.Any(), gomock.Any()).Return(nil, errors.New("offline")).Times(1)
+
+			plan := ts.client.ResolveSeriesCastPlan(ts.ctx, dailyPlaylist(), nil, tc.mode, dp1.CAST_PLAYLIST_ITEMS_LIMIT)
+
+			var got []string
+			for i, seg := range plan.Segments {
+				if !seg.Deferred {
+					for _, item := range (dp1.CastPlan{Segments: plan.Segments[i : i+1]}).Narrow(tc.mode) {
+						got = append(got, item.Source)
+					}
+				}
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// An inline edition needs no capture, so it stays beside the captured ones.
+func TestResolveSeries_OfflineKeepsInlineEditions(t *testing.T) {
+	inline := editionItem("inline")
+	inline.Source = "data:text/html,hi"
+	captured := editionItem("a")
+	body := editionsBodyWithModel(3, dp1.SeriesArtworkModelMultiUnique, inline, captured, editionItem("b"))
+	ts := setup(t)
+	defer ts.teardown()
+	realCodecs(ts)
+	pinDay(ts, "2026-12-07T10:00:00Z")
+	dp1.SetEditionStore(ts.client, heldStore{editionStore{uid("today"): encjson.RawMessage(body)}, map[string]bool{captured.Source: true}})
+	ts.mockHTTP.EXPECT().GetContext(gomock.Any(), gomock.Any()).Return(nil, errors.New("offline")).Times(1)
+
+	plan := ts.client.ResolveSeriesCastPlan(ts.ctx, dailyPlaylist(), nil, nil, dp1.CAST_PLAYLIST_ITEMS_LIMIT)
+
+	var got []string
+	for _, item := range plan.Segments[2].Group.Editions {
+		got = append(got, item.Source)
+	}
+	assert.Equal(t, []string{inline.Source, captured.Source}, got)
 }

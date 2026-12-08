@@ -1058,7 +1058,7 @@ offline-artworks/
   playlists/editions/<playlistId>.json    # the art catalog's editions answer per series item id
 ```
 
-The cache stores raw data, not resolved results (feral-file/ffos-user#558): the published playlist and, separately, the edition answers. Offline playback runs the same resolver a live display does over the two (`docs/api-design.md`, "DP-1 `seriesRegistry` expansion"). A later save of the same playlist merges its edition answers over the cached ones, keeping those for items the body still lists, because `ClearPlaylist` finds a series' cached captures through them; `DeletePlaylist` removes the file. The `series-segments` sidecars earlier builds wrote are removed at service start.
+The cache stores raw data, not resolved results (feral-file/ffos-user#558): the published playlist and, separately, the edition answers. Offline playback runs the same resolver a live display does over the two (`docs/api-design.md`, "DP-1 `seriesRegistry` expansion"). A later save of the same playlist merges its edition answers over the cached ones, keeping those for items the body still lists, because `ClearPlaylist` finds a series' cached captures through them; `DeletePlaylist` removes the file. The edition write is required for editions, because the playlist body names none: if it fails the body is still saved and the items it lists are queued, while the editions are not queued and the download reports the error. An unreadable edition file fails a save that brings editions; a save that brings none replaces it. A display that reads a series from this cache keeps to the editions captured on disk, or to the series item alone when that is the only capture; with neither it keeps the whole answer. The `series-segments` sidecars earlier builds wrote are removed at service start.
 
 **An item's cache identity is its `source` URL, never its DP-1 `id`**
 (`SourceKey` in `types.go`: `hex(sha256(source))` over the exact byte
@@ -1282,15 +1282,16 @@ There is deliberately **no** top-level manifest, no separate
   itself run `DownloadPlaylist`'s classification loop — but a device that
   only ever calls `downloadPlaylistItem` for a given `playlistUrl` still
   needs `displayPlaylist` by that same URL to work offline later.
-  `commandrouter.handleDownloadPlaylistItem` closes this gap with a
-  best-effort call to `Service.IndexPlaylistForOfflineDisplay` (marshal
+  `commandrouter.handleDownloadPlaylistItem` closes this gap with a call to `Service.IndexPlaylistForOfflineDisplay` (marshal
   the already-resolved `*dp1.Playlist` back to JSON, then call the same
   `savePlaylistAndURLIndex` helper `DownloadPlaylist` uses) right after
   `DownloadItem` succeeds. This is deliberately best-effort and does not
   affect the RPC's own success/failure: the requested item is genuinely
   queued either way, and only the separate by-URL fallback record would
   be missing if indexing fails — a failure there is logged, not
-  propagated to the caller.
+  propagated to the caller. A series edition the playlist body does not
+  list is the exception: the record and its editions are written before
+  `DownloadItem`, and a failure there fails the request with nothing queued.
 - `downloadPlaylistItem` with `displayed` (feral-file/feral-file#3633) is
   for a controller that names an on-screen item by position because it never
   held the document. `commandrouter/offlinecache_displayed.go` handles it and

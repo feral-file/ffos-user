@@ -46,6 +46,10 @@ func DueItems(items []dp1playlist.PlaylistItem, now time.Time, loc *time.Locatio
 // an offline resolve decodes the same bytes an online one did.
 type EditionStore interface {
 	CachedSeriesEditions(playlistID, itemID string) (json.RawMessage, error)
+	// HasReplayableItem reports whether any of sources has a capture on disk.
+	// An answer lists every edition of a series; a download holds only what
+	// fit under its ceiling (keepReplayable).
+	HasReplayableItem(sources ...string) bool
 }
 
 // SetEditionStore wires the offline edition cache. Set once before the first
