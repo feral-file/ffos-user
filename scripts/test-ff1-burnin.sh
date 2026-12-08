@@ -53,6 +53,14 @@ size=$(du -sb "$page_dir" | cut -f1)
 [ "$size" -le "$budget" ] || fail "burnin/ is $size bytes, over the 12 MB budget"
 [ -s "$display_page" ] || fail "the display-check page the slides segment shows is missing"
 
+# The panel is put at its shipping settings before the screen starts, so the
+# measured fields (items 1-6, before the hardware test in the menu) are read
+# at them (PR #565 review F2).
+ship_line=$(grep -n 'unit-checks.sh" ship ' "$burnin" | cut -d: -f1 | head -n 1)
+screen_line=$(grep -n '^screen_loop &' "$burnin" | cut -d: -f1 | head -n 1)
+[ -n "$ship_line" ] && [ -n "$screen_line" ] && [ "$ship_line" -lt "$screen_line" ] || \
+  fail "ff1-burnin.sh must run unit-checks.sh ship before the screen starts"
+
 # A segment's frame counts as its own only with the query too: the
 # display-check page is served with more than one ?set=.
 grep -Fq 'doc.location.pathname + doc.location.search === srcFor(seg)' "$page_dir/index.html" || \

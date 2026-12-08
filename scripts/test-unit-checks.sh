@@ -64,12 +64,27 @@ case "$*" in
       no-display | no-read) echo "Display not found"; exit 1 ;;
     esac
     echo "VCP 10 C $(cat "$state") 100" ;;
+  # The other picture settings: a batch 2 board answers for all five; a panel
+  # that lacks one says so and exits 1.
+  "getvcp 12 --brief") echo "VCP 12 C $(cat "$FF_TEST_DIR/contrast" 2>/dev/null || echo 50) 100" ;;
+  "getvcp 62 --brief") echo "VCP 62 C $(cat "$FF_TEST_DIR/panel-volume" 2>/dev/null || echo 100) 100" ;;
+  "getvcp 8D --brief") echo "VCP 8D SNC x0$(cat "$FF_TEST_DIR/mute" 2>/dev/null || echo 2)" ;;
+  "getvcp 14 --brief") echo "VCP 14 SNC x05" ;;
+  "getvcp 16 --brief") echo "VCP 16 C 48 100" ;;
+  "getvcp 18 --brief") echo "VCP 18 C 50 100" ;;
+  "getvcp 1A --brief")
+    if [ "$FF_TEST_DDC_GAINS" = partial ]; then echo "VCP 1A ERR"; exit 1; fi
+    echo "VCP 1A C 44 100" ;;
   "--noverify setvcp --sleep-multiplier 1.5 10 "*)
     case "$FF_TEST_DDC" in
       stuck) ;;
-      no-return) [ "${!#}" = 40 ] || echo "${!#}" > "$state" ;; # takes a level, not the way back
+      no-return) [ "${!#}" = 95 ] || echo "${!#}" > "$state" ;; # takes a test level, not the shipping one
       *) echo "${!#}" > "$state" ;;
     esac ;;
+  # FF_TEST_DDC_DEFAULTS=stuck: the board answers for these and does not take them.
+  "--noverify setvcp --sleep-multiplier 1.5 12 "*) [ "$FF_TEST_DDC_DEFAULTS" = stuck ] || echo "${!#}" > "$FF_TEST_DIR/contrast" ;;
+  "--noverify setvcp --sleep-multiplier 1.5 62 "*) [ "$FF_TEST_DDC_DEFAULTS" = stuck ] || echo "${!#}" > "$FF_TEST_DIR/panel-volume" ;;
+  "--noverify setvcp --sleep-multiplier 1.5 8D "*) [ "$FF_TEST_DDC_DEFAULTS" = stuck ] || echo "${!#}" > "$FF_TEST_DIR/mute" ;;
   "detect --brief")
     if [ "$FF_TEST_DDC" = no-display ]; then
       printf 'Invalid display\n   I2C bus:  /dev/i2c-3\n'
@@ -89,31 +104,77 @@ ddcutil_stub
 echo 40 > "$tmp_dir/brightness"
 out=$(FF_TEST_DDC=follow check brightness) || fail "a panel that follows did not pass:
 $out"
-expect "brightness pass" '^== Brightness +PASS .*set:read 25:25 75:75, back at 40 \(max 100\)' "$out"
-[ "$(cat "$tmp_dir/brightness")" = 40 ] || fail "brightness was not put back"
+expect "brightness pass" '^== Brightness +PASS .*set:read 25:25 75:75, left at 95 \(max 100, found at 40\)' "$out"
+[ "$(cat "$tmp_dir/brightness")" = 95 ] || fail "the panel was not left at its shipping level"
+# The panel's other picture settings are read for the record and never set.
+expect "panel settings on the brightness line" 'left at 95 \(max 100, found at 40\); contrast 50/100, color preset x05, gain R 48/100 G 50/100 B 44/100, panel volume 100/100, mute x02$' "$out"
+grep -Eq 'setvcp .* (12|62|8D) ' "$tmp_dir/ddcutil.log" && fail "a setting already at its shipping value was set again"
+grep -Eq 'setvcp .* (14|16|18|1A) ' "$tmp_dir/ddcutil.log" && fail "the color preset or a gain was set"
+# A board that holds other values is put at the shipping ones.
+echo 40 > "$tmp_dir/contrast"; echo 30 > "$tmp_dir/panel-volume"; echo 1 > "$tmp_dir/mute"
+out=$(FF_TEST_DDC=follow check brightness) || fail "a panel that takes its shipping settings did not pass:
+$out"
+expect "shipping settings on the line" 'contrast 50/100, .*panel volume 100/100, mute x02$' "$out"
+[ "$(cat "$tmp_dir/contrast") $(cat "$tmp_dir/panel-volume") $(cat "$tmp_dir/mute")" = "50 100 2" ] || fail "the shipping settings were not set"
+echo 40 > "$tmp_dir/contrast"; echo 1 > "$tmp_dir/mute"
+out=$(FF_TEST_DDC=follow FF_TEST_DDC_DEFAULTS=stuck check brightness) && fail "a panel that would not take a shipping setting passed"
+expect "a shipping setting not taken" '^== Brightness +FAIL +the panel would not take a shipping setting: contrast 50 \(reads 40/100\), mute off \(reads x01\); brightness left at 95' "$out"
+rm -f "$tmp_dir/contrast" "$tmp_dir/panel-volume" "$tmp_dir/mute"
+out=$(FF_TEST_DDC=follow FF_TEST_DDC_GAINS=partial check brightness) || fail "a panel that lacks a gain code did not pass:
+$out"
+expect "a setting the panel does not answer for" 'gain R 48/100 G 50/100 B \?, panel volume 100/100, mute x02$' "$out"
 
+echo 95 > "$tmp_dir/brightness"
 out=$(FF_TEST_DDC=stuck check brightness) && fail "a panel that does not follow passed"
-expect "brightness fail" '^== Brightness +FAIL .*does not follow.*set:read 25:40 75:40, back at 40' "$out"
+expect "brightness fail" '^== Brightness +FAIL .*does not follow.*set:read 25:95 75:95, left at 95' "$out"
 
-# A panel that will not go back is asked again, and once more on the way out.
+# A panel that will not take its shipping level is asked again, and once more
+# on the way out.
 echo 40 > "$tmp_dir/brightness"; : > "$tmp_dir/ddcutil.log"
 out=$(FF_TEST_DDC=no-return check brightness) && fail "a panel left at a test level passed"
-expect "brightness not restored" '^== Brightness +FAIL +the panel was at 40 and would not go back: it now reads 75' "$out"
-[ "$(grep -c 'setvcp .* 40$' "$tmp_dir/ddcutil.log")" = 6 ] || \
-  fail "a panel that did not go back was not asked again: $(grep -c 'setvcp .* 40$' "$tmp_dir/ddcutil.log") tries"
-# The next run still knows where the panel belongs: it starts from the level
-# owed, not from the one it finds, and passes only once the panel is back there.
+expect "brightness not at the shipping level" '^== Brightness +FAIL +the panel would not take its shipping level 95: it now reads 75' "$out"
+[ "$(grep -c 'setvcp .* 95$' "$tmp_dir/ddcutil.log")" = 6 ] || \
+  fail "a panel that did not take its shipping level was not asked again: $(grep -c 'setvcp .* 95$' "$tmp_dir/ddcutil.log") tries"
+# The next run needs no memory of that one: it ends at the same level.
 out=$(FF_TEST_DDC=follow check brightness) || fail "a panel that recovered did not pass:
 $out"
-expect "brightness owed from the run before" '^== Brightness +PASS .*back at 40 \(max 100\)' "$out"
-[ "$(cat "$tmp_dir/brightness")" = 40 ] || fail "the level owed from the run before was not put back"
-[ ! -e "$tmp_dir/unit-checks.brightness" ] || fail "the level owed was kept after the panel went back"
+expect "brightness after a run that failed" '^== Brightness +PASS .*left at 95 \(max 100, found at 75\)' "$out"
+[ "$(cat "$tmp_dir/brightness")" = 95 ] || fail "the panel was not left at its shipping level after a failed run"
 
 out=$(FF_TEST_DDC=no-display check brightness) && fail "no DDC/CI display passed"
 expect "no DDC/CI display" '^== Brightness +NO-DDC +no DDC/CI display found' "$out"
 
 out=$(FF_TEST_DDC=no-read check brightness) && fail "an unreadable VCP 10 passed"
 expect "unreadable brightness" '^== Brightness +FAIL +a DDC/CI display answers but' "$out"
+
+# --- ship: the shipping settings before anything is measured (ff1-burnin.sh
+# runs it before the page opens; item 7 above stays the verdict).
+echo 40 > "$tmp_dir/brightness"; echo 40 > "$tmp_dir/contrast"; echo 30 > "$tmp_dir/panel-volume"; echo 1 > "$tmp_dir/mute"
+: > "$tmp_dir/ddcutil.log"
+out=$(FF_TEST_DDC=follow check ship) || fail "a panel that takes its shipping settings did not ship:
+$out"
+expect "ship line" '^ship: brightness 95 of 95 \(max 100, found at 40, contrast found at 40/100\); contrast 50/100, color preset x05, gain R 48/100 G 50/100 B 44/100, panel volume 100/100, mute x02$' "$out"
+[ "$(cat "$tmp_dir/brightness") $(cat "$tmp_dir/contrast") $(cat "$tmp_dir/panel-volume") $(cat "$tmp_dir/mute")" = "95 50 100 2" ] || \
+  fail "ship did not leave the panel at its shipping settings"
+grep -Eq 'setvcp .* (14|16|18|1A) ' "$tmp_dir/ddcutil.log" && fail "ship set the color preset or a gain"
+# Already there: nothing is written.
+: > "$tmp_dir/ddcutil.log"
+out=$(FF_TEST_DDC=follow check ship) || fail "a panel already at its shipping settings did not ship:
+$out"
+grep -q setvcp "$tmp_dir/ddcutil.log" && fail "ship wrote to a panel already at its shipping settings"
+# A setting the board will not take, or a brightness it will not take: 1.
+echo 40 > "$tmp_dir/contrast"
+out=$(FF_TEST_DDC=follow FF_TEST_DDC_DEFAULTS=stuck check ship) && fail "ship passed a contrast the board did not take"
+expect "ship, a setting not taken" '; not taken: contrast 50 \(reads 40/100\)$' "$out"
+echo 40 > "$tmp_dir/brightness"
+out=$(FF_TEST_DDC=no-return check ship) && fail "ship passed a brightness the panel did not take"
+expect "ship, brightness not taken" '^ship: brightness 40 of 95 \(max 100, found at 40, contrast found at ' "$out"
+# No DDC/CI: 3, and the panel is measured as it is.
+rc=0; out=$(FF_TEST_DDC=no-display check ship) || rc=$?
+[ "$rc" = 3 ] || fail "ship without DDC/CI returned $rc, not 3"
+expect "ship without DDC/CI" '^ship: no DDC/CI brightness' "$out"
+rm -f "$tmp_dir/contrast" "$tmp_dir/panel-volume" "$tmp_dir/mute"
+echo 95 > "$tmp_dir/brightness" # where item 7 left it, for the record case below
 
 # The speaker cases below are the tones alone; the music cases name a clip.
 export FF_SPEAKER_MUSIC="$tmp_dir/no-music.ogg"
@@ -393,8 +454,11 @@ saved=$(sed -n 's/^saved //p' <<<"$out")
 [ -f "$saved" ] || fail "record saved nothing:
 $out"
 jq -e '.label == "r1" and .serial == "B2-0007" and (.hostname | length > 0) and (.recorded_at | length > 0)
-  and .checks.brightness.status == "PASS" and .checks.brightness.original == 40
-  and .checks.brightness.steps == [{set: 25, read: 25}, {set: 75, read: 75}] and .checks.brightness.restored == 40
+  and .checks.brightness.status == "PASS" and .checks.brightness.original == 95 and .checks.brightness.shipping == 95
+  and .checks.brightness.steps == [{set: 25, read: 25}, {set: 75, read: 75}] and .checks.brightness.restored == 95
+  and .checks.brightness.settings == {contrast: {value: 50, max: 100}, color_preset: "x05",
+      gain: {red: {value: 48, max: 100}, green: {value: 50, max: 100}, blue: {value: 44, max: 100}},
+      panel_volume: {value: 100, max: 100}, mute: "x02"}
   and .checks.speakers.status == "PLAYED" and .checks.speakers.sink == "alsa_output.hdmi-stereo"
   and .checks.bluetooth.status == "READ" and .checks.bluetooth.count == 2 and .checks.bluetooth.strongest_dbm == -48
   and .checks.bluetooth.devices[0] == {address: "AA:00:00:00:00:02", rssi_dbm: -48, name: "phone"}' "$saved" >/dev/null || \
