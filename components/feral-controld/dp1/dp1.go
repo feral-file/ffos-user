@@ -351,6 +351,8 @@ type dp1 struct {
 	now      func() time.Time
 	location func() *time.Location
 	editions EditionStore
+	// hostLimits reads the player's playlist caps, nil until wired.
+	hostLimits HostLimits
 	// debug mirrors controld --debug: relaxes dp1-go dynamicQuery endpoint policy (http:// and non-public hosts).
 	debug bool
 	// verify gates signature verification of fetched documents (see

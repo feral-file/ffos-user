@@ -278,6 +278,8 @@ type CastSegment struct {
 type CastPlan struct {
 	Segments []CastSegment
 	maxItems int
+	// host bounds the whole list, deferred items included (hostbudget.go).
+	host *hostBudget
 }
 
 // WithCap returns the plan bounded to maxItems due items. resolveSeriesCastPlan
@@ -370,13 +372,15 @@ func (p CastPlan) Quota(device *SeriesPlaybackMode) []int {
 	return p.allot(counts)
 }
 
-// allot applies the cast item cap to counts[i], the size of Segments[i]. Only
-// due segments count against it; a deferred one is always kept, so a later day
-// is never lost to an earlier day's size. The scheduled release takes the cap
+// allot applies the cast item cap and then the host's caps (fitHost) to
+// counts[i], the size of Segments[i]. Only due segments count against the item
+// cap; a deferred one is left out only when the host cannot hold the list, so a
+// later day is never lost to an earlier day's size. The scheduled release takes the cap
 // before the items without displayAt: if they could spend it all first, the
 // release would leave the list and the player would show an older day.
 func (p CastPlan) allot(counts []int) []int {
 	kept := slices.Clone(counts)
+	defer p.fitHost(counts, kept)
 	if p.maxItems <= 0 {
 		return kept
 	}
@@ -663,6 +667,7 @@ func (d *dp1) resolveSeriesCastPlan(ctx context.Context, playlist Playlist, rawP
 	plan := d.expandPlan(ctx, playlist, rawPlaylist, order, deviceMode)
 	d.keepReplayable(plan)
 	plan.maxItems = maxItems
+	d.boundByHost(&plan, playlist)
 	return plan
 }
 
