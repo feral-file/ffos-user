@@ -189,8 +189,22 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
   now, as the `hardware` entry did at boot, and shows each result line as it
   arrives. Opening it again runs them again.
 - The result is held until a key. Keys are ignored while the checks run, so
-  a check is never cut mid-way (the brightness check must put the panel back
-  to its level).
+  a check is never cut mid-way (the brightness check must leave the panel
+  at its shipping level).
+- The brightness check leaves every unit at one level, 95 % of the panel's
+  range (`SHIP_BRIGHTNESS`). Nothing else sets brightness before the owner
+  moves the slider in the app, so this is the brightness a unit ships at. The
+  line says the level it was found at. The same check puts the contrast at
+  50 %, the board's own speaker volume at 100 % and its mute off
+  (`SHIP_CONTRAST`, `SHIP_PANEL_VOLUME`, `SHIP_MUTE`: what both batch 2 units
+  held), and fails on a setting the board answers for and will not take. The
+  unit's own volume needs nothing here: FF OS sets it at every boot.
+- The brightness line ends with the panel's other settings as the unit leaves
+  the check: contrast, color preset, the red, green and blue gain, and the
+  board's volume and mute (VCP 12, 14, 16, 18, 1A, 62, 8D). The color preset
+  and the gains are read and never set. The line and the saved record say what state a unit was
+  measured and shipped in; a unit whose white looks wrong is first compared
+  with these.
 - **The result carries a QR** (`factory-hw-floors.md`):
   `FFT1|hw|<deviceID>|<brightness>|<wifi 2.4GHz>|<wifi 5GHz>|<bluetooth>`.
   - Brightness is the unit's own verdict: `ok`, `fail`, `noddc`, `skip`,
@@ -314,7 +328,7 @@ menu.
    plays only the remainder.
 2. Every item opens and returns; the cursor moves on.
 3. The box measures 1536 px and sits centered; circles sit at 10/50/90 %.
-4. Item 7 run twice gives two results; the panel returns to its brightness.
+4. Item 7 run twice gives two results; the panel is left at its shipping brightness both times.
 5. The aging total survives a power pull within 30 s and keeps counting.
 6. Both QR codes scan with the factory app on a factory phone.
 7. A normal boot after the test: kiosk up, owner state unchanged.
