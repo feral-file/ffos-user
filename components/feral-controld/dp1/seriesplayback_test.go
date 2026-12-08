@@ -392,7 +392,7 @@ func TestCastPlan_FullKeepsEveryEditionForAMultiSeriesUnlikeNarrow(t *testing.T)
 	require.Len(t, plan.Narrow(nil), 1, "sanity: Narrow still collapses a multi series to its representative")
 	full := plan.Full()
 	assert.Len(t, full, 4, "Full must keep every edition regardless of artworkModel, plus the representative itself")
-	assert.Equal(t, itemSeriesID, full[3].ID, "the representative, whose own source the catalog's editions never carried")
+	assert.Equal(t, itemSeriesID, full[0].ID, "the representative, whose own source the catalog's editions never carried, leads so a queue bound keeps it")
 }
 
 func TestCastPlan_FullKeepsEveryEditionForASingleSeriesUnlikeNarrow(t *testing.T) {
