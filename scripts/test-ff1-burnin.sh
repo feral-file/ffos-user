@@ -653,6 +653,12 @@ assert j["hold"] == "chip" and j["run"] is None and any(b.startswith("chip") for
 r.f.hot = 60.0; r.start("chip02"); r.step(5); j = r.json()
 assert j["hold"] == "chip" and j["run"] is None and len(j["bad"]) == 1, "a chip stop holds for the session"
 assert json.load(open(r.a.results + "/thermal-CHIP01.json"))["ended"] == "chip"
+# The reading that fired the stop is in the record, not only the two before it.
+r = Rig(); r.start("chip03"); r.step(70); r.f.hot = 100.0; r.step(2); r.f.hot = 110.0; r.step(1)
+rec = json.load(open(r.a.results + "/thermal-CHIP03.json"))
+_, series = decode("".join(rec["qr"]))
+assert rec["ended"] == "chip" and max(v for v in series["hot_max"] if v is not None) == 1300, series["hot_max"]
+assert open(r.a.results + "/thermal.csv").read().rstrip().splitlines()[-1].count(",110") >= 1, "the 1 Hz log has the reading too"
 # A chip-stopped run of a minute or more replaces an older complete record: the fault leaves the unit by QR.
 old = {"seconds": 3600, "complete": True, "ended": "complete"}
 assert th.Sampler.better({"seconds": 70, "complete": False, "ended": "chip"}, old)
@@ -1062,7 +1068,7 @@ assert.strictEqual((indexHtml.match(/qrSvg\(/g) || []).length, 5, 'four QR codes
 assert.ok(indexHtml.includes("qrSvg(text, 'Alphanumeric')") && indexHtml.includes('B.thermalPage(boardId(), rec,'), 'the thermal page is drawn in alphanumeric mode');
 // The page follows the sampler: it asks for a run and its end, judges no
 // temperature, and a hold cuts the segment (a token), never only covers it.
-assert.ok(indexHtml.includes("const body = JSON.stringify({ screen: state.screen, run: wantRun });") && indexHtml.includes("reporting = reporting.then(() => fetch('/state'") && indexHtml.includes('wantRun = id; report();') && indexHtml.includes("wantRun = ''; });"));
+assert.ok(/if \(thermal && thermal\.hold === 'chip'\) chipHeld = true;\s+return chipHeld \? 'chip' :/.test(indexHtml) && indexHtml.includes("const body = JSON.stringify({ screen: state.screen, run: wantRun });") && indexHtml.includes("reporting = reporting.then(() => fetch('/state'") && indexHtml.includes('wantRun = id; report();') && indexHtml.includes("wantRun = ''; });"));
 assert.ok(!indexHtml.includes('/thermal/start') && !indexHtml.includes('/thermal/stop'), 'the page states the run it wants; it sends no start or stop');
 assert.ok(indexHtml.includes('every(c, 1, () => { if (holdNow()) c.cancel(); })') && indexHtml.includes('await runSegment(seg, c, segmentCount++)'));
 assert.ok(indexHtml.includes("if (thermalDead()) stats = B.fail(stats, 'thermal sampler stopped')") && indexHtml.includes('B.verdict(status, stats, stale(), thermal)'));

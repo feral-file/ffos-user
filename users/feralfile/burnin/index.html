@@ -123,7 +123,15 @@ let typed = '';
 // from an idle one; judged on this page's clock, as status.json is.
 let thermal = null, thermalFresh = { seen: undefined, at: mono() };
 const thermalDead = () => B.staleFor(thermalFresh, mono()) > B.THERMAL_STALE_SECONDS;
-const holdNow = () => (thermal && !thermalDead() && thermal.hold) || null;
+// A chip hold is for the session, and the page keeps it by itself: once
+// seen it stands even when the sampler stops answering, so no load returns
+// to a unit known to overheat while nothing watches its temperature. A hold
+// for a DIMM or an NVMe drive is the sampler's alone and ends with it.
+let chipHeld = false;
+const holdNow = () => {
+  if (thermal && thermal.hold === 'chip') chipHeld = true;
+  return chipHeld ? 'chip' : (thermal && !thermalDead() && thermal.hold) || null;
+};
 async function readThermal() {
   try {
     const r = await fetch('/thermal.json?' + Date.now(), { cache: 'no-store' });

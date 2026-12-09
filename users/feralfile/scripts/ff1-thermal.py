@@ -684,7 +684,13 @@ class Sampler:
             self.latch(f"chip {sample['hot']:.0f} C, over its limit")
             self.hold = "chip"
             if self.run:
-                self.run["stops"].append({"part": "chip", "phase": self.run["phase"], "second": round(now - self.run["started"])})
+                run = self.run
+                run["stops"].append({"part": "chip", "phase": run["phase"], "second": round(now - run["started"])})
+                # The reading that fired the stop belongs in the record: it
+                # is the run's last row, written before the run is closed.
+                row = {**sample, "t": now, "dt": dt, "phase": run["phase"], "frames": None, "loops": None, "clip": None}
+                run["rows"].append(row)
+                self.write_csv(run, run["phases"][run["phase"]], row, now)
                 self.end("chip", now)
 
         if self.run:
