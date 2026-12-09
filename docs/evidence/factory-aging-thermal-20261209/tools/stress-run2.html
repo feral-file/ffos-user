@@ -1,0 +1,123 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>FF1 thermal load</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}canvas{position:fixed;inset:0;width:100vw;height:100vh}
+#hud{position:fixed;left:16px;top:16px;color:#0f0;font:20px monospace;background:#000a;padding:6px 10px;z-index:3}
+video{position:fixed;right:0;bottom:0;width:25vw;z-index:2}</style>
+<canvas id="c"></canvas><div id="hud"></div>
+<script>
+// A constant, repeatable load. Nothing here depends on the window size or on chance, so two units
+// do the same work and their rates compare.
+//   c=<compute passes a frame>  iter=<fbm octaves>  res=<compute side, px>
+//   m=<memory passes a frame>   taps=<fetch rounds, 4 fetches each>  mres=<memory side, px>  tex=<64 MB textures, 1-4>
+//   cpu=<workers>  cmem=1 (workers copy memory, not arithmetic)  video=<url>
+const q = new URLSearchParams(location.search), num = (k, d) => +(q.get(k) ?? d);
+const C = num('c', 4), ITER = num('iter', 8), RES = num('res', 2560);
+const M = num('m', 0), TAPS = num('taps', 6), MRES = num('mres', 1024), TEX = Math.min(4, Math.max(1, num('tex', 4)));
+const CPU = num('cpu', 0), CMEM = num('cmem', 0), VID = q.get('video');
+const c = document.getElementById('c'), hud = document.getElementById('hud');
+const fit = () => { c.width = innerWidth; c.height = innerHeight; }; fit(); addEventListener('resize', fit);
+const gl = c.getContext('webgl2', { antialias: false, powerPreference: 'high-performance' });
+let lost = false;
+c.addEventListener('webglcontextlost', () => { lost = true; hud.style.color = '#f00'; });
+
+const VS = `#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p,0.,1.); }`;
+const NOISE = `float h(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }`;
+// Compute: domain-warped fbm. Arithmetic only; the cost is about ITER*5 noise taps a pixel a pass.
+const FS_COMPUTE = `#version 300 es
+precision highp float; uniform vec2 r; uniform float t; uniform float seed; out vec4 o; ${NOISE}
+float n(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
+  return mix(mix(h(i),h(i+vec2(1,0)),f.x), mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x), f.y); }
+float fbm(vec2 p){ float a=.5, s=0.; for(int k=0;k<${ITER};k++){ s+=a*n(p); p=p*2.03+vec2(1.7,9.2); a*=.5; } return s; }
+void main(){ vec2 u = (gl_FragCoord.xy*2.-r)/min(r.x,r.y)*1.5 + seed;
+  vec2 w = vec2(fbm(u+t*.11), fbm(u+vec2(5.2,1.3)-t*.07));
+  vec2 w2 = vec2(fbm(u+3.*w+vec2(1.7,9.2)+t*.05), fbm(u+3.*w+vec2(8.3,2.8)));
+  float f = fbm(u+3.*w2);
+  vec3 col = mix(vec3(.05,.1,.35), vec3(.95,.55,.15), f);
+  col = mix(col, vec3(.9,.95,1.), dot(w2,w2)*.45); col = mix(col, vec3(.1,.6,.5), w.x*w.x*.5);
+  o = vec4(col, 1./float(${Math.max(C, 1)})); }`;
+// Memory: fetches at scattered places in textures far larger than any cache, so each one is a
+// trip to the DIMMs (the GPU has no memory of its own on this SoC).
+const FS_MEMORY = `#version 300 es
+precision highp float; uniform sampler2D m0,m1,m2,m3; uniform vec2 r; uniform float t; out vec4 o; ${NOISE}
+void main(){ vec2 u = gl_FragCoord.xy/r; vec3 s = vec3(0.);
+  for(int k=0;k<${TAPS};k++){ vec2 a = fract(vec2(h(u+float(k)*.37+t), h(u.yx-float(k)*.91-t)));
+    s += texture(m0,a).rgb + texture(m1,a.yx).rgb + texture(m2,1.-a).rgb + texture(m3,fract(a*7.3)).rgb; }
+  o = vec4(s/float(${TAPS * 4}), 1.); }`;
+function program(fs) {
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+  const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'p'); gl.linkProgram(p); return p;
+}
+function target(side) {
+  const fb = gl.createFramebuffer(), tx = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, tx); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, side, side);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tx, 0);
+  return fb;
+}
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,3,-1,-1,3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const pc = program(FS_COMPUTE), fbC = target(RES);
+let pm = null, fbM = null;
+if (M > 0) {
+  pm = program(FS_MEMORY); fbM = target(MRES); gl.useProgram(pm);
+  for (let k = 0; k < 4; k++) {
+    gl.uniform1i(gl.getUniformLocation(pm, 'm' + k), k % TEX);
+    if (k >= TEX) continue;
+    const S = 4096, d = new Uint8Array(S * S * 4); let x = 12345 + k;
+    for (let j = 0; j < d.length; j += 4) { x = (x * 1664525 + 1013904223) >>> 0; d[j] = x >>> 24; d[j+1] = x >>> 16; d[j+2] = x >>> 8; d[j+3] = 255; }
+    gl.activeTexture(gl.TEXTURE0 + k); gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, S, S, 0, gl.RGBA, gl.UNSIGNED_BYTE, d);
+    for (const [n, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.REPEAT], [gl.TEXTURE_WRAP_T, gl.REPEAT]]) gl.texParameteri(gl.TEXTURE_2D, n, v);
+  }
+}
+// One draw of a slow shader over the whole target can outlast the kernel's GPU job timeout, and
+// amdgpu then resets the GPU. Tiles keep every job short.
+function tiled(side, n) {
+  const T = side / n; gl.viewport(0, 0, side, side); gl.enable(gl.SCISSOR_TEST);
+  for (let ty = 0; ty < n; ty++) for (let tx = 0; tx < n; tx++) { gl.scissor(tx * T, ty * T, T, T); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.flush(); }
+  gl.disable(gl.SCISSOR_TEST);
+}
+// CPU: workers in a tight loop, reporting loops a second (a throttled core does fewer).
+const BURN = CMEM
+  ? `const a=new Float64Array(8<<20), b=new Float64Array(8<<20); function work(){ b.set(a); a.set(b); }`
+  : `let x=1.1; function work(){ for(let k=0;k<20000;k++){ x=Math.sqrt(x*x+k)%7.3+1; } }`;
+const url = URL.createObjectURL(new Blob([`${BURN} let n=0; function burn(){ const e=performance.now()+200; while(performance.now()<e){ work(); n++; } setTimeout(burn,0); }
+burn(); setInterval(()=>{ postMessage(n); n=0; },1000);`], { type: 'text/javascript' }));
+const rates = new Array(CPU).fill(0);
+for (let k = 0; k < CPU; k++) { const w = new Worker(url); w.onmessage = e => { rates[k] = e.data; }; }
+let video = null;
+if (VID) { video = document.createElement('video'); video.src = VID; video.muted = true; video.loop = true; video.autoplay = true; document.body.appendChild(video); }
+
+let frames = 0, last = performance.now(), fps = 0;
+function frame(ms) {
+  if (!lost) {
+    const t = ms / 1000;
+    if (C > 0) { gl.useProgram(pc); gl.bindFramebuffer(gl.FRAMEBUFFER, fbC); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.uniform2f(gl.getUniformLocation(pc, 'r'), RES, RES); gl.uniform1f(gl.getUniformLocation(pc, 't'), t);
+      for (let k = 0; k < C; k++) { gl.uniform1f(gl.getUniformLocation(pc, 'seed'), k * .013); tiled(RES, 4); } gl.disable(gl.BLEND); }
+    if (M > 0) { gl.useProgram(pm); gl.bindFramebuffer(gl.FRAMEBUFFER, fbM);
+      gl.uniform2f(gl.getUniformLocation(pm, 'r'), MRES, MRES);
+      for (let k = 0; k < M; k++) { gl.uniform1f(gl.getUniformLocation(pm, 't'), t + k * .1); tiled(MRES, 4); } }
+    // To the screen: the compute image, and the memory image in a corner so it is seen to run.
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    if (C > 0) { gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbC); gl.blitFramebuffer(0, 0, RES, RES, 0, 0, c.width, c.height, gl.COLOR_BUFFER_BIT, gl.LINEAR); }
+    if (M > 0) { const s = C > 0 ? Math.round(c.height / 4) : Math.min(c.width, c.height); gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbM); gl.blitFramebuffer(0, 0, MRES, MRES, 0, 0, s, s, gl.COLOR_BUFFER_BIT, gl.NEAREST); }
+  }
+  frames++;
+  if (ms - last >= 1000) {
+    fps = frames * 1000 / (ms - last); frames = 0; last = ms;
+    const cpu = rates.reduce((a, b) => a + b, 0);
+    const v = video ? ` video ${video.error ? 'ERR' + video.error.code : (video.getVideoPlaybackQuality().totalVideoFrames + 'f')}` : '';
+    hud.textContent = (lost ? 'GPU CONTEXT LOST  ' : '') + `c=${C}@${RES} m=${M}x${TAPS}@${MRES} cpu=${CPU}${CMEM ? 'mem' : ''}  ${fps.toFixed(1)} fps  cpu ${cpu}/s${v}`;
+    fetch(`/report?fps=${fps.toFixed(1)}&cpu=${cpu}&lost=${+lost}`).catch(() => {});
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+// Temperatures from the logger (t.json, rewritten every second), under the HUD.
+const th = document.createElement('div'); th.style.cssText = 'position:fixed;left:16px;top:56px;color:#ff0;font:26px monospace;background:#000c;padding:8px 12px;white-space:pre;z-index:3'; document.body.appendChild(th);
+setInterval(() => fetch('/t.json?' + Date.now()).then(r => r.json()).then(j => { th.textContent = j.lines.join('\n'); }).catch(() => {}), 1000);
+</script>
