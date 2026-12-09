@@ -117,6 +117,33 @@ The hottest core read 87.2 °C at most (run 1) and 86.5 °C (run 2), both in
 the first seconds after a load began. Socket power read 48.7 W at most, for
 a second, at the start of a load; held loads sat at 30.0 W.
 
+### The firmware's own limits
+
+Read from the SoC's power-management table (SMU table version 0x450005,
+BIOS `BPRM05V12_0.ch151_V01` of 07/31/2025), by a second reader and read
+again the same day with the same result. The table's core temperature
+equalled k10temp's Tctl at each read, which is what says the offsets are
+right.
+
+| Limit | Value |
+|---|---|
+| Sustained power (STAPM) | 30 W |
+| Fast PPT | 30 W |
+| Slow PPT, and slow PPT of the APU | 30 W |
+| Core thermal limit | 90 °C |
+| The two thermal limits after it in the table | 90 °C |
+| Skin-temperature limits | 0 (not used) |
+
+So the 30 W the runs settled at is a BIOS setting, and the firmware starts
+holding the chip back at 90 °C, 5 °C under AMD's 95 °C maximum. The hottest
+settled reading of these runs (81.5 °C) left 8.5 °C to that limit, in a room
+at 26.5 °C. These are settings of this BIOS: another BIOS may set others.
+
+Reading the table needs root, raw SMU commands through the root complex's
+PCI configuration space, and a throwaway kernel module because `/dev/mem`
+refuses the address (`tools/pmtable/`). It is a bench method, not something
+for a shipped image.
+
 ## What it showed
 
 1. **The SoC is held at 30 W** whatever the load: CPU alone, GPU alone and
@@ -174,6 +201,7 @@ a second, at the start of a load; held loads sat at 30.0 W.
 | `tools/tlog.sh`, `thr.py` | the two loggers |
 | `tools/seq.sh`, `cef.sh` | the settle-then-next runner (as last used, for run 2) and a single-load launcher |
 | `tools/stress-run1.html`, `stress-run2.html` | the load pages; their query parameters are in their first lines |
+| `tools/pmtable/` | the reader of the firmware's limit table (root, bench only) |
 | `tools/tjson.py`, `cdp.py`, `gm.py` | the on-screen readout's feed, a one-shot DevTools evaluate, a one-shot `gpu_metrics` dump |
 
 The tools are what was run, kept so a measurement can be repeated on the
