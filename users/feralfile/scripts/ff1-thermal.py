@@ -600,8 +600,8 @@ class Sampler:
     def newest_on_disk(self):
         """A unit aged, moved and powered on again still shows its record: it
         is in an older session folder, and says when it ran."""
-        best = None
-        for path in sorted(glob.glob(os.path.join(self.a.log_root, "*", "thermal-*.json"))):
+        found = []
+        for path in glob.glob(os.path.join(self.a.log_root, "*", "thermal-*.json")):
             try:
                 with open(path, encoding="utf-8") as f:
                     record = json.load(f)
@@ -609,10 +609,18 @@ class Sampler:
                 # schema is passed over and cannot stop the sampler.
                 if any(k not in record for k in ("run", "qr", "complete", "ended", "seconds", "session", "stops", "phases")):
                     continue
-                if isinstance(record["qr"], list) and self.better(record, best):
-                    best = record
+                if not isinstance(record["qr"], list):
+                    continue
+                # Oldest first: session folders are named by their start
+                # time, and within one the uptime at the run's start orders
+                # the runs. Never the file name, which is a random run id.
+                found.append(((str(record["session"]), float(record["start"]["uptime"])), record))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
+        best = None
+        for _, record in sorted(found, key=lambda item: item[0]):
+            if self.better(record, best):
+                best = record
         return best
 
     # -- one second --
@@ -658,7 +666,11 @@ class Sampler:
         if report:
             run["seen"] = report["at"]
         elif now - run["seen"] >= REPORT_FRESH:
-            return self.end("restart", now)   # the page is gone; the browser restart is already red
+            # The load page is gone. Latched here and not left to the
+            # browser-restart count: a frame that stopped posting while the
+            # browser lives would otherwise drop the hour under a green dot.
+            self.latch("thermal load stopped: no report")
+            return self.end("restart", now)
         delta = {"frames": None, "loops": None, "clip": None}
         if report and run["counters"]:
             for key in delta:

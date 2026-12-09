@@ -80,7 +80,8 @@ Red, latched for the session:
 
 - the chip at or over 100 °C for three samples (below);
 - the load stopped: a layer silent for 30 s (frames only while the GPU is
-  not busy either), the GPU context lost, or no thermal sampler;
+  not busy either), the load page no longer reporting, the GPU context
+  lost, or no thermal sampler;
 - everything red before this change (kernel faults, browser restarts, lost
   adapters, frame rate of the judged segments).
 

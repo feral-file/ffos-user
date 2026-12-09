@@ -599,6 +599,7 @@ assert r.json()["run"]["id"] == "other1"
 # The page gone (no report for 15 s): the run ends as a restart.
 r.step(20, report=False)
 assert r.json()["run"] is None and json.load(open(r.a.results + "/thermal-OTHER1.json"))["ended"] == "restart"
+assert r.json()["bad"] == ["thermal load stopped: no report"], "a load page that stopped posting is red, browser restart or not"
 
 # A power pull mid-run leaves the phases that ended on disk, and a new session shows the old complete run.
 r2 = Rig(root=r.d, session="s2")
@@ -634,6 +635,11 @@ assert th.Sampler.better({"seconds": 70, "complete": False, "ended": "chip"}, ol
 assert not th.Sampler.better({"seconds": 70, "complete": False, "ended": "key"}, old)
 assert not th.Sampler.better({"seconds": 30, "complete": False, "ended": "chip"}, old)
 # A record of another schema on disk is passed over.
+# Across a restart the newest complete run is kept, whatever the random ids sort as.
+r = Rig(phases=(("full", 40), ("cooldown", 30))); r.start("zzzzzz"); r.step(75); r.start("aaaaaa"); r.step(75)
+assert r.json()["record"]["run"] == "AAAAAA"
+r8 = Rig(root=r.d); r8.step(1, screen="menu"); assert r8.json()["record"]["run"] == "AAAAAA", r8.json()["record"]["run"]
+r = Rig(); r.start("chip01"); r.step(5); r.f.hot = 100.0; r.step(3)
 os.makedirs(r.d + "/log/s0", exist_ok=True); json.dump({"qr": ["X"], "seconds": 9999, "complete": True}, open(r.d + "/log/s0/thermal-OLDONE.json", "w"))
 r9 = Rig(root=r.d, session="s9"); r9.step(1, screen="menu"); assert r9.json()["record"] is None
 
