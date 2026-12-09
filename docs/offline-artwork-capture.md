@@ -1053,14 +1053,12 @@ everything else.** Three directories, one essential record per SOURCE:
 offline-artworks/
   blobs/<sha256>                          # shared content-addressed bytes (the ONLY place binary payloads live)
   items/<sha256(item.source)>.json        # the ONE per-source record (ItemRecord in types.go)
-  playlists/<playlistId>.json             # resolved DP-1 playlist (see note below), stored only for whole-playlist downloads
+  playlists/<playlistId>.json             # the DP-1 playlist as published, series unexpanded (a dynamic one: its query's answer)
   playlists/by-url/<sha256(url)>.json     # {"playlistId": "..."} pointer, only when DownloadPlaylist was given a sourceURL
-  playlists/series-segments/<playlistId>.json  # series-group identity for a curated playlist's seriesRegistry items, when any resolved (SeriesSegment in types.go)
+  playlists/editions/<playlistId>.json    # the art catalog's editions answer per series item id
 ```
 
-The `series-segments` sidecar (feral-file/ffos-user#455, #453) exists because the playlist record above is the **flattened** result (every `seriesRegistry` item already replaced by its editions, same as a live `ExpandSeriesItems`) — the resolve that produced it keeps each series' group identity (representative, full edition set, the document's stated mode, `artworkModel`) only long enough to flatten it, and this sidecar is what survives that moment: `commandrouter` converts the resolve's `dp1.CastPlan.Segments` to this package's own `SeriesSegment` (it cannot import `dp1` — see that type's doc) and `Store.SavePlaylistSeriesSegments` writes it, nested the same invisible-to-`ListPlaylistIDs` way `by-url/` already is. `Service.CachedPlaylistForURL` returns it alongside the raw playlist so an offline fallback/resync can rebuild a `dp1.CastPlan` and call its existing `Narrow(deviceMode)` — the live-display narrowing logic — without a second catalog round trip; see `docs/api-design.md`'s "DP-1 `seriesRegistry` expansion" section for the full mechanism. `DeletePlaylist` removes this sidecar too (unlike the `by-url/` index, which is deliberately left stale on a clear): it is interpreted directly against whatever `Items` a *later* save of the same playlist id holds, so a stray sidecar could silently narrow a future, unrelated playlist against the wrong group set. That delete is itself best-effort, logged on failure rather than surfaced — so the sidecar's envelope also carries a hex SHA-256 digest of the exact playlist body it was saved alongside. `LoadPlaylistSeriesSegments` recomputes the digest from the body the caller just loaded and discards the sidecar as `ErrPlaylistNotFound` (the same "nothing to narrow by" outcome every caller already handles) on a mismatch — whether that mismatch comes from a reader landing between the body write and this sidecar's own write, or from an earlier delete that silently failed to remove a sidecar now paired with unrelated content (feralfile-bot F2, 2026-11-12).
-
-That digest cannot catch every stale-sidecar case, though: a RE-download of the IDENTICAL raw playlist bytes — the catalog's answer for the same series changed since the last download, or the document no longer resolves to a series at all — produces a NEW `segments` value with the SAME digest as the OLD sidecar, since the digest is a pure function of the body bytes alone. `Service.savePlaylistAndURLIndex` therefore invalidates whatever sidecar the playlist id currently holds right after the new body is durably saved, before writing any new segments for it, and aborts the whole save if that invalidation itself fails, instead of letting a new sidecar land next to — or an empty save silently leave in place — an old sidecar that would still validate against the new body. On success there is at most a brief window with no sidecar at all, which is the same safe "nothing to narrow by" outcome every caller already handles (feralfile-bot F2, round 3 on this fix, 2026-11-12). Invalidating is deliberately ordered AFTER the body save, not before: `SavePlaylist` either fully replaces the body or, on failure, leaves it untouched (temp file + rename), so invalidating first would destroy a still-correctly-paired sidecar for the OLD body on nothing more than a transient body-write failure (run-reviewer, round 3 on this fix, 2026-11-12).
+The cache stores raw data, not resolved results (feral-file/ffos-user#558): the published playlist and, separately, the edition answers. Offline playback runs the same resolver a live display does over the two (`docs/api-design.md`, "DP-1 `seriesRegistry` expansion"). A later save of the same playlist merges its edition answers over the cached ones, keeping those for items the body still lists, because `ClearPlaylist` finds a series' cached captures through them; `DeletePlaylist` removes the file. The edition write is required for editions, because the playlist body names none: if it fails the body is still saved and the items it lists are queued, while the editions are not queued and the download reports the error. An unreadable edition file fails a save that brings editions; a save that brings none replaces it. A display that reads a series from this cache keeps to the editions captured on disk, or to the series item alone when that is the only capture; with neither it keeps the whole answer. The `series-segments` sidecars earlier builds wrote are removed at service start.
 
 **An item's cache identity is its `source` URL, never its DP-1 `id`**
 (`SourceKey` in `types.go`: `hex(sha256(source))` over the exact byte
@@ -1284,15 +1282,19 @@ There is deliberately **no** top-level manifest, no separate
   itself run `DownloadPlaylist`'s classification loop — but a device that
   only ever calls `downloadPlaylistItem` for a given `playlistUrl` still
   needs `displayPlaylist` by that same URL to work offline later.
-  `commandrouter.handleDownloadPlaylistItem` closes this gap with a
-  best-effort call to `Service.IndexPlaylistForOfflineDisplay` (marshal
+  `commandrouter.handleDownloadPlaylistItem` closes this gap with a call to `Service.IndexPlaylistForOfflineDisplay` (marshal
   the already-resolved `*dp1.Playlist` back to JSON, then call the same
   `savePlaylistAndURLIndex` helper `DownloadPlaylist` uses) right after
   `DownloadItem` succeeds. This is deliberately best-effort and does not
   affect the RPC's own success/failure: the requested item is genuinely
   queued either way, and only the separate by-URL fallback record would
   be missing if indexing fails — a failure there is logged, not
-  propagated to the caller.
+  propagated to the caller. A series edition the playlist body does not
+  list is the exception: `Service.DownloadEdition` writes the record and its
+  editions and then queues, and a failure to write fails the request with
+  nothing queued. It takes the request's `ClearBarrier` and reads the item's
+  clear-epoch before the record is written, so a clear landing at any point
+  of the request wins.
 - `downloadPlaylistItem` with `displayed` (feral-file/feral-file#3633) is
   for a controller that names an on-screen item by position because it never
   held the document. `commandrouter/offlinecache_displayed.go` handles it and
@@ -1993,15 +1995,11 @@ scope armed.
 ### What `maxDiskBytes` actually bounds
 
 `Store.DiskUsage` sums **every** directory the cache persists — blobs,
-item records, playlist bodies, the by-url index, and the series-segments
-sidecar (feral-file/ffos-user#455, #453) — not just `blobs/`. It once
-counted blobs alone, which left real cache data outside the ceiling
-`offlineCache.maxDiskBytes` is documented to enforce; the series-segments
-sidecar reopened exactly that gap when it landed as a second nested
-subdirectory of `playlists/` that `dirSize`'s "skip subdirectories" rule
-(by design, so `by-url/` is not double-counted) also skipped, until
-`DiskUsage` was extended to measure it explicitly alongside `by-url/`
-(feralfile-bot F4, 2026-11-12).
+item records, playlist bodies, the by-url index, and the edition cache —
+not just `blobs/`. It once counted blobs alone, which left real cache data
+outside the ceiling `offlineCache.maxDiskBytes` is documented to enforce; a
+new nested subdirectory of `playlists/` must be added to this sum by hand,
+since `dirSize` skips subdirectories by design.
 
 Playlist metadata was the sharp edge: `downloadPlaylist` persists a
 playlist's raw JSON (and its URL-index entry) *before* any item is
@@ -2186,11 +2184,12 @@ URL-recoverable, only ID-recoverable, same as before this fallback
 existed). The fallback playlist is a "last known good" copy: it does not
 reflect anything republished at that URL since it was downloaded, and —
 since it can only exist by having been downloaded successfully once
-before — was fully DP-1-resolved (dynamic content materialized) at that
-time, so no further DP-1 resolution happens on the cached copy. It was
+before — holds the published playlist (dynamic content materialized at
+that time), which is then resolved like a live one: due items selected,
+their series expanded from the edition cache. It was
 NOT signature-verified then (an earlier version of this sentence claimed
 so; nothing ever did), and it is not verified at load either: the stored
-body is a typed, hydrated re-marshal that cannot verify, so the fallback
+body's verdict is not re-computed on this path, so the fallback
 display request carries no signature verdict (feral-file/ffos-user#307; see §7.1's
 JCS note above). If there is nothing to fall back
 to (never downloaded, offline caching disabled, or the download was

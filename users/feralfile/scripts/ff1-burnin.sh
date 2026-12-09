@@ -52,13 +52,14 @@ BURNIN_PORT=8180     # loopback only; nothing else listens on this boot
 SCANS=3              # Wi-Fi scans in the reading: enough for a median, and 10 took over a minute
 # The Wi-Fi reading is of the test station's own access point, on each band.
 # The station keeps one dual-band access point named WIFI_STATION_SSID on the
-# ceiling above the assembly line, and the unit is tested at the marked
-# position under it: 14 dB is lost by the far end of the line. The unit only
-# reads the level: the factory app judges it against the floors set in its
-# admin page (docs/plans/factory-hw-floors.md), so the line can move them
-# without an image. At Senda on 2026-12-04 a panel with its antenna shut in
-# the aluminum rear box read -72 dBm on both bands, 24 dB under the FF1 beside
-# it; at the marked position an FF1 read -26 dBm on both (2026-12-07).
+# ceiling above the assembly line, and a unit is tested where it sits on the
+# line: 14 dB or more is lost by the far end, so the floors are set from a
+# good unit's reading there. The unit only reads the level: the factory app
+# judges it against the floors set in its admin page
+# (docs/plans/factory-hw-floors.md), so the line can move them without an
+# image. At Senda on 2026-12-04 a panel with its antenna shut in the aluminum
+# rear box read -72 dBm on both bands, 24 dB under the FF1 beside it; under
+# the access point an FF1 read -26 dBm on both (2026-12-07).
 WIFI_STATION_SSID="FF-QC"
 SAMPLE_SECONDS=5
 KEEP_SESSIONS=20     # older session folders in LOG_ROOT are removed
@@ -550,6 +551,16 @@ echo "$RESULTS" >"$RUN_DIR/where"
 python3 "$SCRIPTS/ff1-burnin-server.py" --port "$BURNIN_PORT" --www "$WWW" --run-dir "$RUN_DIR" --uptime "$UPTIME" >/dev/null 2>&1 &
 sample_loop &
 wait_for_port "$BURNIN_PORT"
+# The panel goes to its shipping settings before the page can open a
+# measured field: items 1-6 come before the hardware test (item 7) in the
+# menu, and the spec asks for readings at the settings the unit ships with.
+# Before the screen starts, so no key can reach a field first. Its line,
+# with the level the board was found at, is in the session folder; item 7
+# sets and checks the same values again and gives the verdict. About 15 s on
+# a panel that answers; capped, because the screen waits on it and a wedged
+# DDC/CI bus could hold each of its reads to the full retry budget.
+echo "FF1 factory test: setting the panel to its shipping settings"
+timeout -k 10 90 bash "$SCRIPTS/unit-checks.sh" ship >"$RESULTS/ship-settings.log" 2>&1 || true
 screen_loop &
 
 # The server, the screen and the sampler run until the power is pulled; this

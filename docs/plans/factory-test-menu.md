@@ -199,6 +199,14 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
   (`SHIP_CONTRAST`, `SHIP_PANEL_VOLUME`, `SHIP_MUTE`: what both batch 2 units
   held), and fails on a setting the board answers for and will not take. The
   unit's own volume needs nothing here: FF OS sets it at every boot.
+- **The same settings go on first, before the page opens** (`unit-checks.sh
+  ship`, run by `ff1-burnin.sh` before the screen starts): items 1-6 measure
+  the white and black fields before item 7 in the menu, and the acceptance
+  spec asks for readings at the settings a unit ships with (PR #565 review
+  F2). Its line, with the brightness and contrast the board was found at, is
+  `ship-settings.log` in the session folder; since the panel is already at
+  its shipping level by item 7, item 7's "found at" reads that level. Item 7
+  stays the verdict: it sets and checks the same values again.
 - The brightness line ends with the panel's other settings as the unit leaves
   the check: contrast, color preset, the red, green and blue gain, and the
   board's volume and mute (VCP 12, 14, 16, 18, 1A, 62, 8D). The color preset
@@ -224,16 +232,28 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
   - no access point at all;
   - nothing heard on Bluetooth;
   - no adapter.
-- **The station has its own access point and a Bluetooth device, and the
-  unit sits at the marked position.** The antennas are proved by how
-  strongly they hear, not by hearing something: an antenna shut in the rear
-  box still hears a little.
+- **The station has its own access point, and a unit is tested where it
+  sits on the line.** A batch is tested in place, many units at once, so no
+  unit is carried to one spot. The antenna is proved by how strongly it
+  hears, not by hearing something: an antenna shut in the rear box still
+  hears a little.
   - Wi-Fi reads only the station's `FF-QC`, so another network, however
-    strong, counts for nothing.
-  - The floors start at -36 dBm on each band and -70 dBm for Bluetooth: an
-    FF1 at the marked position read -26 at Senda on 2026-12-07, less 10 dB
-    for the scan-to-scan wander. They are moved in the admin page.
-  - The station keeps a Bluetooth device within 3 m.
+    strong, counts for nothing. The access point stays where it is: every
+    floor is a reading taken with it there.
+  - The Wi-Fi floors are what a good unit reads at the weakest position on
+    the line, less 6 dB for the scan-to-scan wander. They are moved in the
+    admin page. At Senda on 2026-12-08 a panel read -57, -56 and -56 dBm
+    on 2.4 GHz and -45, -48 and -48 on 5 GHz in three runs at the far end
+    of the line (-40 and -31 under the access point), and the floors were
+    set to -63 and -54.
+  - A floor set at the weakest position catches less near the access
+    point, where a unit about 20 dB down still passes. The reading under
+    the access point, against an FF1 there (-26 on both bands at Senda on
+    2026-12-07), is the one that measures an antenna design.
+  - The operator's phone, Bluetooth on, stays within 1 m of the unit. The
+    Bluetooth floor is the weakest such reading less 6 dB: -72 dBm, from
+    -46, -62 and -66 in the same three runs. It proves the radio and its
+    lead; the 2.4 GHz Wi-Fi line is what proves the antenna.
   - No credentials are needed. The Wi-Fi reading takes 3 scans.
 - The session folder and the copy to a results stick stay as they are.
 
@@ -329,6 +349,8 @@ menu.
 2. Every item opens and returns; the cursor moves on.
 3. The box measures 1536 px and sits centered; circles sit at 10/50/90 %.
 4. Item 7 run twice gives two results; the panel is left at its shipping brightness both times.
+   A unit started away from its shipping brightness or contrast is already
+   at them when the menu opens (`ship-settings.log` says where it was found).
 5. The aging total survives a power pull within 30 s and keeps counting.
 6. Both QR codes scan with the factory app on a factory phone.
 7. A normal boot after the test: kiosk up, owner state unchanged.

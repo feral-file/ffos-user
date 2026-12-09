@@ -10,16 +10,19 @@
 #               Hearing nothing is a FAIL, a fault no level can tune. What is
 #               heard is READ, not judged: the factory app judges the strongest
 #               against the floor set in its admin page (docs/plans/
-#               factory-hw-floors.md), so the station keeps a Bluetooth device
-#               within 3 m.
+#               factory-hw-floors.md), so the operator's phone, Bluetooth on,
+#               stays within 1 m of the unit.
 #
 #   unit-checks.sh brightness | speakers | bluetooth
 #   unit-checks.sh record <label> [-o OUT_DIR] [-s SERIAL] [-x CHECK]...
 #   unit-checks.sh aging-sound
+#   unit-checks.sh ship
 #
 # aging-sound is not a check: it plays the speaker-test music on both
 # speakers, over and over, until it is killed (ff1-burnin.sh, while a unit
-# ages), then puts the volume back.
+# ages), then puts the volume back. ship is not a check either: it puts the
+# panel at its shipping settings before anything is measured (ff1-burnin.sh,
+# at the start of the session; see ship_settings).
 #
 # record runs all three (-x leaves one out), prints one "== " line per check and
 # saves them as JSON. A check that cannot run says SKIP or FAIL and the next one
@@ -207,6 +210,37 @@ panel_settings() {
     {contrast: ($contrast | level), color_preset: (if $preset == "?" then null else $preset end),
      gain: {red: ($r | level), green: ($g | level), blue: ($b | level)},
      panel_volume: ($volume | level), mute: (if $mute == "?" then null else $mute end)}' 2>/dev/null) || SETTINGS_JSON=null
+}
+
+# ship_settings: put the panel at the settings it ships with (brightness
+# SHIP_BRIGHTNESS, then panel_defaults) and print one "ship:" line with what
+# it was found at. ff1-burnin.sh runs it before the test page opens: items 1-6
+# measure the white and black fields, item 7 comes after them in the menu,
+# and the acceptance spec asks for readings at the settings the unit ships
+# with (PR #565 review F2). Item 7 still sets and checks the same values and
+# is the verdict; this one only reports. Returns 1 when the panel would not
+# take a setting, 3 when there is no DDC/CI brightness to set (a bench
+# monitor: it is then measured as it is).
+ship_settings() {
+  local reading cur max want back contrast
+  local SETTINGS_EN="" SETTINGS_ZH="" SETTINGS_JSON=null DEFAULTS_BAD_EN="" DEFAULTS_BAD_ZH=""
+  if ! have ddcutil; then echo "ship: ddcutil is not on this image; the panel is measured as it is"; return 3; fi
+  if is_root && ! compgen -G '/dev/i2c-*' >/dev/null; then run 15 modprobe i2c-dev 2>/dev/null || true; fi
+  if ! reading=$(ddc_get); then echo "ship: no DDC/CI brightness; the panel is measured as it is"; return 3; fi
+  read -r cur max <<<"$reading"
+  want=$((max * SHIP_BRIGHTNESS / 100)) back=$cur
+  if [ "$cur" != "$want" ]; then
+    BRIGHTNESS_RESTORE=$want
+    back=$(brightness_restore)
+    # $(...) ran that in a subshell: disarm here only when the panel took it.
+    [ "$back" = "$want" ] && BRIGHTNESS_RESTORE=""
+  fi
+  # Read before panel_defaults moves it: the only record of where it was.
+  contrast=$(ddc_read 12)
+  panel_defaults
+  panel_settings
+  echo "ship: brightness $back of $want (max $max, found at $cur, contrast found at $contrast); $SETTINGS_EN${DEFAULTS_BAD_EN:+; not taken: $DEFAULTS_BAD_EN}"
+  [ "$back" = "$want" ] && [ -z "$DEFAULTS_BAD_EN" ]
 }
 
 check_brightness() {
@@ -708,8 +742,9 @@ trap 'exit 143' TERM
 case "${1:-}" in
   brightness | speakers | bluetooth) one "$1" ;;
   aging-sound) aging_sound ;;
+  ship) ship_settings ;;
   record)
     if [ $# -lt 2 ]; then echo "unit-checks: record needs a label" >&2; exit 2; fi
     shift; record "$@" ;;
-  *) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

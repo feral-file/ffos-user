@@ -52,10 +52,13 @@
   #card li.cur { background: #fff; color: #000; font-weight: 700; }
   .PASS { color: #9f9; } .FAIL { color: #ff8a8a; font-weight: 700; } .SKIP, .PLAYED { color: #ffd27a; } .READ { color: #9cf; }
   #card.bad .FAIL { color: #fff; background: #c00; padding: 0 .6vmin; }
-  #qr { background: #fff; padding: 1.5vmin; align-self: flex-start; line-height: 0; flex: 0 0 auto; }
-  /* Text and QR side by side on any panel, the square 1920×1920 one
-     included: 90vmin inside the padding = text + 3vmin gap + 43vmin QR. */
-  #qr svg { width: 40vmin; height: 40vmin; }
+  /* The QR is sized for a phone held 15 to 30 cm from the panel: 14vmin is
+     83 mm on the 33.2" square panel (596 mm a side), so the code fills about
+     half the phone's view at 20 cm. The three codes are 25 to 33 modules, so
+     a module is 2.5 mm or more. The 2vmin white margin is the quiet zone,
+     four modules of the coarsest code. */
+  #qr { background: #fff; padding: 2vmin; align-self: flex-start; line-height: 0; flex: 0 0 auto; }
+  #qr svg { width: 14vmin; height: 14vmin; }
   .row { display: flex; gap: 3vmin; align-items: flex-start; }
   .row > :first-child { flex: 1 1 auto; min-width: 0; overflow-wrap: break-word; }
   #dot { position: fixed; z-index: 10; display: flex; align-items: center; gap: 1vmin; padding: .6vmin 1.2vmin;
@@ -332,8 +335,8 @@ function hardwareCard() {
     return showCard(header('Hardware test: running', '硬件测试：进行中') + `
       <div>Brightness, speakers (listen: a low tone LEFT, then a high tone RIGHT, then 20 s of music with no buzz or rattle), Bluetooth, Wi-Fi. Keys do nothing until it ends.</div>
       <div class="zh">亮度、扬声器（请听：先左边低音，再右边高音，然后 20 秒音乐，不能有杂音或震动声）、蓝牙、Wi-Fi。结束前按键无效。</div>
-      <div>The unit must sit at the station's marked position, under its access point FF-QC (on, both bands), with a Bluetooth device within 3 m: how strongly they are heard is what proves the antennas, and the app judges it. Anywhere else, or with another hotspot, they read too weak.</div>
-      <div class="zh">机器必须放在测试工位的标记位置，在 FF-QC 接入点（已开启、双频）正下方，3 米内要有蓝牙设备：收到的信号强度才能证明天线可靠，由 App 判定。放在其他位置或用别的热点，读数会太弱。</div>` + table, 'wait');
+      <div>Test the unit where it sits on the line. The station's access point FF-QC must be on (both bands) and stay where it is, and the operator's phone, Bluetooth on, stays within 1 m of the unit: how strongly they are heard is what proves the antenna, and the app judges it. Another hotspot does not count.</div>
+      <div class="zh">机器在产线上原位测试，不用搬动。测试工位的 FF-QC 接入点必须开启（双频）且不能移动位置；操作员的手机打开蓝牙，放在机器 1 米以内：收到的信号强度才能证明天线可靠，由 App 判定。别的热点不算。</div>` + table, 'wait');
   }
   // Brightness, Wi-Fi and Bluetooth are judged on the phone, against the
   // floors set in the factory app's admin page (docs/plans/

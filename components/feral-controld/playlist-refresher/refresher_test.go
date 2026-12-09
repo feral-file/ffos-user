@@ -439,7 +439,7 @@ func TestRefresher_ProcessPlayingPlaylist_PlaylistURL(t *testing.T) {
 		Return(mockPlaylist, json.RawMessage(nil), nil).
 		AnyTimes()
 	ts.mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ts.ctx, *mockPlaylist, false).
+		HydrateDynamicPlaylist(ts.ctx, *mockPlaylist).
 		Return(mockPlaylist, nil).
 		AnyTimes()
 
@@ -504,7 +504,7 @@ func TestRefresher_ProcessPlayingPlaylist_SyncsKioskReplayScope(t *testing.T) {
 		Return(mockPlaylist, json.RawMessage(nil), nil).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ctx, *mockPlaylist, false).
+		HydrateDynamicPlaylist(ctx, *mockPlaylist).
 		Return(mockPlaylist, nil).
 		AnyTimes()
 	mockKioskReplay.EXPECT().
@@ -584,7 +584,7 @@ func TestRefresher_ProcessPlayingPlaylist_SkipsScopeSyncWhenAuthorityChangesMidR
 		}).
 		MinTimes(1)
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ctx, *mockPlaylist, false).
+		HydrateDynamicPlaylist(ctx, *mockPlaylist).
 		Return(mockPlaylist, nil).
 		AnyTimes()
 
@@ -647,7 +647,7 @@ func TestRefresher_ProcessPlayingPlaylist_HoldsPlaybackLockAcrossSyncAndSend(t *
 		Return(mockPlaylist, json.RawMessage(nil), nil).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ctx, *mockPlaylist, false).
+		HydrateDynamicPlaylist(ctx, *mockPlaylist).
 		Return(mockPlaylist, nil).
 		AnyTimes()
 
@@ -754,7 +754,7 @@ func TestRefresher_ForceRefresh_TriggersImmediateSyncBeforeNextTick(t *testing.T
 		Return(mockPlaylist, json.RawMessage(nil), nil).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ctx, *mockPlaylist, false).
+		HydrateDynamicPlaylist(ctx, *mockPlaylist).
 		Return(mockPlaylist, nil).
 		AnyTimes()
 	mockCDP.EXPECT().
@@ -861,7 +861,7 @@ func TestRefresher_ProcessPlayingPlaylist_FallsBackToCachedPlaylistWhenOffline(t
 		AnyTimes()
 	mockOfflineCache.EXPECT().
 		CachedPlaylistForURL(playlistURL).
-		Return(json.RawMessage(cachedRaw), nil, nil).
+		Return(json.RawMessage(cachedRaw), nil).
 		AnyTimes()
 	mockKioskReplay.EXPECT().
 		SyncPlaylist(ctx, []string{"http://example.com/video1.mp4"}).
@@ -925,7 +925,7 @@ func TestRefresher_ProcessPlayingPlaylist_NoCachedFallbackReturnsOriginalError(t
 		AnyTimes()
 	mockOfflineCache.EXPECT().
 		CachedPlaylistForURL(playlistURL).
-		Return(nil, nil, errors.New("offline cache: no playlist saved for this url")).
+		Return(nil, errors.New("offline cache: no playlist saved for this url")).
 		AnyTimes()
 	// Neither must ever be called: with no cached fallback available,
 	// the pass must fail out before reaching sync or CDP resend.
@@ -986,7 +986,7 @@ func TestRefresher_ProcessPlayingPlaylist_KioskReplaySyncFailureDoesNotBlockRefr
 		Return(mockPlaylist, json.RawMessage(nil), nil).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ctx, *mockPlaylist, false).
+		HydrateDynamicPlaylist(ctx, *mockPlaylist).
 		Return(mockPlaylist, nil).
 		AnyTimes()
 	mockKioskReplay.EXPECT().
@@ -1229,7 +1229,7 @@ func TestRefresher_ProcessPlayingPlaylist_DynamicPlaylist(t *testing.T) {
 
 	// Expect DP1 to process dynamic playlist
 	ts.mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ts.ctx, *mockPlaylist, false).
+		HydrateDynamicPlaylist(ts.ctx, *mockPlaylist).
 		Return(mockPlaylist, nil).
 		AnyTimes()
 
@@ -1261,7 +1261,7 @@ func TestRefresher_ProcessPlayingPlaylist_SpecDynamicQueryOnly(t *testing.T) {
 		Return(createMockPlayerStatus(string(commands.CMD_DISPLAY_PLAYLIST), nil, mockPlaylist), nil).
 		AnyTimes()
 	ts.mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ts.ctx, *mockPlaylist, false).
+		HydrateDynamicPlaylist(ts.ctx, *mockPlaylist).
 		Return(mockPlaylist, nil).
 		AnyTimes()
 	ts.mockCDP.EXPECT().
@@ -1521,7 +1521,7 @@ func TestRefresher_ProcessPlayingPlaylist_DP1ProcessDynamicPlaylistError(t *test
 
 	// Expect DP1 to fail processing dynamic playlist
 	ts.mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ts.ctx, *mockPlaylist, false).
+		HydrateDynamicPlaylist(ts.ctx, *mockPlaylist).
 		Return(nil, errors.New("dp1 dynamic processing error")).
 		AnyTimes()
 
@@ -1561,7 +1561,7 @@ func TestRefresher_ProcessPlayingPlaylist_CDPSendError(t *testing.T) {
 		Return(mockPlaylist, json.RawMessage(nil), nil).
 		AnyTimes()
 	ts.mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ts.ctx, *mockPlaylist, false).
+		HydrateDynamicPlaylist(ts.ctx, *mockPlaylist).
 		Return(mockPlaylist, nil).
 		AnyTimes()
 
@@ -1631,7 +1631,7 @@ func TestRefresher_SendCDPRequest_Success(t *testing.T) {
 		Return(mockPlaylist, json.RawMessage(nil), nil).
 		AnyTimes()
 	ts.mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ts.ctx, *mockPlaylist, false).
+		HydrateDynamicPlaylist(ts.ctx, *mockPlaylist).
 		Return(mockPlaylist, nil).
 		AnyTimes()
 
@@ -1713,7 +1713,7 @@ func TestRefresher_Background_ContextCancellation(t *testing.T) {
 		Return(createMockPlaylist(), json.RawMessage(nil), nil).
 		AnyTimes()
 	ts.mockDP1.EXPECT().
-		ProcessDynamicPlaylist(gomock.Any(), *createMockPlaylist(), false).
+		HydrateDynamicPlaylist(gomock.Any(), *createMockPlaylist()).
 		Return(createMockPlaylist(), nil).
 		AnyTimes()
 
@@ -1795,7 +1795,7 @@ func TestRefresher_Background_DoneChannel(t *testing.T) {
 		Return(createMockPlaylist(), json.RawMessage(nil), nil).
 		AnyTimes()
 	ts.mockDP1.EXPECT().
-		ProcessDynamicPlaylist(gomock.Any(), *createMockPlaylist(), false).
+		HydrateDynamicPlaylist(gomock.Any(), *createMockPlaylist()).
 		Return(createMockPlaylist(), nil).
 		AnyTimes()
 
@@ -1913,7 +1913,7 @@ func TestRefresher_HeadlessBoot_CDPConnectsLater(t *testing.T) {
 		Return(mockPlaylist, json.RawMessage(nil), nil).
 		AnyTimes()
 	ts.mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ts.ctx, *mockPlaylist, false).
+		HydrateDynamicPlaylist(ts.ctx, *mockPlaylist).
 		Return(mockPlaylist, nil).
 		AnyTimes()
 
@@ -2402,7 +2402,7 @@ func TestRefresher_StartupLoop_EscalatesToForceCastAfterRepeatedPlayerRejection(
 		Return(mockPlaylist, json.RawMessage(nil), nil).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ctx, *mockPlaylist, false).
+		HydrateDynamicPlaylist(ctx, *mockPlaylist).
 		Return(mockPlaylist, nil).
 		AnyTimes()
 
@@ -2470,7 +2470,7 @@ func TestRefresher_URLRefresh_PreparesAndUsesWithPlayerPush(t *testing.T) {
 		Return(pl, json.RawMessage(nil), nil).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ctx, *pl, false).
+		HydrateDynamicPlaylist(ctx, *pl).
 		Return(pl, nil).
 		AnyTimes()
 	mockCDP.EXPECT().
@@ -2526,7 +2526,7 @@ func TestRefresher_URLRefresh_SkipsObsoleteResultAfterAuthorityChange(t *testing
 		}).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ctx, *pl, false).
+		HydrateDynamicPlaylist(ctx, *pl).
 		Return(pl, nil).
 		AnyTimes()
 	mockCDP.EXPECT().Send(gomock.Any(), gomock.Any()).Times(0)
@@ -2586,7 +2586,7 @@ func TestRefresher_URLRefresh_SkipsObsoleteStatusAfterAuthorityChange(t *testing
 		Return(createMockPlaylist(), json.RawMessage(nil), nil).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ctx, *createMockPlaylist(), false).
+		HydrateDynamicPlaylist(ctx, *createMockPlaylist()).
 		Return(createMockPlaylist(), nil).
 		AnyTimes()
 	mockCDP.EXPECT().Send(gomock.Any(), gomock.Any()).Times(0)
@@ -2637,7 +2637,7 @@ func TestRefresher_DisplayAtCacheRebuild_ForceCasts(t *testing.T) {
 		Return(pl, json.RawMessage(nil), nil).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ctx, *pl, false).
+		HydrateDynamicPlaylist(ctx, *pl).
 		Return(pl, nil).
 		AnyTimes()
 	mockCDP.EXPECT().
@@ -2816,7 +2816,7 @@ func TestRefresher_StaticInlineDisplayAt_DoesNotOverwriteSchedulerCache(t *testi
 		Return(*pl).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(gomock.Any(), gomock.Any(), gomock.Any()).
+		HydrateDynamicPlaylist(gomock.Any(), gomock.Any()).
 		Times(0)
 	mockCDP.EXPECT().Send(gomock.Any(), gomock.Any()).Times(0)
 
@@ -2871,7 +2871,7 @@ func TestRefresher_StaticInlineRestoredPending_DoesNotResumeWithoutPlayerIdentit
 		Return(*pl).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(gomock.Any(), gomock.Any(), gomock.Any()).
+		HydrateDynamicPlaylist(gomock.Any(), gomock.Any()).
 		Times(0)
 	mockCDP.EXPECT().Send(gomock.Any(), gomock.Any()).Times(0)
 
@@ -2918,7 +2918,7 @@ func TestRefresher_StaticInlineRestoredPending_DoesNotResumeEmptyActiveSet(t *te
 		Return(*emptyActive).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(gomock.Any(), gomock.Any(), gomock.Any()).
+		HydrateDynamicPlaylist(gomock.Any(), gomock.Any()).
 		Times(0)
 	mockCDP.EXPECT().Send(gomock.Any(), gomock.Any()).Times(0)
 
@@ -2973,7 +2973,7 @@ func TestRefresher_StaticInlineRestoredPending_DoesNotOverwriteNewerAcceptedCast
 		Return(*newerActive).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(gomock.Any(), gomock.Any(), gomock.Any()).
+		HydrateDynamicPlaylist(gomock.Any(), gomock.Any()).
 		Times(0)
 	mockCDP.EXPECT().Send(gomock.Any(), gomock.Any()).Times(0)
 
@@ -3026,7 +3026,7 @@ func TestRefresher_StaticInlineRestoredPending_IgnoresNonScheduledStatus(t *test
 		Return(*plain).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(gomock.Any(), gomock.Any(), gomock.Any()).
+		HydrateDynamicPlaylist(gomock.Any(), gomock.Any()).
 		Times(0)
 	mockCDP.EXPECT().Send(gomock.Any(), gomock.Any()).Times(0)
 
@@ -3069,7 +3069,7 @@ func TestRefresher_PrepareSendFailure_RestoresSchedulerCache(t *testing.T) {
 		Return(pl, json.RawMessage(nil), nil).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ctx, *pl, false).
+		HydrateDynamicPlaylist(ctx, *pl).
 		Return(pl, nil).
 		AnyTimes()
 	mockCDP.EXPECT().
@@ -3126,7 +3126,7 @@ func TestRefresher_PlayerReject_RestoresSchedulerCache(t *testing.T) {
 		Return(pl, json.RawMessage(nil), nil).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ctx, *pl, false).
+		HydrateDynamicPlaylist(ctx, *pl).
 		Return(pl, nil).
 		AnyTimes()
 	mockCDP.EXPECT().
@@ -3224,7 +3224,7 @@ func TestRefresher_MalformedPlayerResponse_RestoresSchedulerCache(t *testing.T) 
 		Return(pl, json.RawMessage(nil), nil).
 		AnyTimes()
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ctx, *pl, false).
+		HydrateDynamicPlaylist(ctx, *pl).
 		Return(pl, nil).
 		AnyTimes()
 	mockCDP.EXPECT().

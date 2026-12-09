@@ -147,6 +147,35 @@ expect "no DDC/CI display" '^== Brightness +NO-DDC +no DDC/CI display found' "$o
 out=$(FF_TEST_DDC=no-read check brightness) && fail "an unreadable VCP 10 passed"
 expect "unreadable brightness" '^== Brightness +FAIL +a DDC/CI display answers but' "$out"
 
+# --- ship: the shipping settings before anything is measured (ff1-burnin.sh
+# runs it before the page opens; item 7 above stays the verdict).
+echo 40 > "$tmp_dir/brightness"; echo 40 > "$tmp_dir/contrast"; echo 30 > "$tmp_dir/panel-volume"; echo 1 > "$tmp_dir/mute"
+: > "$tmp_dir/ddcutil.log"
+out=$(FF_TEST_DDC=follow check ship) || fail "a panel that takes its shipping settings did not ship:
+$out"
+expect "ship line" '^ship: brightness 95 of 95 \(max 100, found at 40, contrast found at 40/100\); contrast 50/100, color preset x05, gain R 48/100 G 50/100 B 44/100, panel volume 100/100, mute x02$' "$out"
+[ "$(cat "$tmp_dir/brightness") $(cat "$tmp_dir/contrast") $(cat "$tmp_dir/panel-volume") $(cat "$tmp_dir/mute")" = "95 50 100 2" ] || \
+  fail "ship did not leave the panel at its shipping settings"
+grep -Eq 'setvcp .* (14|16|18|1A) ' "$tmp_dir/ddcutil.log" && fail "ship set the color preset or a gain"
+# Already there: nothing is written.
+: > "$tmp_dir/ddcutil.log"
+out=$(FF_TEST_DDC=follow check ship) || fail "a panel already at its shipping settings did not ship:
+$out"
+grep -q setvcp "$tmp_dir/ddcutil.log" && fail "ship wrote to a panel already at its shipping settings"
+# A setting the board will not take, or a brightness it will not take: 1.
+echo 40 > "$tmp_dir/contrast"
+out=$(FF_TEST_DDC=follow FF_TEST_DDC_DEFAULTS=stuck check ship) && fail "ship passed a contrast the board did not take"
+expect "ship, a setting not taken" '; not taken: contrast 50 \(reads 40/100\)$' "$out"
+echo 40 > "$tmp_dir/brightness"
+out=$(FF_TEST_DDC=no-return check ship) && fail "ship passed a brightness the panel did not take"
+expect "ship, brightness not taken" '^ship: brightness 40 of 95 \(max 100, found at 40, contrast found at ' "$out"
+# No DDC/CI: 3, and the panel is measured as it is.
+rc=0; out=$(FF_TEST_DDC=no-display check ship) || rc=$?
+[ "$rc" = 3 ] || fail "ship without DDC/CI returned $rc, not 3"
+expect "ship without DDC/CI" '^ship: no DDC/CI brightness' "$out"
+rm -f "$tmp_dir/contrast" "$tmp_dir/panel-volume" "$tmp_dir/mute"
+echo 95 > "$tmp_dir/brightness" # where item 7 left it, for the record case below
+
 # The speaker cases below are the tones alone; the music cases name a clip.
 export FF_SPEAKER_MUSIC="$tmp_dir/no-music.ogg"
 

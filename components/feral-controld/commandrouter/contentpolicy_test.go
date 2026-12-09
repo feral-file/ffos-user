@@ -65,6 +65,16 @@ func passthroughCastPlan(_ context.Context, playlist dp1.Playlist, _ json.RawMes
 	return dp1.CastPlan{Segments: segments}
 }
 
+// passthroughDownloadPlan is ResolveSeriesDownloadPlan's counterpart: nothing
+// to expand, every item in document order.
+func passthroughDownloadPlan(ctx context.Context, playlist dp1.Playlist, raw json.RawMessage, _ bool) (dp1.CastPlan, []int) {
+	order := make([]int, len(playlist.Items))
+	for i := range order {
+		order[i] = i
+	}
+	return passthroughCastPlan(ctx, playlist, raw, nil, 0), order
+}
+
 func newPolicyHandler(t *testing.T) (commandrouter.Handler, *mocks.MockCDP, *contentpolicy.Store) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
