@@ -487,7 +487,9 @@ FEATURES="UseOzonePlatform,VaapiVideoDecoder,VaapiIgnoreDriverChecks,Vulkan,Defa
 screen_once() {
   rm -rf "$RUN_DIR/browser"
   [ -f "$RUN_DIR/browser.log" ] && mv -f "$RUN_DIR/browser.log" "$RUN_DIR/browser.log.1"
+  # Use the same AMD compression setting as the production display workers.
   XCURSOR_PATH="$RUN_DIR/cursors" XCURSOR_THEME=default XCURSOR_SIZE=24 \
+    AMD_DEBUG=nodcc \
     cage -s -- /usr/bin/feral-display --cef \
     "--ffos-start-url=http://127.0.0.1:$BURNIN_PORT/burnin/index.html" \
     --no-sandbox \
