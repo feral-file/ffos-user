@@ -1,11 +1,81 @@
 package offlinecache
 
 import (
+	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
+
+	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
 )
+
+type probeTestExec struct {
+	args []string
+}
+
+func (e *probeTestExec) CommandContext(ctx context.Context, _ string, args ...string) wrapper.ExecCmd {
+	e.args = args
+	return &probeTestCmd{ctx: ctx}
+}
+
+type probeTestCmd struct {
+	fakeExecCmd
+	ctx context.Context
+}
+
+func (c *probeTestCmd) Wait() error {
+	<-c.ctx.Done()
+	return c.ctx.Err()
+}
+
+func (c *probeTestCmd) Terminate() error { return os.ErrProcessDone }
+
+func TestDownloader_FreshProbeReplacesTheCaptureProcessAndClearsItsProfile(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	profile := filepath.Join(root, "l1-probe")
+	marker := filepath.Join(root, "capture-data")
+	require.NoError(t, os.WriteFile(marker, []byte("capture data"), 0600))
+
+	exec := &probeTestExec{}
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	d := NewDownloader(DefaultHeadlessBinaryPath, root, port, time.Hour, HeadlessLimits{},
+		exec, wrapper.NewOS(), wrapper.NewClock(), wrapper.NewHTTPClient(), zaptest.NewLogger(t)).(*downloader)
+	defer func() { _ = d.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := d.Acquire(ctx)
+	require.NoError(t, err)
+	d.Release()
+
+	require.NoError(t, os.Mkdir(profile, dirPerm))
+	require.NoError(t, os.WriteFile(filepath.Join(profile, "stale"), nil, 0600))
+	_, err = d.acquire(ctx, true)
+	require.NoError(t, err)
+	require.Contains(t, exec.args, "--user-data-dir="+profile)
+	require.NoFileExists(t, filepath.Join(profile, "stale"))
+	d.release(true)
+
+	_, err = d.Acquire(ctx)
+	require.NoError(t, err)
+	require.Contains(t, exec.args, "--user-data-dir="+root)
+	require.NoDirExists(t, profile)
+	require.FileExists(t, marker)
+	d.Release()
+}
 
 // fakeExecCmd is a bare wrapper.ExecCmd stand-in used only to give
 // downloader.cmd a distinguishable non-nil value in white-box tests —
@@ -19,6 +89,7 @@ func (f *fakeExecCmd) Wait() error                     { return nil }
 func (f *fakeExecCmd) Output() ([]byte, error)         { return nil, nil }
 func (f *fakeExecCmd) CombinedOutput() ([]byte, error) { return nil, nil }
 func (f *fakeExecCmd) Pid() int                        { return 0 }
+func (f *fakeExecCmd) Terminate() error                { return nil }
 
 // TestDownloader_ReapCompleted_DoesNotClobberNewerGeneration is a
 // white-box regression test (package offlinecache, not offlinecache_test

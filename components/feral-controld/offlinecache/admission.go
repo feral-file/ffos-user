@@ -32,8 +32,8 @@ import (
 //   - firmware: thermal shutdown at Tjmax 95°C.
 const (
 	// WatchdogCriticalCPUTempC / WatchdogCriticalMemoryPercent mirror
-	// feral-watchdog's own action thresholds (cpu.go's
-	// CPU_CRITICAL_TEMPERATURE, ram.go's RAM_CRITICAL_THRESHOLD). Every
+	// feral-watchdog's own action thresholds (thermal.go's
+	// cpuHoldTemperature, ram.go's RAM_CRITICAL_THRESHOLD). Every
 	// threshold below is expressed as a DERIVED berth beneath them rather
 	// than as an independent magic number, so the gate provably acts
 	// earlier than the layer it is protecting against and the

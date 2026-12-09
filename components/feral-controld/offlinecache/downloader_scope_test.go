@@ -169,13 +169,16 @@ func (ts *downloaderTestSetup) expectCgroupReadRaw(content string, err error) {
 // contract, so backstop kills (procCancel) are observable too. procCtx
 // points at the context the spawn received.
 func (ts *downloaderTestSetup) expectScopedStart(t *testing.T) (spawnArgs *[]string, procCtx *context.Context, releaseWait func()) {
+	return ts.expectScopedBrowserStart(t, mocks.NewMockExecCmd(ts.ctrl))
+}
+
+func (ts *downloaderTestSetup) expectScopedBrowserStart(t *testing.T, mockCmd *mocks.MockExecCmd) (spawnArgs *[]string, procCtx *context.Context, releaseWait func()) {
 	t.Helper()
 	exited := make(chan struct{})
 	var exitOnce sync.Once
 	var args []string
 	var captured context.Context
 
-	mockCmd := mocks.NewMockExecCmd(ts.ctrl)
 	mockCmd.EXPECT().Start().Return(nil).Times(1)
 	mockCmd.EXPECT().Pid().Return(scopeTestPID).AnyTimes()
 	mockCmd.EXPECT().Wait().DoAndReturn(func() error {
@@ -204,6 +207,62 @@ func (ts *downloaderTestSetup) expectScopedStart(t *testing.T) (spawnArgs *[]str
 	}, nil).Times(1)
 
 	return &args, &captured, func() { exitOnce.Do(func() { close(exited) }) }
+}
+
+func TestDownloader_ScopedFeralDisplayClosesBrowserBeforeStoppingScope(t *testing.T) {
+	for _, graceful := range []bool{true, false} {
+		t.Run(fmt.Sprintf("graceful=%t", graceful), func(t *testing.T) {
+			const unit = "feral-offline-capture-1.scope"
+			ts := setupScopedDownloader(t)
+			ts.t = t
+			ts.downloader = offlinecache.NewDownloader(
+				offlinecache.DefaultHeadlessBinaryPath, "/tmp/offline-cache-headless", 9223,
+				time.Minute, scopeTestLimits(), ts.mockExec, ts.mockOS, wrapper.NewClock(), ts.mockHTTP, zaptest.NewLogger(t),
+			)
+			ts.expectScopeProbe(nil)
+			ts.expectCgroupReadInScope(unit)
+			cmd := mocks.NewMockExecCmd(ts.ctrl)
+			_, _, releaseWait := ts.expectScopedBrowserStart(t, cmd)
+			terminate := cmd.EXPECT().Terminate().DoAndReturn(func() error {
+				if graceful {
+					releaseWait()
+				}
+				return nil
+			})
+			stopStarted := make(chan struct{})
+			allowStop := make(chan struct{})
+			stop := mocks.NewMockExecCmd(ts.ctrl)
+			ts.mockExec.EXPECT().CommandContext(gomock.Any(), "systemctl", "--user", "stop", "feral-offline-capture-1.scop[e]").After(terminate).Return(stop)
+			stop.EXPECT().CombinedOutput().DoAndReturn(func() ([]byte, error) {
+				close(stopStarted)
+				<-allowStop
+				if !graceful {
+					releaseWait()
+				}
+				return nil, nil
+			})
+			_, err := ts.downloader.Acquire(context.Background())
+			require.NoError(t, err)
+			closed := make(chan error, 1)
+			go func() { closed <- ts.downloader.Close() }()
+			select {
+			case <-stopStarted:
+			case <-time.After(2 * time.Second):
+				close(allowStop)
+				t.Fatal("capture scope cleanup did not start")
+			}
+			if graceful {
+				select {
+				case <-closed:
+					close(allowStop)
+					t.Fatal("Close returned before scope cleanup finished")
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+			close(allowStop)
+			require.NoError(t, <-closed)
+		})
+	}
 }
 
 // expectWrappedPlainStart is expectSuccessfulStart for the degraded path:
