@@ -642,6 +642,7 @@ The setupd one-attempt BLE refresh variant (`RefreshRetries::Single`) is intenti
 3. `sysmetrics` signal body is a JSON-encoded byte slice. Consumers unmarshal it into the metrics struct. Adding fields to the struct is safe; removing or renaming fields is a breaking change.
    - `gpu.gpu_busy` is the driver-reported utilization field and should be preferred by app consumers when they need a direct busy percentage.
    - `gpu.current_frequency / gpu.max_frequency` remains available as a clock-ratio fallback, but it is not a substitute for actual utilization.
+   - `dimm` and `nvme` (`{current_temperature, critical_temperature}`, Celsius, the limit being the one the part's own sensor reports, 0 if none) are optional: present only while sys-monitord has a current reading. `feral-watchdog` holds playback on `dimm`; a consumer must treat a missing object as "no reading", not as 0.
 4. `connectivity_change` signal body is a single `bool`. It must stay a single `bool`. If more data is needed, add a new signal rather than replacing this one.
 5. The claim QR `device_info` string is a single pipe-delimited field list kept byte-identical to the pre-merge format. Do not reorder or re-encode it without a coordinated mobile-app release.
 6. The LAN hub `POST /api/cast` accepts exactly the same command envelope as the relayer, and both paths share `commandrouter`. Do not diverge them without explicit justification.
