@@ -69,6 +69,14 @@ PART_FALLBACK_C = 85.0               # a DIMM or NVMe whose sensor gives no limi
 # The throttler word of gpu_metrics on this SoC (the kernel's
 # smu13_driver_if_yellow_carp.h): bits 0-3 are power caps (SPL, fast PPT, slow
 # PPT, slow PPT APU), 4-6 thermal limits (core, GFX, SoC), 9-10 PROCHOT.
+# The bits are recorded as the firmware gives them, and they are not equal
+# witnesses. The power caps show: a loaded bench unit read 0x2 nearly every
+# second. The thermal bits do NOT show on the firmware measured (PMFW
+# 69.63.0, docs/evidence/factory-aging-thermal-20261209 runs 3 and 4): with
+# the chip held at its thermal limit, no thermal bit in 1447 samples at
+# 50 Hz. So a zero here is no proof that a unit was never thermally limited.
+# What shows thermal limiting in a record is the chip flat at the firmware's
+# limit while power sits under its cap and the power-cap seconds fall away.
 THERMAL_BITS = 0x670
 POWER_BITS = 0x00F
 
@@ -362,6 +370,8 @@ def points(rows, started, interval=POINT_SECONDS):
             "dimm": mean(r["dimm"] for r in part),
             "nvme": mean(r["nvme"] for r in part),
             "power": mean(r["power"] for r in part),
+            # (See THERMAL_BITS: on the firmware measured the thermal count
+            # stays 0 even while the chip is thermally limited.)
             # Seconds of the point with a thermal bit set, and with a power
             # cap set: when a unit reaches its limit and how often, not only
             # for how long in all.

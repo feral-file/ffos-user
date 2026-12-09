@@ -65,10 +65,17 @@ results stick when a run ends:
 - `thermal-minutes.csv`: one line a minute of maxima while an aging screen
   shows outside a run.
 
-The SoC's own reason for holding back comes from amdgpu's `gpu_metrics`
-(revision 2.1 only; another revision is refused, and the record then has no
-throttler data). It tells a power cap from a thermal limit, which no
-temperature reading can.
+The SoC's throttler word comes from amdgpu's `gpu_metrics` (revision 2.1
+only; another revision is refused, and the record then has no throttler
+data). Its power-cap bits can be trusted: a loaded unit shows them nearly
+every second. **Its thermal bits cannot.** On the firmware measured, the
+chip held at its thermal limit set none of them (evidence runs 3 and 4), so
+"0 seconds at a thermal limit" proves nothing. A record shows thermal
+limiting another way: the chip's temperature flat at the firmware's limit
+(90 °C in the bench unit's BIOS), SoC power under its cap, the power-cap
+seconds falling toward zero, and the work rates (frames, loops) dropping,
+all while the load is still on. The thermal bits stay in the record as the
+firmware gave them, in case another firmware sets them.
 
 The summary shows the newest complete run on disk, also one from an earlier
 session, so a unit that was aged, moved and powered on again can still be
@@ -130,7 +137,7 @@ app older than this cannot read the pages.
 ## Not done here
 
 Runtime thermal control. On the bench unit the SoC was held at 30 W by its
-firmware (the BIOS sets 30 W and 90 °C) and never reported a thermal limit, while the DIMM, which the fan
+firmware (the BIOS sets 30 W and 90 °C) and stayed at least 6 °C under that limit, while the DIMM, which the fan
 does not answer, ran close to its critical temperature. Fielded units run
 24 × 7 and the watchdog acts on the CPU temperature alone. What to publish
 (`feral-sys-monitord`) and what to act on (`feral-watchdog`) should be
