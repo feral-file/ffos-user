@@ -39,9 +39,11 @@ first ten minutes of a session) is unchanged.
 - `users/feralfile/burnin/load/thermal/index.html` is the load. It posts its
   counters (frames, worker loops, decoded clip frames, a lost GPU context)
   every second; the sampler takes the differences.
-- `users/feralfile/burnin/index.html` asks for a run (`POST /thermal/start`),
-  shows the phase `thermal.json` names, tells the sampler when the screen is
-  left (`POST /thermal/stop`), and draws the record's QR pages.
+- `users/feralfile/burnin/index.html` names the run it wants in every
+  `POST /state` report while item 9 shows (and none after it is left),
+  shows the phase `thermal.json` names, and draws the record's QR pages.
+  The sampler follows the latest report: a state said again every 5 s, not
+  a start and a stop that could overwrite each other.
   `burnin.js` holds each phase's load (`PHASE_PARAMS`) and `LOAD_VERSION`.
 
 **`LOAD_VERSION` must be raised with any change to the load** (the load page

@@ -548,7 +548,7 @@ mkdir -p "$RUN_DIR" "$WWW"
 # Nothing of a run before this one (the service restarted): the page's report
 # and a request are only good for the script that was there to take them.
 rm -f "$RUN_DIR/hardware.json" "$RUN_DIR/hardware.request" "$RUN_DIR/hardware.runs" "$RUN_DIR/screen" "$RUN_DIR/aging-sound.pid" "$RUN_DIR/hardware.busy" \
-  "$RUN_DIR/thermal.start" "$RUN_DIR/thermal.stop" "$RUN_DIR/thermal.report" "$RUN_DIR/copy.request" "$WWW/thermal.json"
+  "$RUN_DIR/thermal.want" "$RUN_DIR/thermal.report" "$RUN_DIR/copy.request" "$WWW/thermal.json"
 ln -sfn "$HOME_DIR/burnin" "$WWW/burnin"
 ln -sfn "$HOME_DIR/display-check" "$WWW/display-check"
 blank_cursors "$RUN_DIR/cursors" || echo "ff1-burnin: no blank cursor theme; cage may show its pointer" >&2

@@ -7,7 +7,7 @@ phases, recorded once a second, so that an aging standard can later be set on
 the records server from what units really do. This process owns all of it:
 
   - the run: its clock and phases. The page asks for a run and for its end
-    (RUN_DIR/thermal.start, thermal.stop, written by ff1-burnin-server.py)
+    (RUN_DIR/thermal.want, written by ff1-burnin-server.py from the page's reports)
     and then only follows WWW/thermal.json, which is rewritten every second;
   - the record: thermal.csv (one line a second) and thermal-<run>.json (the
     summary, rewritten when each phase ends) in the session folder, and one
@@ -452,6 +452,7 @@ class Sampler:
         self.hold = None              # the part a stop holds the load for
         self.stop = {p: Debounce() for p in PARTS}
         self.run = None
+        self.ended = set()            # runs begun this session: none is begun twice
         self.record = self.newest_on_disk()
         self.last_end = None
         self.last_t = None
@@ -467,16 +468,24 @@ class Sampler:
             return time.monotonic()
 
     # -- what the page and the script left for us --
-    def take(self, name):
-        path = os.path.join(self.a.run_dir, name)
-        text = read_text(path)
-        if text is None:
-            return None
+    def wanted(self, now):
+        """The run the page wants now: (fresh, id or None).
+
+        The page states what it wants, it does not send commands: every
+        /state report (on each change of screen and every 5 s) carries the
+        run of item 9, or none, and ff1-burnin-server.py writes the latest to
+        RUN_DIR/thermal.want. Only the latest matters, so reports that
+        overwrite each other, arrive within one tick or arrive out of order
+        lose nothing: the next one says it again. Start and stop commands in
+        files of their own did lose each other (PR #577 review F3, F4)."""
+        text = read_text(os.path.join(self.a.run_dir, "thermal.want"))
         try:
-            os.remove(path)
-        except OSError:
-            pass
-        return text if re.fullmatch(r"[a-z0-9]{6}", text) else None
+            run_id, at = text.split()
+            if not 0 <= now - float(at) < REPORT_FRESH:
+                return False, None
+            return True, run_id if re.fullmatch(r"[a-z0-9]{6}", run_id) else None
+        except (AttributeError, ValueError):
+            return False, None
 
     def screen(self, now):
         text = read_text(os.path.join(self.a.run_dir, "screen"))
@@ -505,8 +514,7 @@ class Sampler:
 
     # -- a run --
     def begin(self, run_id, now, sample):
-        if self.run:
-            self.end("replaced", now)
+        self.ended.add(run_id)
         self.run = {
             "id": run_id, "started": now, "phase": 0, "phase_started": now, "rows": [],
             "seen": now, "counters": None, "advance": {}, "stops": [],
@@ -631,14 +639,16 @@ class Sampler:
         sample = self.sensors.sample()
         screen = self.screen(now)
 
-        stop_id, start_id = self.take("thermal.stop"), self.take("thermal.start")
-        if stop_id and self.run and stop_id == self.run["id"]:
+        # The run follows what the page wants. A fresh report that names no
+        # run, or another one, ends this one (item 9 was left). A report
+        # gone stale ends nothing here: the load page's own silence does,
+        # as a fault. A run is begun once: when its hour is over the page
+        # still names it, and it must not start again.
+        fresh, want = self.wanted(now)
+        if self.run and fresh and want != self.run["id"]:
             self.end("key", now)
-        # Enter and a key within one tick leave both files: the run was
-        # cancelled before it began, so it is not begun (it would find no
-        # load page and latch a stopped load on a healthy unit).
-        if start_id and start_id != stop_id and self.hold != "chip":
-            self.begin(start_id, now, sample)
+        if want and not self.run and want not in self.ended and self.hold != "chip":
+            self.begin(want, now, sample)
 
         over = over_limit(sample, self.limits)
         fired = [p for p in PARTS if self.stop[p].feed(p in over)]

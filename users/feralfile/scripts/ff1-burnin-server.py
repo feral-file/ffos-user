@@ -13,15 +13,16 @@ page has to tell the script and the thermal sampler:
                                      the same file to know the report is
                                      fresh. Never the wall clock, which
                                      timesyncd may step on this boot.
+                                     With "run": "<id>" while menu item 9
+                                     wants a thermal run (none otherwise),
+                                     written the same way to
+                                     RUN_DIR/thermal.want for the thermal
+                                     sampler (ff1-thermal.py), which owns
+                                     the run and follows the latest report.
   POST /run/hardware {"id": "<id>"}  run the unit checks. Written to
                                      RUN_DIR/hardware.request; the script's
                                      main loop picks it up and reports the id
                                      back in status.json when that run is done.
-  POST /thermal/start {"id": "<run>"}
-  POST /thermal/stop {"id": "<run>"}  menu item 9 was opened, or left. Written
-                                     to RUN_DIR/thermal.start and thermal.stop
-                                     for the thermal sampler (ff1-thermal.py),
-                                     which owns the run.
   POST /thermal/report {"run", "frames", "loops", "clip", "lost"}
                                      the load page's counters, every second.
                                      Written to RUN_DIR/thermal.report with
@@ -95,23 +96,20 @@ class Handler(SimpleHTTPRequestHandler):
                 screen = data.get("screen")
                 if not isinstance(screen, str) or not SCREEN_RE.match(screen):
                     return self.reply(400)
-                write_whole(
-                    os.path.join(self.run_dir, "screen"),
-                    f"{screen} {uptime_seconds(self.uptime_file)}\n",
-                )
+                # The thermal run the page wants while item 9 shows, or none.
+                # A state, said again with every report, not a command: the
+                # sampler (ff1-thermal.py) follows the latest one.
+                run_id = data.get("run", "")
+                if not isinstance(run_id, str) or (run_id and not RUN_RE.match(run_id)):
+                    return self.reply(400)
+                up = uptime_seconds(self.uptime_file)
+                write_whole(os.path.join(self.run_dir, "screen"), f"{screen} {up}\n")
+                write_whole(os.path.join(self.run_dir, "thermal.want"), f"{run_id or '-'} {up}\n")
             elif self.path == "/run/hardware":
                 run_id = data.get("id")
                 if not isinstance(run_id, str) or not ID_RE.match(run_id):
                     return self.reply(400)
                 write_whole(os.path.join(self.run_dir, "hardware.request"), run_id + "\n")
-            elif self.path in ("/thermal/start", "/thermal/stop"):
-                # Menu item 9 asks the thermal sampler (ff1-thermal.py) for a
-                # run under the page's id, and for its end. The sampler owns
-                # the run; the page only follows WWW/thermal.json.
-                run_id = data.get("id")
-                if not isinstance(run_id, str) or not RUN_RE.match(run_id):
-                    return self.reply(400)
-                write_whole(os.path.join(self.run_dir, self.path[1:].replace("/", ".")), run_id + "\n")
             elif self.path == "/thermal/report":
                 # The load page's counters since it loaded, with the uptime
                 # they arrived at: the sampler takes the differences and

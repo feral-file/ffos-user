@@ -131,8 +131,6 @@ async function readThermal() {
   } catch (e) { /* keep the last one */ }
 }
 setInterval(readThermal, 1000);
-const post = (path, body) => fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify(body) }).catch(() => {});
 const sleep = (seconds, t) => Promise.race([new Promise(r => setTimeout(r, seconds * 1000)), t.gone]);
 
 // --- the state and its one screen -------------------------------------------
@@ -184,9 +182,20 @@ frame.addEventListener('load', () => {
 // POST /state: on every change and every 5 s. The script counts aging time
 // only while the last report names an aging screen and is under 15 s old, so
 // a page that died stops the count by itself.
+// wantRun: the thermal run item 9 wants, '' for none. It goes with every
+// report, so the sampler follows a state said again every 5 s and not a
+// start and a stop that could overtake or overwrite each other.
+let wantRun = '';
+// Reports go out one after another, each with the state at the time it was
+// asked for: two sent at once travel on two connections and may land in
+// reverse order, and the sampler would then follow the older state (a run
+// just begun, ended at once and never begun again). A request that hangs is
+// given up after 4 s, so it cannot hold the ones behind it.
+let reporting = Promise.resolve();
 function report() {
-  fetch('/state', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ screen: state.screen }) }).catch(() => {});
+  const body = JSON.stringify({ screen: state.screen, run: wantRun });
+  reporting = reporting.then(() => fetch('/state', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body, signal: AbortSignal.timeout(4000) }).catch(() => {}));
 }
 setInterval(report, 5000);
 
@@ -639,18 +648,20 @@ async function held(t) {
   if (shown && !t.cancelled) hideAll();
 }
 
-// thermalRun(t): menu item 9. Asks the sampler for a run under a new id and
+// thermalRun(t): menu item 9. Names a new run in its reports (wantRun) and
 // shows the phase it names until the run is over (its hour is done, or the
 // sampler ended it), then goes on with the aging loop until a key. The clock
-// is the sampler's: this only follows thermal.json. Leaving the screen tells
-// the sampler, which ends the run and keeps what was recorded.
+// is the sampler's: this only follows thermal.json. Once the screen is left
+// the reports name no run, and the sampler ends it and keeps what was
+// recorded.
 async function thermalRun(t) {
   await measureRefresh(t);
   await held(t);
   if (t.cancelled) return;
   const id = B.newRunId(Math.random), asked = mono();
-  post('/thermal/start', { id });
-  t.cleanups.push(() => { dotNote = ''; post('/thermal/stop', { id }); });
+  wantRun = id; report();
+  // enter() reports right after the cancel, so the sampler hears at once.
+  t.cleanups.push(() => { dotNote = ''; wantRun = ''; });
   let shown = '', mine = false;
   while (!t.cancelled) {
     const run = thermal && thermal.run;

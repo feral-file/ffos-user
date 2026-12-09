@@ -433,14 +433,18 @@ for ip in $(hostname -I 2>/dev/null); do
   curl -s -m 2 -o /dev/null "http://$ip:$port/burnin/index.html" && fail "the server answers on $ip: it must bind loopback only"
 done
 # The thermal sampler's three: a run asked for and ended, and the load's counters.
-[ "$(post /thermal/start '{"id":"abc123"}')" = 204 ] && [ "$(cat "$RUN_DIR/thermal.start")" = abc123 ] || fail "POST /thermal/start"
-[ "$(post /thermal/stop '{"id":"abc123"}')" = 204 ] && [ "$(cat "$RUN_DIR/thermal.stop")" = abc123 ] || fail "POST /thermal/stop"
+[ "$(cat "$RUN_DIR/thermal.want")" = "- 1234" ] || fail "POST /state with no run must write '- <uptime>' to thermal.want: $(cat "$RUN_DIR/thermal.want")"
+[ "$(post /state '{"screen":"item-9","run":"abc123"}')" = 204 ] && [ "$(cat "$RUN_DIR/thermal.want")" = "abc123 1234" ] || fail "POST /state must write the wanted run"
+[ "$(post /state '{"screen":"menu","run":""}')" = 204 ] && [ "$(cat "$RUN_DIR/thermal.want")" = "- 1234" ] || fail "POST /state with an empty run wants none"
+[ "$(post /thermal/start '{"id":"abc123"}')" = 404 ] && [ "$(post /thermal/stop '{"id":"abc123"}')" = 404 ] || fail "there is no start or stop command"
 [ "$(post /thermal/report '{"run":"abc123","frames":11,"loops":4000,"clip":30,"lost":false}')" = 204 ] || fail "POST /thermal/report"
 [ "$(cat "$RUN_DIR/thermal.report")" = "abc123 11 4000 30 0 1234" ] || fail "POST /thermal/report must write '<run> <frames> <loops> <clip> <lost> <uptime>': $(cat "$RUN_DIR/thermal.report")"
 [ "$(post /thermal/report '{"run":"abc123","frames":12,"loops":4000,"clip":30,"lost":true}')" = 204 ] && [ "$(cut -d' ' -f5 "$RUN_DIR/thermal.report")" = 1 ] || fail "a lost context must be reported"
-for bad in '{"id":"ABC123"}' '{"id":"abc12"}' '{"id":"abc1234"}' '{"id":"../x.."}' '{}'; do
-  [ "$(post /thermal/start "$bad")" = 400 ] || fail "POST /thermal/start must refuse $bad"
+for bad in ABC123 abc12 abc1234 ../x..; do
+  [ "$(post /state "{\"screen\":\"item-9\",\"run\":\"$bad\"}")" = 400 ] || fail "POST /state must refuse the run $bad"
 done
+[ "$(post /state '{"screen":"item-9","run":5}')" = 400 ] || fail "POST /state must refuse a run that is not text"
+[ "$(cat "$RUN_DIR/thermal.want")" = "- 1234" ] && [ "$(cat "$RUN_DIR/screen")" = "menu 1234" ] || fail "a refused report must change nothing"
 for bad in '{"run":"abc123","frames":-1,"loops":0,"clip":0}' '{"run":"abc123","frames":"1","loops":0,"clip":0}' '{"run":"abc123","frames":1.5,"loops":0,"clip":0}' \
   '{"run":"abc123","frames":true,"loops":0,"clip":0}' '{"run":"abc123","frames":1}' '{"run":"x","frames":1,"loops":0,"clip":0}'; do
   [ "$(post /thermal/report "$bad")" = 400 ] || fail "POST /thermal/report must refuse $bad"
@@ -531,14 +535,20 @@ class Rig:
         self.counts = {"frames": 0, "loops": 0, "clip": 0}
         self.rates = {"frames": 11, "loops": 4000, "clip": 30}
         self.lost = 0
+        self.want = "-"
 
     def start(self, run_id):
-        open(self.a.run_dir + "/thermal.start", "w").write(run_id + "\n")
+        self.want = run_id
+
+    def leave(self):
+        self.want = "-"
 
     def step(self, n=1, report=True, screen="item-9"):
         for _ in range(n):
             self.now += 1
             open(self.a.run_dir + "/screen", "w").write(f"{screen} {self.now}")
+            if self.want is not None:
+                open(self.a.run_dir + "/thermal.want", "w").write(f"{self.want} {self.now}")
             if report and self.s.run:
                 for k in self.counts:
                     self.counts[k] += self.rates[k]
@@ -590,15 +600,22 @@ if vector:
 
 # A key in the first minute ends the run; too short to replace the finished hour.
 r.start("short1"); r.step(20)
-open(r.a.run_dir + "/thermal.stop", "w").write("short1\n"); r.step(1)
+r.leave(); r.step(1)
 j = r.json(); assert j["run"] is None and j["record"]["run"] == "ABC123", "a stray Enter must not replace a finished hour"
 assert json.load(open(r.a.results + "/thermal-SHORT1.json"))["ended"] == "key"
 # Asked for and cancelled within one tick: no run, nothing latched.
-r.start("quick1"); open(r.a.run_dir + "/thermal.stop", "w").write("quick1\n"); r.step(20, report=False)
+r.start("quick1"); r.leave(); r.step(20, report=False)
 assert r.json()["run"] is None and r.json()["bad"] == [] and not os.path.exists(r.a.results + "/thermal-QUICK1.json")
-# A stop for another run is ignored.
-r.start("other1"); r.step(2); open(r.a.run_dir + "/thermal.stop", "w").write("abc123\n"); r.step(1)
-assert r.json()["run"]["id"] == "other1"
+# Left, entered again and left again within one tick: the active run ends as a key, the new one never begins.
+r.start("activ1"); r.step(30); r.leave(); r.start("newone"); r.leave(); r.step(20, report=False)
+assert r.json()["run"] is None and r.json()["bad"] == [], r.json()
+assert json.load(open(r.a.results + "/thermal-ACTIV1.json"))["ended"] == "key" and not os.path.exists(r.a.results + "/thermal-NEWONE.json")
+# Entered again under a new id while another runs: the old one ends, the new one begins.
+r.start("first1"); r.step(5); r.start("other1"); r.step(2)
+assert r.json()["run"]["id"] == "other1" and json.load(open(r.a.results + "/thermal-FIRST1.json"))["ended"] == "key"
+# The page's reports gone stale end nothing by themselves.
+r.want = None; r.step(10); assert r.json()["run"]["id"] == "other1"
+r.want = "other1"
 # The page gone (no report for 15 s): the run ends as a restart.
 r.step(20, report=False)
 assert r.json()["run"] is None and json.load(open(r.a.results + "/thermal-OTHER1.json"))["ended"] == "restart"
@@ -1027,7 +1044,8 @@ assert.strictEqual((indexHtml.match(/qrSvg\(/g) || []).length, 5, 'four QR codes
 assert.ok(indexHtml.includes("qrSvg(text, 'Alphanumeric')") && indexHtml.includes('B.thermalPage(boardId(), rec,'), 'the thermal page is drawn in alphanumeric mode');
 // The page follows the sampler: it asks for a run and its end, judges no
 // temperature, and a hold cuts the segment (a token), never only covers it.
-assert.ok(indexHtml.includes("post('/thermal/start', { id })") && indexHtml.includes("post('/thermal/stop', { id })"));
+assert.ok(indexHtml.includes("const body = JSON.stringify({ screen: state.screen, run: wantRun });") && indexHtml.includes("reporting = reporting.then(() => fetch('/state'") && indexHtml.includes('wantRun = id; report();') && indexHtml.includes("wantRun = ''; });"));
+assert.ok(!indexHtml.includes('/thermal/start') && !indexHtml.includes('/thermal/stop'), 'the page states the run it wants; it sends no start or stop');
 assert.ok(indexHtml.includes('every(c, 1, () => { if (holdNow()) c.cancel(); })') && indexHtml.includes('await runSegment(seg, c, segmentCount++)'));
 assert.ok(indexHtml.includes("if (thermalDead()) stats = B.fail(stats, 'thermal sampler stopped')") && indexHtml.includes('B.verdict(status, stats, stale(), thermal)'));
 assert.ok(!('qrText' in B), 'burnin.js builds no hardware QR text: ff1-burnin.sh makes it (hw_qr)');
