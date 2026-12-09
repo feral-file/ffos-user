@@ -32,16 +32,17 @@ const CLIP_FPS = 30;          // the clip's frame rate (4096 × 4096 at 30 fps d
 const REFRESH_SECONDS = 8;    // the panel rate is measured for this long on a still card (the QR, the menu)
 const WARMUP_SECONDS = 3;     // frames of a segment's first seconds are not judged
 
-// Red, once any of these is crossed, for the rest of this boot. The WebGL
+// Red, once any of these is crossed, for the rest of this boot. No
+// temperature is among them: what a unit's temperatures should be is not
+// known until units have been measured, so the unit records them
+// (ff1-thermal.py) and the records server is where a standard will be set.
+// The parts are still protected, by that sampler's stops. The WebGL
 // works are GPU-bound at 4K and may run below the panel rate on a healthy
 // unit, so their frame rate is shown but never judged (judged: false above).
 const LIMITS = {
   minFps: 50,            // slides and video, until the panel rate is measured
   minShare: 0.83,        // slides and video: share of the panel rate (50 of 60, 25 of 30)
   maxDropShare: 0.01,    // video: dropped / decoded frames, per pass
-  cpuC: 95,              // k10temp Tctl
-  gpuC: 100,             // amdgpu edge
-  nvmeC: 80,             // nvme composite
   staleSeconds: 90,      // status.json older than this: the sampler stopped
 };
 
@@ -132,11 +133,11 @@ function addBad(bad, reason) {
 
 // verdict(status, stats, staleSeconds) -> { ok, reasons }: red if anything has
 // failed this session. This is the verdict of aging and of the system under
-// it (frame rate, faults, temperatures, adapters). The unit checks of menu
+// it (frame rate, faults, adapters, and what the thermal sampler latched). The unit checks of menu
 // item 7 are not part of it: their result has its own screen, a person ticks
 // it, and a failed Wi-Fi reading must not turn a clean aging run red. status may be null (not read yet); staleSeconds is
 // staleFor() of the reads so far (0 when unknown).
-function verdict(status, stats, staleSeconds = 0) {
+function verdict(status, stats, staleSeconds = 0, thermal = null) {
   const reasons = [...stats.bad];
   if (!status) return { ok: reasons.length === 0, reasons };
   const s = status.sys || {};
@@ -144,10 +145,11 @@ function verdict(status, stats, staleSeconds = 0) {
   if (s.restarts > 0) reasons.push(`Chromium restarts ${s.restarts}`);
   if (s.wifi === 'lost') reasons.push('Wi-Fi adapter gone');
   if (s.bt === 'lost') reasons.push('Bluetooth adapter gone');
-  if (s.cpu_max >= LIMITS.cpuC) reasons.push(`CPU ${s.cpu_max} °C`);
-  if (s.gpu_max >= LIMITS.gpuC) reasons.push(`GPU ${s.gpu_max} °C`);
-  if (s.nvme_max >= LIMITS.nvmeC) reasons.push(`NVMe ${s.nvme_max} °C`);
   if (staleSeconds > LIMITS.staleSeconds) reasons.push('status sampler stopped');
+  // What only the thermal sampler can see (the chip past its limit, a load
+  // that stopped): it latches them for the session and thermal.json carries
+  // them on every screen, so they survive a browser restart.
+  if (thermal && Array.isArray(thermal.bad)) reasons.push(...thermal.bad);
   const unique = [...new Set(reasons)];
   return { ok: unique.length === 0, reasons: unique };
 }
@@ -265,10 +267,17 @@ function step(state, ev) {
     if (ev.key === 'Enter') return { ...state, screen: `item-${state.cursor}`, busy: state.cursor === HARDWARE_ITEM };
     return state;
   }
-  if (s === 'aging-summary') return menu(Math.min(AGING_ITEM + 1, ITEMS.length));
+  if (s === 'aging-summary') {
+    // Left and Right turn the pages of the thermal record's QR (ev.pages of
+    // them); any other key leaves, as on every screen.
+    const page = state.page || 0, pages = ev.pages || 0;
+    if (ev.key === 'ArrowRight') return page + 1 < pages ? { ...state, page: page + 1 } : state;
+    if (ev.key === 'ArrowLeft') return page > 0 ? { ...state, page: page - 1 } : state;
+    return menu(Math.min(AGING_ITEM + 1, ITEMS.length));
+  }
   const n = itemOf(s);
   if (n === null || state.busy) return state;
-  if (n === AGING_ITEM) return { ...state, screen: 'aging-summary' };
+  if (n === AGING_ITEM) return { ...state, screen: 'aging-summary', page: 0 };
   return menu(Math.min(n + 1, ITEMS.length));
 }
 
@@ -346,7 +355,58 @@ function agingPayload(deviceId, totalSeconds) {
   return `FFT1|aging|${deviceId}|${Math.max(0, Math.floor(totalSeconds))}`;
 }
 
+// --- the thermal measurement (menu item 9) -----------------------------------------
+// Item 9 opens with a measured hour: three phases of a fixed load, run and
+// recorded by scripts/ff1-thermal.py, which owns the clock, the record and
+// the protective stops. The page asks for a run, shows the phase thermal.json
+// names, and draws the QR pages of the record. Each phase's load is here; its
+// length is the sampler's. LOAD_VERSION goes into every record: raise it with
+// any change to PHASE_PARAMS or to load/thermal/index.html, or records made
+// under different loads would be compared as one.
+const LOAD_VERSION = 1;
+const THERMAL_CLIP = '/burnin/load/clip-4096sq30-hevc10.mp4';
+const PHASE_PARAMS = {
+  // Everything at once: compute and memory passes on the GPU, a worker on
+  // every thread, the 4096 x 4096 clip decoding.
+  full: { c: 1, res: 1344, m: 1, mres: 544, taps: 6, cpu: 16, video: THERMAL_CLIP },
+  // Memory traffic with the CPU idle: the DIMM when the chip is not the hot
+  // part, which the fan (it follows the CPU) does not answer.
+  memory: { c: 0, m: 1, mres: 1024, taps: 6, cpu: 0, video: THERMAL_CLIP },
+  // No load: how fast the unit sheds heat.
+  cooldown: { c: 0, m: 0, cpu: 0 },
+};
+// thermal.json is rewritten every second for the whole session; older than
+// this on the page's clock, the sampler is dead.
+const THERMAL_STALE_SECONDS = 15;
+function thermalSrc(phase, runId) {
+  const params = PHASE_PARAMS[phase];
+  if (!params) return null;
+  const q = Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
+  return `/burnin/load/thermal/index.html?${q}&run=${runId}`;
+}
+// newRunId(random) -> six characters of 0-9 a-z (random is Math.random).
+function newRunId(random) {
+  let id = '';
+  for (let k = 0; k < 6; k++) id += '0123456789abcdefghijklmnopqrstuvwxyz'[Math.floor(random() * 36) % 36];
+  return id;
+}
+// thermalPage(deviceId, record, page, totalSeconds) -> the text of one QR
+// page of a run's record, or null when there is none:
+//   FFT2:TH:<device id>:<run>:<page>/<pages>:<aging total, s>:<payload>
+// Colons and upper case only, so the code is made in alphanumeric mode
+// (5.5 bits a character against 8). The payload is the sampler's, opaque
+// here; the prefix is added at draw time because the aging total goes on
+// growing after the record is made, and one writer of each is enough. The
+// phone stores the pages as scanned and the server decodes them
+// (ff-factory-qc docs/spec.md).
+function thermalPage(deviceId, record, page, totalSeconds) {
+  const pages = record && Array.isArray(record.pages) ? record.pages : [];
+  if (!deviceId || page < 0 || page >= pages.length) return null;
+  return `FFT2:TH:${deviceId}:${record.run}:${page + 1}/${pages.length}:${Math.max(0, Math.floor(totalSeconds))}:${pages[page]}`;
+}
+
 const api = {
+  LOAD_VERSION, PHASE_PARAMS, THERMAL_STALE_SECONDS, thermalSrc, newRunId, thermalPage,
   SLIDES_SECONDS, SEGMENTS, shuffled, START_SECONDS, REFRESH_SECONDS, WARMUP_SECONDS, LIMITS,
   emptyStats, fail, trackFreshness, staleFor, latchStatus, withRefresh, minFps, dropAllowance, recordSegment, recordVideo, verdict, hms, cornerFor, running, advanceUptime, uptimeAt,
   ITEMS, HARDWARE_ITEM, AGING_ITEM, BOOT_AGING_SECONDS, bootAgingLeft, SKIP_WORD, typedAfter, isSkip, AGING_SCREENS, initialState, step, itemOf,

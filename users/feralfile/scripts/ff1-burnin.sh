@@ -26,6 +26,12 @@
 #     adds the time since its last sample to the aging total while the page
 #     reports an aging screen; every minute it copies status.json to the
 #     session folder as last.json;
+#   - the thermal sampler (ff1-thermal.py). Menu item 9 opens with a measured
+#     hour of fixed load; this process runs it, records it once a second
+#     (thermal.csv, thermal-<run>.json in the session folder), makes its QR
+#     text, and holds the protective stops on every aging screen. It writes
+#     WWW/thermal.json every second. The unit judges no temperature: the
+#     record is what a standard will later be set from, on the records server;
 #   - this shell: waits for hardware.request and runs the unit checks
 #     (unit-checks.sh: brightness over DDC/CI, a tone on each speaker, a
 #     Bluetooth discovery; then wifi-reading.sh), once per request.
@@ -541,7 +547,8 @@ fi
 mkdir -p "$RUN_DIR" "$WWW"
 # Nothing of a run before this one (the service restarted): the page's report
 # and a request are only good for the script that was there to take them.
-rm -f "$RUN_DIR/hardware.json" "$RUN_DIR/hardware.request" "$RUN_DIR/hardware.runs" "$RUN_DIR/screen" "$RUN_DIR/aging-sound.pid" "$RUN_DIR/hardware.busy"
+rm -f "$RUN_DIR/hardware.json" "$RUN_DIR/hardware.request" "$RUN_DIR/hardware.runs" "$RUN_DIR/screen" "$RUN_DIR/aging-sound.pid" "$RUN_DIR/hardware.busy" \
+  "$RUN_DIR/thermal.start" "$RUN_DIR/thermal.stop" "$RUN_DIR/thermal.report" "$RUN_DIR/copy.request" "$WWW/thermal.json"
 ln -sfn "$HOME_DIR/burnin" "$WWW/burnin"
 ln -sfn "$HOME_DIR/display-check" "$WWW/display-check"
 blank_cursors "$RUN_DIR/cursors" || echo "ff1-burnin: no blank cursor theme; cage may show its pointer" >&2
@@ -563,11 +570,29 @@ wait_for_port "$BURNIN_PORT"
 # DDC/CI bus could hold each of its reads to the full retry budget.
 echo "FF1 factory test: setting the panel to its shipping settings"
 timeout -k 10 90 bash "$SCRIPTS/unit-checks.sh" ship >"$RESULTS/ship-settings.log" 2>&1 || true
+# The thermal sampler (ff1-thermal.py): the measured hour of menu item 9, its
+# record, and the protective stops on every aging screen. Started after the
+# panel is at its shipping level, which goes into each record, and before the
+# screen, so the page finds thermal.json. LOAD_VERSION is the page's: one
+# place says which load a record was made under.
+LOAD_VERSION=$(sed -n 's/^const LOAD_VERSION = \([0-9][0-9]*\);.*/\1/p' "$HOME_DIR/burnin/burnin.js" | head -n 1)
+python3 "$SCRIPTS/ff1-thermal.py" --run-dir "$RUN_DIR" --www "$WWW" --results "$RESULTS" --log-root "$LOG_ROOT" \
+  --version "$VERSION" --load-version "${LOAD_VERSION:-0}" --uptime "$UPTIME" 2>>"$RESULTS/thermal.log" &
 screen_loop &
 
-# The server, the screen and the sampler run until the power is pulled; this
-# shell runs the unit checks whenever the page asks (menu item 7).
+# The server, the screen and the samplers run until the power is pulled; this
+# shell runs the unit checks whenever the page asks (menu item 7) and copies
+# a finished thermal record to the stick.
 while true; do
   if id=$(take_request); then run_hardware "$id"; fi
+  # A thermal run ended: the session folder goes to the results stick now,
+  # so the stick holds the record without the unit checks being run again.
+  # Here and not in the sampler: one mount point, used by one thing at a time.
+  if [ -f "$RUN_DIR/copy.request" ]; then
+    rm -f "$RUN_DIR/copy.request"
+    sync
+    copied=$(copy_to_stick "$RESULTS")
+    if [ -n "$copied" ]; then echo "$RESULTS and $copied" >"$RUN_DIR/where"; fi
+  fi
   sleep 1
 done

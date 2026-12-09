@@ -166,12 +166,18 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
   boots of this unit, boot aging included. It is kept in
   `/var/log/ff1-burnin/aging_seconds`, written whole then renamed, every
   30 s. A power pull loses at most 30 s.
+- **Item 9 opens with a measured hour** (owner, 2026-12-09): three phases
+  of a fixed load, recorded once a second, before the load loop goes on.
+  The unit judges no temperature; the record is what an aging standard will
+  be set from. `docs/factory-aging-thermal.md` describes it.
 - **Aging summary** (item 9, after the key): the total as `h:mm:ss`, this
   session's part, the latched verdict (of aging and the system under it:
-  frame rate, kernel faults, temperatures, adapters, restarts; the hardware
-  test's result is not part of it), and the QR
-  `FFT1|aging|<deviceID>|<total seconds>`. The device ID in the code lets
-  the phone refuse a scan from the unit next to it.
+  frame rate, kernel faults, adapters, restarts, and what the thermal
+  sampler latched; the hardware test's result is not part of it), and the
+  QR pages of the thermal record, turned with Left and Right. With no
+  record yet it shows `FFT1|aging|<deviceID>|<total seconds>` as before.
+  The device ID in the code lets the phone refuse a scan from the unit
+  next to it.
 - There is no minimum aging time.
 - **Aging plays music** (owner, 2026-12-07): the speaker-test clip
   (`burnin/speaker-test/`, 20 s, #557) loops on both speakers through boot

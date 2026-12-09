@@ -9,6 +9,8 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 burnin="$repo_root/users/feralfile/scripts/ff1-burnin.sh"
 server="$repo_root/users/feralfile/scripts/ff1-burnin-server.py"
+thermal="$repo_root/users/feralfile/scripts/ff1-thermal.py"
+thermal_vector="$repo_root/scripts/testdata/ff1-thermal-qr-v1.json"
 page_dir="$repo_root/users/feralfile/burnin"
 display_page="$repo_root/users/feralfile/display-check/index.html"
 tmp_dir="$(mktemp -d)"
@@ -42,7 +44,7 @@ fi
 # image stays within its budget (plan §4.4).
 for f in index.html burnin.js qrcode.js load/evolved/index.html load/evolved/main.js \
   load/evolved/vertex.glslv load/evolved/x-zebradoorkijk.glslf load/uneasy-dream/index.html \
-  load/uneasy-dream/p5.min.js load/uneasy-dream/sketch.js load/clip-4096sq30-hevc10.mp4; do
+  load/uneasy-dream/p5.min.js load/uneasy-dream/sketch.js load/clip-4096sq30-hevc10.mp4 load/thermal/index.html; do
   [ -s "$page_dir/$f" ] || fail "burnin/$f is missing"
 done
 for ref in /display-check/index.html /burnin/load/evolved/index.html /burnin/load/uneasy-dream/index.html /burnin/load/clip-4096sq30-hevc10.mp4; do
@@ -430,7 +432,237 @@ for ip in $(hostname -I 2>/dev/null); do
   case "$ip" in 127.*|*:*) continue ;; esac
   curl -s -m 2 -o /dev/null "http://$ip:$port/burnin/index.html" && fail "the server answers on $ip: it must bind loopback only"
 done
+# The thermal sampler's three: a run asked for and ended, and the load's counters.
+[ "$(post /thermal/start '{"id":"abc123"}')" = 204 ] && [ "$(cat "$RUN_DIR/thermal.start")" = abc123 ] || fail "POST /thermal/start"
+[ "$(post /thermal/stop '{"id":"abc123"}')" = 204 ] && [ "$(cat "$RUN_DIR/thermal.stop")" = abc123 ] || fail "POST /thermal/stop"
+[ "$(post /thermal/report '{"run":"abc123","frames":11,"loops":4000,"clip":30,"lost":false}')" = 204 ] || fail "POST /thermal/report"
+[ "$(cat "$RUN_DIR/thermal.report")" = "abc123 11 4000 30 0 1234" ] || fail "POST /thermal/report must write '<run> <frames> <loops> <clip> <lost> <uptime>': $(cat "$RUN_DIR/thermal.report")"
+[ "$(post /thermal/report '{"run":"abc123","frames":12,"loops":4000,"clip":30,"lost":true}')" = 204 ] && [ "$(cut -d' ' -f5 "$RUN_DIR/thermal.report")" = 1 ] || fail "a lost context must be reported"
+for bad in '{"id":"ABC123"}' '{"id":"abc12"}' '{"id":"abc1234"}' '{"id":"../x.."}' '{}'; do
+  [ "$(post /thermal/start "$bad")" = 400 ] || fail "POST /thermal/start must refuse $bad"
+done
+for bad in '{"run":"abc123","frames":-1,"loops":0,"clip":0}' '{"run":"abc123","frames":"1","loops":0,"clip":0}' '{"run":"abc123","frames":1.5,"loops":0,"clip":0}' \
+  '{"run":"abc123","frames":true,"loops":0,"clip":0}' '{"run":"abc123","frames":1}' '{"run":"x","frames":1,"loops":0,"clip":0}'; do
+  [ "$(post /thermal/report "$bad")" = 400 ] || fail "POST /thermal/report must refuse $bad"
+done
+[ "$(cut -d' ' -f2 "$RUN_DIR/thermal.report")" = 12 ] || fail "a refused report must change nothing"
 kill "$server_pid" 2>/dev/null; server_pid=""
+
+# --- the thermal sampler (ff1-thermal.py) -----------------------------------------
+# Started by ff1-burnin.sh after the panel is at its shipping level and before
+# the screen; the main loop copies a finished record to the stick.
+grep -Fq 'python3 "$SCRIPTS/ff1-thermal.py" --run-dir "$RUN_DIR" --www "$WWW" --results "$RESULTS" --log-root "$LOG_ROOT"' "$burnin" || \
+  fail "ff1-burnin.sh must start the thermal sampler"
+ship_at=$(grep -n 'unit-checks.sh" ship ' "$burnin" | cut -d: -f1 | head -n 1)
+thermal_at=$(grep -n 'python3 "$SCRIPTS/ff1-thermal.py"' "$burnin" | cut -d: -f1 | head -n 1)
+screen_at=$(grep -n '^screen_loop &' "$burnin" | cut -d: -f1 | head -n 1)
+[ "$ship_at" -lt "$thermal_at" ] && [ "$thermal_at" -lt "$screen_at" ] || fail "the thermal sampler must start after the ship settings and before the screen"
+grep -Fq 'if [ -f "$RUN_DIR/copy.request" ]; then' "$burnin" || fail "the main loop must copy a finished thermal record to the stick"
+[ "$(sed -n 's/^const LOAD_VERSION = \([0-9][0-9]*\);.*/\1/p' "$page_dir/burnin.js")" -ge 1 ] || fail "burnin.js LOAD_VERSION must be readable by ff1-burnin.sh"
+THERMAL="$thermal" VECTOR="$thermal_vector" python3 - <<'PY' || fail "ff1-thermal.py tests failed"
+import importlib.util, json, os, struct, sys, tempfile, types
+
+spec = importlib.util.spec_from_file_location("th", os.environ["THERMAL"])
+th = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(th)
+
+# gpu_metrics: revision 2.1 only; any other layout is refused, not guessed.
+table = bytearray(120)
+struct.pack_into("<HBB", table, 0, 120, 2, 1)
+struct.pack_into("<8H", table, 8, 7000, 7100, 7250, 0xFFFF, 7000, 7000, 7000, 7000)
+struct.pack_into("<H", table, 40, 30012)
+struct.pack_into("<8H", table, 48, *[1500] * 8)
+struct.pack_into("<I", table, 108, 0x41)
+m = th.parse_gpu_metrics(bytes(table))
+assert m["throttler"] == 0x41 and abs(m["power"] - 30.012) < 1e-9 and max(m["cores"]) == 72.5 and len(m["cores"]) == 7, m
+assert abs(m["cores_w"] - 12.0) < 1e-9
+struct.pack_into("<HBB", table, 0, 120, 2, 2)
+assert th.parse_gpu_metrics(bytes(table)) is None, "another revision must be refused"
+assert th.parse_gpu_metrics(None) is None and th.parse_gpu_metrics(b"\0" * 20) is None
+assert th.THERMAL_BITS == 0x670 and th.POWER_BITS == 0xF and not th.THERMAL_BITS & th.POWER_BITS
+
+# The QR alphabet: QR alphanumeric characters only, no space and no colon.
+assert len(th.ALPHABET) == 43 and len(set(th.ALPHABET)) == 43
+assert all(c in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:" for c in th.ALPHABET) and " " not in th.ALPHABET and ":" not in th.ALPHABET
+assert th.code(None) == "//" and th.code(10 ** 9) == "/." and th.code(-5) == "00" and th.code(44) == "11"
+assert th.PAGE_PAYLOAD + 42 <= 970, "a page with its prefix fits a version 20 code at level M"
+
+
+def decode(text):
+    """The decoder the records server has to match (ff-factory-qc)."""
+    vals = [th.ALPHABET.index(text[i]) * 43 + th.ALPHABET.index(text[i + 1]) for i in range(0, len(text), 2)]
+    vals = [None if v == th.MISSING else v for v in vals]
+    it = iter(vals)
+    names = ("format", "load_version", "interval", "series", "points", "major", "minor", "patch", "bios_year", "bios_month", "bios_day", "ended", "hot0", "dimm0", "nvme0",
+             "uptime10", "since10", "brightness", "dimm_max", "dimm_crit", "nvme_limit", "metrics", "frames_unit", "loops_unit", "phases")
+    head = {n: next(it) for n in names}
+    head["phase"] = [(next(it), next(it), next(it)) for _ in range(head["phases"])]
+    head["stop"] = [(next(it), next(it), next(it)) for _ in range(next(it))]
+    rest = list(it)
+    assert len(rest) == head["series"] * head["points"], (len(rest), head)
+    series = {name: rest[k * head["points"]:(k + 1) * head["points"]] for k, name in enumerate(th.SERIES)}
+    return head, series
+
+
+class Fake:
+    """Sensors with settable readings; one DIMM unless dimms is emptied."""
+    def __init__(self):
+        self.hot, self.dimm, self.nvme, self.thr, self.busy, self.dimms = 70.0, 50.0, 45.0, 0x1, 99, True
+
+    def limits(self):
+        return {"dimms": [{"max": 55.0, "crit": 85.0}] if self.dimms else [], "nvme": 94.85}
+
+    def sample(self):
+        return {"cores": [self.hot] * 8, "gpu": 60.0, "dimms": [self.dimm] if self.dimms else [], "nvme": self.nvme, "power": 30.0,
+                "cores_w": 12.0, "throttler": self.thr, "cpu_mhz": 2800.0, "gpu_mhz": 1600.0, "gpu_busy": self.busy, "vcn_busy": 20,
+                "metrics": True, "hot": self.hot, "dimm": self.dimm if self.dimms else None}
+
+
+class Rig:
+    def __init__(self, phases=th.PHASES, root=None, session="s1", fake=None):
+        self.d = root or tempfile.mkdtemp()
+        for sub in ("run", "www", "log/" + session):
+            os.makedirs(os.path.join(self.d, sub), exist_ok=True)
+        self.a = types.SimpleNamespace(run_dir=self.d + "/run", www=self.d + "/www", results=self.d + "/log/" + session,
+                                       log_root=self.d + "/log", version="3.2.0", load_version=1, kernel="k", bios="b", bios_date="03/21/2026", brightness=95,
+                                       uptime="/nonexistent", phases=phases)
+        self.now, self.f = 1000.0, fake or Fake()
+        self.s = th.Sampler(self.a, self.f, clock=lambda: self.now)
+        self.counts = {"frames": 0, "loops": 0, "clip": 0}
+        self.rates = {"frames": 11, "loops": 4000, "clip": 30}
+        self.lost = 0
+
+    def start(self, run_id):
+        open(self.a.run_dir + "/thermal.start", "w").write(run_id + "\n")
+
+    def step(self, n=1, report=True, screen="item-9"):
+        for _ in range(n):
+            self.now += 1
+            open(self.a.run_dir + "/screen", "w").write(f"{screen} {self.now}")
+            if report and self.s.run:
+                for k in self.counts:
+                    self.counts[k] += self.rates[k]
+                c = self.counts
+                open(self.a.run_dir + "/thermal.report", "w").write(
+                    f"{self.s.run['id']} {c['frames']} {c['loops']} {c['clip']} {self.lost} {self.now}")
+            self.s.tick()
+
+    def json(self):
+        return json.load(open(self.a.www + "/thermal.json"))
+
+
+# Outside a run thermal.json still moves: `at` is the heartbeat, hold and bad are always there.
+r = Rig()
+r.step(1, screen="menu"); first = r.json()
+r.step(1, screen="menu"); second = r.json()
+assert second["at"] > first["at"] and first["hold"] is None and first["bad"] == [] and first["run"] is None and first["record"] is None
+
+# A whole hour: three phases, a complete record, five pages, no latch.
+r.start("abc123"); r.step(1)
+j = r.json(); assert j["run"]["id"] == "abc123" and j["run"]["phase"] == "full" and 2390 <= j["run"]["left"] <= 2400, j
+r.step(2400); assert r.json()["run"]["phase"] == "memory"
+r.step(1205)
+j = r.json(); rec = j["record"]
+assert j["run"] is None and j["bad"] == [] and rec["complete"] and rec["run"] == "ABC123" and rec["ended"] == "complete", j
+assert len(rec["pages"]) == 5 and all(len(p) <= th.PAGE_PAYLOAD for p in rec["pages"]), [len(p) for p in rec["pages"]]
+disk = json.load(open(r.a.results + "/thermal-ABC123.json"))
+assert [(p["name"], p["state"]) for p in disk["phases"]] == [("full", "ran"), ("memory", "ran"), ("cooldown", "ran")]
+full = disk["phases"][0]["summary"]
+assert abs(full["power_cap_seconds"] - 2400) <= 2 and full["thermal_seconds"] == 0 and full["thermal_onsets"] == 0, full
+assert full["hot"]["last_minute"] == 70.0 and full["hot"]["rise_5min"] == 0.0 and full["dimm_over_max_seconds"] == 0
+assert os.path.exists(r.a.run_dir + "/copy.request"), "a finished run asks the main loop for the stick copy"
+lines = open(r.a.results + "/thermal.csv").read().splitlines()
+assert lines[0].startswith("uptime,run,phase,phase_s,hot,core0") and 3595 <= len(lines) - 1 <= 3605, len(lines)
+head, series = decode("".join(rec["pages"]))
+assert head["format"] == 1 and head["points"] == 240 and head["interval"] == 15 and head["ended"] == 0 and head["brightness"] == 95
+assert (head["bios_year"], head["bios_month"], head["bios_day"]) == (26, 3, 21) and th.bios_date_parts("x") == [None] * 3 and th.bios_date_parts("00/00/0000") == [None] * 3 and th.bios_date_parts("13/01/2026") == [None] * 3
+assert (head["major"], head["minor"], head["patch"]) == (3, 2, 0) and head["dimm_crit"] == 1050 and head["nvme_limit"] == 1148 and head["stop"] == []
+assert [p[2] for p in head["phase"]] == [0, 0, 0] and [p[0] for p in head["phase"]] == [240, 90, 30]
+assert series["hot"][5] == 900 and series["dimm"][5] == 700 and series["power"][5] == 600, (series["hot"][5], series["power"][5])
+assert series["limiter"][5] == 15 and series["frames"][5] * head["frames_unit"] == 1100 and abs(series["loops"][5] * head["loops_unit"] - 4000) < head["loops_unit"]
+# The shared vector: ff-factory-qc's decoder is tested against the same text.
+vector = os.environ.get("VECTOR")
+if vector and os.environ.get("WRITE_VECTOR"):
+    json.dump({"pages": rec["pages"], "head": head, "series": series}, open(vector, "w"), indent=1)
+if vector:
+    want = json.load(open(vector))
+    assert want["pages"] == rec["pages"], "the QR text changed: bump QR_FORMAT and update the vector in both repositories"
+
+# A key in the first minute ends the run; too short to replace the finished hour.
+r.start("short1"); r.step(20)
+open(r.a.run_dir + "/thermal.stop", "w").write("short1\n"); r.step(1)
+j = r.json(); assert j["run"] is None and j["record"]["run"] == "ABC123", "a stray Enter must not replace a finished hour"
+assert json.load(open(r.a.results + "/thermal-SHORT1.json"))["ended"] == "key"
+# A stop for another run is ignored.
+r.start("other1"); r.step(2); open(r.a.run_dir + "/thermal.stop", "w").write("abc123\n"); r.step(1)
+assert r.json()["run"]["id"] == "other1"
+# The page gone (no report for 15 s): the run ends as a restart.
+r.step(20, report=False)
+assert r.json()["run"] is None and json.load(open(r.a.results + "/thermal-OTHER1.json"))["ended"] == "restart"
+
+# A power pull mid-run leaves the phases that ended on disk, and a new session shows the old complete run.
+r2 = Rig(root=r.d, session="s2")
+assert r2.json() if r2.step(1, screen="menu") else True
+j = r2.json(); assert j["record"]["run"] == "ABC123" and j["record"]["session"] == "s1" and j["session"] == "s2", j
+
+# Protective stops need three samples in a row; one bad read ends nothing.
+r = Rig(); r.start("dimm01"); r.step(5)
+r.f.dimm = 86.0; r.step(2); r.f.dimm = None; r.step(1); r.f.dimm = 86.0; r.step(2)
+assert r.s.run["phases"][r.s.run["phase"]]["name"] == "full", "a missing value breaks the row"
+r.step(1)
+assert r.s.run["phases"][r.s.run["phase"]]["name"] == "memory" and r.s.run["stops"][0]["part"] == "dimm"
+r.step(3)
+assert r.s.run["phases"][r.s.run["phase"]]["name"] == "cooldown", "the memory phase is stopped too while the DIMM is still over"
+r.step(3); j = r.json()
+assert j["run"]["phase"] == "cooldown" and j["bad"] == [] and j["hold"] is None, "a DIMM stop is not red and cooldown is not stopped"
+r.f.dimm = 50.0; r.step(300); rec = r.json()["record"]
+assert rec["complete"] and rec["stops"] == ["dimm", "dimm"], rec
+head, _ = decode("".join(rec["pages"]))
+assert [s[0] for s in head["stop"]] == [0, 0] and [p[2] for p in head["phase"]] == [1, 1, 0]
+
+# The chip over its limit: a fault, latched; the run ends and none starts again this session.
+r = Rig(); r.start("chip01"); r.step(5); r.f.hot = 100.0; r.step(2)
+assert r.json()["hold"] is None
+r.step(1); j = r.json()
+assert j["hold"] == "chip" and j["run"] is None and any(b.startswith("chip") for b in j["bad"]), j
+r.f.hot = 60.0; r.start("chip02"); r.step(5); j = r.json()
+assert j["hold"] == "chip" and j["run"] is None and len(j["bad"]) == 1, "a chip stop holds for the session"
+assert json.load(open(r.a.results + "/thermal-CHIP01.json"))["ended"] == "chip"
+# A chip-stopped run of a minute or more replaces an older complete record: the fault leaves the unit by QR.
+old = {"seconds": 3600, "complete": True, "ended": "complete"}
+assert th.Sampler.better({"seconds": 70, "complete": False, "ended": "chip"}, old)
+assert not th.Sampler.better({"seconds": 70, "complete": False, "ended": "key"}, old)
+assert not th.Sampler.better({"seconds": 30, "complete": False, "ended": "chip"}, old)
+# A record of another schema on disk is passed over.
+os.makedirs(r.d + "/log/s0", exist_ok=True); json.dump({"qr": ["X"], "seconds": 9999, "complete": True}, open(r.d + "/log/s0/thermal-OLDONE.json", "w"))
+r9 = Rig(root=r.d, session="s9"); r9.step(1, screen="menu"); assert r9.json()["record"] is None
+
+# Outside a run the stops hold on every aging screen and release 10 C under the limit.
+r = Rig(); r.f.nvme = 95.0; r.step(5, screen="menu")
+assert r.json()["hold"] is None, "no hold on a screen with no load"
+r.step(3, screen="boot-aging"); assert r.json()["hold"] == "nvme"
+r.f.nvme = 90.0; r.step(2, screen="boot-aging"); assert r.json()["hold"] == "nvme"
+r.f.nvme = 84.0; r.step(1, screen="boot-aging"); j = r.json(); assert j["hold"] is None and j["bad"] == []
+r.step(130, screen="item-9")
+minutes = open(r.a.results + "/thermal-minutes.csv").read().splitlines()
+assert minutes[0].startswith("uptime,hot_max") and any("stop:nvme" in m for m in minutes) and len(minutes) >= 4, minutes
+
+# No DIMM sensor: the memory phase is skipped and the record says so.
+f = Fake(); f.dimms = False
+r = Rig(phases=(("full", 90), ("memory", 60), ("cooldown", 30)), fake=f); r.start("nodimm"); r.step(125)
+rec = r.json()["record"]; assert rec["complete"] and rec["omitted"] == ["memory"], rec
+
+# A load that stopped: a silent layer latches after 30 s; a slow GPU that is still busy does not.
+r = Rig(phases=(("full", 200), ("cooldown", 30))); r.start("slow01"); r.step(5)
+r.rates["frames"] = 0; r.step(40); assert r.json()["bad"] == [], "no frames while the GPU is busy is a measurement, not a fault"
+r.f.busy = 3; r.step(40); assert any("no frames" in b for b in r.json()["bad"]), r.json()["bad"]
+r = Rig(phases=(("full", 200), ("cooldown", 30))); r.start("slow02"); r.step(5)
+r.rates["loops"] = 0; r.step(29); assert r.json()["bad"] == []
+r.step(3); assert any("no loops" in b for b in r.json()["bad"])
+r.step(170); assert len(r.json()["bad"]) == 1 and r.json()["run"]["phase"] == "cooldown", "cooldown has no layer to stop"
+r = Rig(); r.start("lost01"); r.step(3); r.lost = 1; r.step(2)
+assert any("context lost" in b for b in r.json()["bad"])
+PY
 
 # results_stick: removable, unmounted, FAT/exFAT partitions, never on a disk
 # that carries an iso9660 partition (an installer stick left plugged in).
@@ -448,7 +680,7 @@ got=$(PATH="$tmp_dir/bin:$PATH" results_stick) || fail "results_stick found none
 
 # --- the page logic (burnin.js) ----------------------------------------------
 command -v node >/dev/null || fail "node is needed for the page tests"
-DISPLAY_PAGE="$display_page" PAGE_DIR="$page_dir" node - <<'NODE' || fail "burnin.js tests failed"
+DISPLAY_PAGE="$display_page" PAGE_DIR="$page_dir" THERMAL="$thermal" VECTOR="$thermal_vector" node - <<'NODE' || fail "burnin.js tests failed"
 const assert = require('assert');
 const fs = require('fs');
 const B = require(process.env.PAGE_DIR + '/burnin.js');
@@ -483,8 +715,53 @@ red(st => { st.sys.bt = 'lost'; }, 'Bluetooth adapter gone');
 // Not seen yet (the interface can take a minute at boot) is not a failure.
 const unseen = JSON.parse(JSON.stringify(good)); unseen.sys.wifi = 'unseen';
 assert.strictEqual(B.verdict(unseen, s).ok, true);
-red(st => { st.sys.cpu_max = 95; }, 'CPU');
-red(st => { st.sys.nvme_max = 80; }, 'NVMe');
+// No temperature is a verdict: the unit records them (ff1-thermal.py) and the
+// standard is set on the records server. What the thermal sampler latched is.
+const hot = JSON.parse(JSON.stringify(good)); hot.sys.cpu_max = 99; hot.sys.gpu_max = 105; hot.sys.nvme_max = 90;
+assert.strictEqual(B.verdict(hot, s).ok, true, 'a temperature alone does not turn the unit red');
+assert.ok(!('cpuC' in B.LIMITS) && !('gpuC' in B.LIMITS) && !('nvmeC' in B.LIMITS));
+assert.deepStrictEqual(B.verdict(good, s, 0, { at: 1, hold: 'dimm', bad: [] }), { ok: true, reasons: [] }, 'a DIMM hold is not red');
+assert.deepStrictEqual(B.verdict(good, s, 0, { at: 1, hold: 'chip', bad: ['chip 101 C, over its limit'] }).reasons, ['chip 101 C, over its limit']);
+assert.deepStrictEqual(B.verdict(null, s, 0, { bad: ['x'] }).reasons, [], 'no status yet: nothing is judged');
+
+// The thermal measurement: the phases the sampler runs each have a load here.
+const thermalPy = fs.readFileSync(process.env.THERMAL, 'utf8');
+const phaseNames = [...thermalPy.match(/^PHASES = \((.*)\)$/m)[1].matchAll(/"([a-z]+)"/g)].map(m => m[1]);
+assert.deepStrictEqual(phaseNames, Object.keys(B.PHASE_PARAMS), 'ff1-thermal.py PHASES and burnin.js PHASE_PARAMS name the same phases');
+assert.strictEqual(B.thermalSrc('full', 'abc123'),
+  '/burnin/load/thermal/index.html?c=1&res=1344&m=1&mres=544&taps=6&cpu=16&video=%2Fburnin%2Fload%2Fclip-4096sq30-hevc10.mp4&run=abc123');
+assert.strictEqual(B.thermalSrc('cooldown', 'abc123'), '/burnin/load/thermal/index.html?c=0&m=0&cpu=0&run=abc123');
+assert.strictEqual(B.thermalSrc('nothing', 'abc123'), null);
+for (const p of Object.values(B.PHASE_PARAMS)) for (const k of ['res', 'mres']) assert.ok(p[k] === undefined || p[k] % 4 === 0, 'a target is a whole number of tiles');
+assert.ok(fs.existsSync(process.env.PAGE_DIR + '/..' + B.PHASE_PARAMS.full.video.replace('/burnin', '/burnin')), 'the clip of the thermal load exists');
+let seq = 0; const id6 = B.newRunId(() => (seq++ * 0.137) % 1);
+assert.ok(/^[a-z0-9]{6}$/.test(id6), id6);
+assert.ok(/^[a-z0-9]{6}$/.test(B.newRunId(() => 0.999999999)));
+// A QR page: the prefix, then the sampler's payload untouched.
+const vector = JSON.parse(fs.readFileSync(process.env.VECTOR, 'utf8'));
+const record = { run: 'ABC123', pages: vector.pages };
+assert.strictEqual(B.thermalPage('FF1-ABCDEFGH', record, 0, 4321.9), 'FFT2:TH:FF1-ABCDEFGH:ABC123:1/5:4321:' + vector.pages[0]);
+assert.strictEqual(B.thermalPage('FF1-ABCDEFGH', record, 5, 0), null);
+assert.strictEqual(B.thermalPage('', record, 0, 0), null);
+assert.strictEqual(B.thermalPage('FF1-ABCDEFGH', null, 0, 0), null);
+// Every page of a full hour, with the longest prefix, is one alphanumeric
+// code of at most version 20 (97 modules) at level M.
+for (let k = 0; k < vector.pages.length; k++) {
+  const text = B.thermalPage('FF1-WWWWWWWW', record, k, 9999999);
+  assert.ok(/^[0-9A-Z $%*+\-./:]+$/.test(text) && text.length <= 970, `page ${k + 1}: ${text.length} characters`);
+  const qr = qrcode(0, 'M'); qr.addData(text, 'Alphanumeric'); qr.make();
+  assert.ok(qr.getModuleCount() <= 97, `page ${k + 1} is ${qr.getModuleCount()} modules`);
+}
+// The summary's pages: Left and Right turn them, any other key leaves.
+let sum9 = B.step({ screen: 'item-9', cursor: 9, busy: false }, { type: 'key', key: 'a' });
+assert.deepStrictEqual(sum9, { screen: 'aging-summary', cursor: 9, busy: false, page: 0 });
+assert.strictEqual(B.step(sum9, { type: 'key', key: 'ArrowLeft', pages: 5 }), sum9);
+sum9 = B.step(sum9, { type: 'key', key: 'ArrowRight', pages: 5 }); assert.strictEqual(sum9.page, 1);
+for (let k = 0; k < 9; k++) sum9 = B.step(sum9, { type: 'key', key: 'ArrowRight', pages: 5 });
+assert.strictEqual(sum9.page, 4, 'the last page is the end');
+assert.strictEqual(B.step(sum9, { type: 'key', key: 'ArrowLeft', pages: 5 }).page, 3);
+assert.strictEqual(B.step({ ...sum9, page: 0 }, { type: 'key', key: 'ArrowRight', pages: 0 }).screen, 'aging-summary', 'no record: the arrows do nothing');
+assert.strictEqual(B.step(sum9, { type: 'key', key: 'Enter', pages: 5 }).screen, 'menu');
 
 
 // Frame rate: judged segments latch red below the limit, the WebGL works never.
@@ -737,14 +1014,20 @@ for (const text of [B.idPayload('FF1-WWWWWWWW'), B.agingPayload('FF1-WWWWWWWW', 
 // What index.html shows: the payloads above, at the error level tested here,
 // and on the hardware result the QR ff1-burnin.sh made (hardware.qr).
 assert.ok(indexHtml.includes("qrcode(0, 'M')") && indexHtml.includes('qrSvg(B.idPayload(id))') && indexHtml.includes('qrSvg(B.agingPayload(boardId(), total))'));
-assert.strictEqual((indexHtml.match(/qrSvg\(/g) || []).length, 4, 'three QR codes (id, aging, hardware) and the function');
+assert.strictEqual((indexHtml.match(/qrSvg\(/g) || []).length, 5, 'four QR codes (id, aging, hardware, a thermal page) and the function');
+assert.ok(indexHtml.includes("qrSvg(text, 'Alphanumeric')") && indexHtml.includes('B.thermalPage(boardId(), rec,'), 'the thermal page is drawn in alphanumeric mode');
+// The page follows the sampler: it asks for a run and its end, judges no
+// temperature, and a hold cuts the segment (a token), never only covers it.
+assert.ok(indexHtml.includes("post('/thermal/start', { id })") && indexHtml.includes("post('/thermal/stop', { id })"));
+assert.ok(indexHtml.includes('every(c, 1, () => { if (holdNow()) c.cancel(); })') && indexHtml.includes('await runSegment(seg, c, segmentCount++)'));
+assert.ok(indexHtml.includes("if (thermalDead()) stats = B.fail(stats, 'thermal sampler stopped')") && indexHtml.includes('B.verdict(status, stats, stale(), thermal)'));
 assert.ok(!('qrText' in B), 'burnin.js builds no hardware QR text: ff1-burnin.sh makes it (hw_qr)');
 // The page never reads a key itself: every key goes through B.step.
 assert.strictEqual((indexHtml.match(/e\.key/g) || []).length, 1, 'keys are read in one place');
 assert.ok(indexHtml.includes("const ev = { type: 'key', key: e.key, repeat: e.repeat };"));
 // The warm-up is the session's time, not the time boot aging has played, and
 // the skip word is on no screen.
-assert.ok(indexHtml.includes('(warmupLeft() / FAST) * 1000') && indexHtml.includes('dispatch({ ...ev, left: warmupLeft() })'));
+assert.ok(indexHtml.includes('(warmupLeft() / FAST) * 1000') && indexHtml.includes('dispatch({ ...ev, left: warmupLeft(), pages: recordPages().length })'));
 assert.ok(indexHtml.includes("dispatch({ type: 'skip' })") && (indexHtml.match(/skip/gi) || []).length === 3, 'the skip word is on no card: only the .SKIP result class and the one line that reads it');
 NODE
 

@@ -2,8 +2,8 @@
 """ff1-burnin-server.py: the loopback HTTP server of the factory test.
 
 ff1-burnin.sh starts it (docs/plans/factory-test-menu.md §4.5). It serves the
-test page's static tree, as `python3 -m http.server` did, and takes the two
-things the page has to tell the script:
+test page's static tree, as `python3 -m http.server` did, and takes what the
+page has to tell the script and the thermal sampler:
 
   POST /state {"screen": "<name>"}   the screen the page shows now. Written to
                                      RUN_DIR/screen as "<name> <uptime>", the
@@ -17,10 +17,19 @@ things the page has to tell the script:
                                      RUN_DIR/hardware.request; the script's
                                      main loop picks it up and reports the id
                                      back in status.json when that run is done.
+  POST /thermal/start {"id": "<run>"}
+  POST /thermal/stop {"id": "<run>"}  menu item 9 was opened, or left. Written
+                                     to RUN_DIR/thermal.start and thermal.stop
+                                     for the thermal sampler (ff1-thermal.py),
+                                     which owns the run.
+  POST /thermal/report {"run", "frames", "loops", "clip", "lost"}
+                                     the load page's counters, every second.
+                                     Written to RUN_DIR/thermal.report with
+                                     the uptime, as /state is.
 
 It binds a loopback address only: the factory boot may be on a network (a
 remembered Wi-Fi on a fielded unit), and nothing here is for anyone but the
-page on this unit. Both files are written whole, then renamed, so the script
+page on this unit. Every file is written whole, then renamed, so the script
 never reads half of one.
 """
 
@@ -33,9 +42,10 @@ import re
 import sys
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
-MAX_BODY = 1024  # bytes; both bodies are a few dozen
+MAX_BODY = 1024  # bytes; every body is a few dozen
 SCREEN_RE = re.compile(r"^[a-z0-9-]{1,32}$")
 ID_RE = re.compile(r"^[a-z0-9]{1,32}$")
+RUN_RE = re.compile(r"^[a-z0-9]{6}$")  # a thermal run: six characters, so its QR prefix has one length
 
 
 def write_whole(path, text):
@@ -94,6 +104,28 @@ class Handler(SimpleHTTPRequestHandler):
                 if not isinstance(run_id, str) or not ID_RE.match(run_id):
                     return self.reply(400)
                 write_whole(os.path.join(self.run_dir, "hardware.request"), run_id + "\n")
+            elif self.path in ("/thermal/start", "/thermal/stop"):
+                # Menu item 9 asks the thermal sampler (ff1-thermal.py) for a
+                # run under the page's id, and for its end. The sampler owns
+                # the run; the page only follows WWW/thermal.json.
+                run_id = data.get("id")
+                if not isinstance(run_id, str) or not RUN_RE.match(run_id):
+                    return self.reply(400)
+                write_whole(os.path.join(self.run_dir, self.path[1:].replace("/", ".")), run_id + "\n")
+            elif self.path == "/thermal/report":
+                # The load page's counters since it loaded, with the uptime
+                # they arrived at: the sampler takes the differences and
+                # treats a report that stopped coming as a load that stopped.
+                run_id, counts = data.get("run"), [data.get(k) for k in ("frames", "loops", "clip")]
+                if not isinstance(run_id, str) or not RUN_RE.match(run_id):
+                    return self.reply(400)
+                if not all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c < 1 << 53 for c in counts):
+                    return self.reply(400)
+                lost = 1 if data.get("lost") is True else 0
+                write_whole(
+                    os.path.join(self.run_dir, "thermal.report"),
+                    f"{run_id} {counts[0]} {counts[1]} {counts[2]} {lost} {uptime_seconds(self.uptime_file)}\n",
+                )
             else:
                 return self.reply(404)
         except (OSError, ValueError, IndexError):
