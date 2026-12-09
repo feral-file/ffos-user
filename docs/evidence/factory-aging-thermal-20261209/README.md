@@ -192,6 +192,31 @@ within 6 °C of the 90 °C limit in runs 1 and 2. A power cap can be told
 from the word; a thermal limit can only be told from Tctl sitting at the
 limit with power below its cap.
 
+Run 4 (`raw/run4-throttler-word-50hz.txt`, `tools/thmword.py`) looked for
+why, under the same load, reading the word 50 times a second:
+
+| Limit | Samples | Tctl | Fast PPT value | `0x0` | `0x2` | `0xe` | Other | Any thermal bit or PROCHOT |
+|---|---|---|---|---|---|---|---|---|
+| 90 °C | 484 | 75.8 | 29.8 W | 0 | 346 | 138 | 0 | 0 |
+| 70 °C | 725 | 70.0 | 21.6 W | 683 | 40 | 0 | `0x82`, `0x1002` once each | **0** |
+| 60 °C | 722 | 60.0 | 9.3 W | 710 | 8 | 0 | `0x82`, `0x1000` twice each | **0** |
+
+What this rules out:
+
+- **The sampling rate.** No thermal bit in 1447 samples at 50 Hz while
+  limited.
+- **The depth of the limit.** At 60 °C the firmware cut the SoC to about
+  9 W and the bits still stayed clear.
+- **The kernel.** In Linux 6.18, `yellow_carp_get_gpu_metrics` copies the
+  firmware's 16-bit `ThrottlerStatus` into `gpu_metrics` unchanged, and
+  `smu13_driver_if_yellow_carp.h` numbers the bits as this file does.
+- **A thermal feature that is off.** The firmware's feature mask
+  (`0x149fe1fdebfffdff`, from `amdgpu_pm_info`) has THERMAL, PROCHOT,
+  STAPM, PPT, TDC and EDC all on.
+
+So the firmware (PMFW 69.63.0) regulates temperature without setting those
+bits. Why is inside the firmware and was not found.
+
 ## What went wrong, and is in the data
 
 - **The first page sized its canvas before Cage had sized the window**:
@@ -232,6 +257,8 @@ limit with power below its cap.
 | `tools/pmtable/` | the reader of the firmware's limit table (root, bench only) |
 | `raw/run3-firmware-limit.csv` | run 3: `t`, `phase`, `tctl`, `dimm` (°C), `sock_w`, `thr` (the word), `cpu_mhz`; lines starting `#` are the limit table before, during and after |
 | `tools/thmtest.py` | run 3's runner; it loads the module built from `tools/pmtable/` |
+| `raw/run4-throttler-word-50hz.txt` | run 4: per limit, the firmware table's first 64 values and the count of each throttler word |
+| `tools/thmword.py` | run 4's runner; the same module |
 | `tools/tjson.py`, `cdp.py`, `gm.py` | the on-screen readout's feed, a one-shot DevTools evaluate, a one-shot `gpu_metrics` dump |
 
 The tools are what was run, kept so a measurement can be repeated on the
