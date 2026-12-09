@@ -23,7 +23,7 @@ page has to tell the script and the thermal sampler:
                                      RUN_DIR/hardware.request; the script's
                                      main loop picks it up and reports the id
                                      back in status.json when that run is done.
-  POST /thermal/report {"run", "frames", "loops", "clip", "lost"}
+  POST /thermal/report {"run", "phase", "frames", "loops", "clip", "lost"}
                                      the load page's counters, every second.
                                      Written to RUN_DIR/thermal.report with
                                      the uptime, as /state is.
@@ -46,6 +46,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 MAX_BODY = 1024  # bytes; every body is a few dozen
 SCREEN_RE = re.compile(r"^[a-z0-9-]{1,32}$")
 ID_RE = re.compile(r"^[a-z0-9]{1,32}$")
+PHASE_RE = re.compile(r"^[a-z]{1,12}$")
 RUN_RE = re.compile(r"^[a-z0-9]{6}$")  # a thermal run: six characters, so its QR prefix has one length
 
 
@@ -115,14 +116,17 @@ class Handler(SimpleHTTPRequestHandler):
                 # they arrived at: the sampler takes the differences and
                 # treats a report that stopped coming as a load that stopped.
                 run_id, counts = data.get("run"), [data.get(k) for k in ("frames", "loops", "clip")]
+                phase = data.get("phase")
                 if not isinstance(run_id, str) or not RUN_RE.match(run_id):
+                    return self.reply(400)
+                if not isinstance(phase, str) or not PHASE_RE.match(phase):
                     return self.reply(400)
                 if not all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c < 1 << 53 for c in counts):
                     return self.reply(400)
                 lost = 1 if data.get("lost") is True else 0
                 write_whole(
                     os.path.join(self.run_dir, "thermal.report"),
-                    f"{run_id} {counts[0]} {counts[1]} {counts[2]} {lost} {uptime_seconds(self.uptime_file)}\n",
+                    f"{run_id} {phase} {counts[0]} {counts[1]} {counts[2]} {lost} {uptime_seconds(self.uptime_file)}\n",
                 )
             else:
                 return self.reply(404)

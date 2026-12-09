@@ -382,7 +382,7 @@ function thermalSrc(phase, runId) {
   const params = PHASE_PARAMS[phase];
   if (!params) return null;
   const q = Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
-  return `/burnin/load/thermal/index.html?${q}&run=${runId}`;
+  return `/burnin/load/thermal/index.html?${q}&phase=${phase}&run=${runId}`;
 }
 // newRunId(random) -> six characters of 0-9 a-z (random is Math.random).
 function newRunId(random) {

@@ -355,13 +355,25 @@ def points(rows, started, interval=POINT_SECONDS):
     """A run's rows -> one point every interval seconds from its start."""
     if not rows:
         return []
-    count = int((rows[-1]["t"] - started) // interval) + 1   # the last one may cover less than interval
+    count = int((rows[-1]["t"] - started) // interval) + 1
+    # A last stretch of under half an interval is no point of its own
+    # (samples run a little late, so an hour is a moment over its length): it
+    # joins the point before it. Its rows are never left out, because a stop
+    # ends a run on the very readings that explain it.
+    if count > 1 and rows[-1]["t"] - (started + (count - 1) * interval) < interval / 2:
+        count -= 1
     out = []
     for k in range(count):
-        part = window(rows, started + k * interval, started + (k + 1) * interval)
+        end = float("inf") if k == count - 1 else started + (k + 1) * interval
+        part = window(rows, started + k * interval, end)
         known = [r for r in part if r["throttler"] is not None]
         hot = [r["hot"] for r in part if r["hot"] is not None]
-        span = sum(r["dt"] for r in part)
+        # A rate is over the seconds that have a count: the first seconds of
+        # a phase have none while its page loads, and are not zeros.
+        def rate(key):
+            counted = [r for r in part if r[key] is not None]
+            span = sum(r["dt"] for r in counted)
+            return None if not span else sum(r[key] for r in counted) / span
         out.append({
             "hot": mean(r["hot"] for r in part),
             # The maximum as well: a chip held at its limit swings within
@@ -377,8 +389,8 @@ def points(rows, started, interval=POINT_SECONDS):
             # for how long in all.
             "thermal": None if not known else min(15, round(sum(r["dt"] for r in known if r["throttler"] & THERMAL_BITS))),
             "cap": None if not known else min(15, round(sum(r["dt"] for r in known if r["throttler"] & POWER_BITS))),
-            "frames": None if not span else sum(r["frames"] or 0 for r in part) / span,
-            "loops": None if not span else sum(r["loops"] or 0 for r in part) / span,
+            "frames": rate("frames"),
+            "loops": rate("loops"),
         })
     return out
 
@@ -507,11 +519,15 @@ class Sampler:
 
     def load_report(self, now):
         """The load page's counters since its start (it posts them every
-        second), or None when there is no fresh report of this run."""
+        second), or None when there is no fresh report of this run and
+        this phase. The phase is the page's own: for a moment after a phase
+        changes the page of the one before is still posting, and its work
+        must not be counted in the new phase."""
         text = read_text(os.path.join(self.a.run_dir, "thermal.report"))
         try:
-            run, frames, loops, clip, lost, at = text.split()
-            if run != self.run["id"] or not 0 <= now - float(at) < REPORT_FRESH:
+            run, phase, frames, loops, clip, lost, at = text.split()
+            current = self.run["phases"][self.run["phase"]]["name"]
+            if run != self.run["id"] or phase != current or not 0 <= now - float(at) < REPORT_FRESH:
                 return None
             return {"frames": int(frames), "loops": int(loops), "clip": int(clip), "lost": lost == "1", "at": float(at)}
         except (AttributeError, ValueError):
@@ -548,6 +564,8 @@ class Sampler:
             ph["state"] = "cut"       # until it ends by itself
             run["phase_started"] = now
             run["advance"] = {layer: now for layer in LAYERS.get(ph["name"], ())}
+            run["counters"] = None    # the new phase's page counts from its own start
+            run["seen"] = now         # and has its own 15 s to post its first report
             for d in self.stop.values():
                 d.row = 0
             return

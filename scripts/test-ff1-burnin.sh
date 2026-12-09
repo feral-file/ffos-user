@@ -437,19 +437,20 @@ done
 [ "$(post /state '{"screen":"item-9","run":"abc123"}')" = 204 ] && [ "$(cat "$RUN_DIR/thermal.want")" = "abc123 1234" ] || fail "POST /state must write the wanted run"
 [ "$(post /state '{"screen":"menu","run":""}')" = 204 ] && [ "$(cat "$RUN_DIR/thermal.want")" = "- 1234" ] || fail "POST /state with an empty run wants none"
 [ "$(post /thermal/start '{"id":"abc123"}')" = 404 ] && [ "$(post /thermal/stop '{"id":"abc123"}')" = 404 ] || fail "there is no start or stop command"
-[ "$(post /thermal/report '{"run":"abc123","frames":11,"loops":4000,"clip":30,"lost":false}')" = 204 ] || fail "POST /thermal/report"
-[ "$(cat "$RUN_DIR/thermal.report")" = "abc123 11 4000 30 0 1234" ] || fail "POST /thermal/report must write '<run> <frames> <loops> <clip> <lost> <uptime>': $(cat "$RUN_DIR/thermal.report")"
-[ "$(post /thermal/report '{"run":"abc123","frames":12,"loops":4000,"clip":30,"lost":true}')" = 204 ] && [ "$(cut -d' ' -f5 "$RUN_DIR/thermal.report")" = 1 ] || fail "a lost context must be reported"
+[ "$(post /thermal/report '{"run":"abc123","phase":"full","frames":11,"loops":4000,"clip":30,"lost":false}')" = 204 ] || fail "POST /thermal/report"
+[ "$(cat "$RUN_DIR/thermal.report")" = "abc123 full 11 4000 30 0 1234" ] || fail "POST /thermal/report must write '<run> <phase> <frames> <loops> <clip> <lost> <uptime>': $(cat "$RUN_DIR/thermal.report")"
+[ "$(post /thermal/report '{"run":"abc123","phase":"full","frames":12,"loops":4000,"clip":30,"lost":true}')" = 204 ] && [ "$(cut -d' ' -f6 "$RUN_DIR/thermal.report")" = 1 ] || fail "a lost context must be reported"
 for bad in ABC123 abc12 abc1234 ../x..; do
   [ "$(post /state "{\"screen\":\"item-9\",\"run\":\"$bad\"}")" = 400 ] || fail "POST /state must refuse the run $bad"
 done
 [ "$(post /state '{"screen":"item-9","run":5}')" = 400 ] || fail "POST /state must refuse a run that is not text"
 [ "$(cat "$RUN_DIR/thermal.want")" = "- 1234" ] && [ "$(cat "$RUN_DIR/screen")" = "menu 1234" ] || fail "a refused report must change nothing"
-for bad in '{"run":"abc123","frames":-1,"loops":0,"clip":0}' '{"run":"abc123","frames":"1","loops":0,"clip":0}' '{"run":"abc123","frames":1.5,"loops":0,"clip":0}' \
-  '{"run":"abc123","frames":true,"loops":0,"clip":0}' '{"run":"abc123","frames":1}' '{"run":"x","frames":1,"loops":0,"clip":0}'; do
+for bad in '{"run":"abc123","phase":"full","frames":-1,"loops":0,"clip":0}' '{"run":"abc123","phase":"full","frames":"1","loops":0,"clip":0}' '{"run":"abc123","phase":"full","frames":1.5,"loops":0,"clip":0}' \
+  '{"run":"abc123","phase":"full","frames":true,"loops":0,"clip":0}' '{"run":"abc123","phase":"full","frames":1}' '{"run":"x","phase":"full","frames":1,"loops":0,"clip":0}' \
+  '{"run":"abc123","frames":1,"loops":0,"clip":0}' '{"run":"abc123","phase":"a b","frames":1,"loops":0,"clip":0}'; do
   [ "$(post /thermal/report "$bad")" = 400 ] || fail "POST /thermal/report must refuse $bad"
 done
-[ "$(cut -d' ' -f2 "$RUN_DIR/thermal.report")" = 12 ] || fail "a refused report must change nothing"
+[ "$(cut -d' ' -f3 "$RUN_DIR/thermal.report")" = 12 ] || fail "a refused report must change nothing"
 kill "$server_pid" 2>/dev/null; server_pid=""
 
 # --- the thermal sampler (ff1-thermal.py) -----------------------------------------
@@ -536,6 +537,7 @@ class Rig:
         self.rates = {"frames": 11, "loops": 4000, "clip": 30}
         self.lost = 0
         self.want = "-"
+        self.page = None
 
     def start(self, run_id):
         self.want = run_id
@@ -553,8 +555,10 @@ class Rig:
                 for k in self.counts:
                     self.counts[k] += self.rates[k]
                 c = self.counts
+                # The page of a phase: by default the one the sampler is in.
+                phase = self.page or self.s.run["phases"][min(self.s.run["phase"], len(self.s.run["phases"]) - 1)]["name"]
                 open(self.a.run_dir + "/thermal.report", "w").write(
-                    f"{self.s.run['id']} {c['frames']} {c['loops']} {c['clip']} {self.lost} {self.now}")
+                    f"{self.s.run['id']} {phase} {c['frames']} {c['loops']} {c['clip']} {self.lost} {self.now}")
             self.s.tick()
 
     def json(self):
@@ -673,6 +677,20 @@ r.step(130, screen="item-9")
 minutes = open(r.a.results + "/thermal-minutes.csv").read().splitlines()
 assert minutes[0].startswith("uptime,hot_max") and any("stop:nvme" in m for m in minutes) and len(minutes) >= 4, minutes
 
+# The page of the phase before goes on posting for a moment after a change: its work is not the new phase's.
+r = Rig(phases=(("full", 30), ("memory", 60), ("cooldown", 30))); r.start("carry1"); r.step(31)
+assert r.s.run["phases"][r.s.run["phase"]]["name"] == "memory"
+r.page = "full"; r.step(3); r.page = None
+assert all(row["loops"] is None and row["frames"] is None for row in r.s.run["rows"] if row["phase"] == 1), "a late report of the old page is not counted"
+r.rates["loops"] = 0; r.step(100)
+rec = json.load(open(r.a.results + "/thermal-CARRY1.json"))
+_, series = decode("".join(rec["qr"]))
+assert series["loops"][2] == 0 and series["frames"][2] == series["frames"][3], (series["loops"][:4], series["frames"][:5])
+assert len(series["hot"]) == 8, "a run a moment over its length has no extra point"
+# A short last stretch joins the point before it: the readings of a stop are never left out.
+tail_rows = [dict(t=float(i + 1), dt=1.0, hot=101.0 if i >= 60 else 90.0, dimm=50.0, nvme=40.0, power=30.0, throttler=0, frames=None, loops=None) for i in range(63)]
+tail = th.points(tail_rows, 0.0)
+assert len(tail) == 4 and tail[-1]["hot_max"] == 101.0, (len(tail), tail[-1]["hot_max"])
 # No DIMM sensor: the memory phase is skipped and the record says so.
 f = Fake(); f.dimms = False
 r = Rig(phases=(("full", 90), ("memory", 60), ("cooldown", 30)), fake=f); r.start("nodimm"); r.step(125)
@@ -755,8 +773,8 @@ const thermalPy = fs.readFileSync(process.env.THERMAL, 'utf8');
 const phaseNames = [...thermalPy.match(/^PHASES = \((.*)\)$/m)[1].matchAll(/"([a-z]+)"/g)].map(m => m[1]);
 assert.deepStrictEqual(phaseNames, Object.keys(B.PHASE_PARAMS), 'ff1-thermal.py PHASES and burnin.js PHASE_PARAMS name the same phases');
 assert.strictEqual(B.thermalSrc('full', 'abc123'),
-  '/burnin/load/thermal/index.html?c=1&res=1344&m=1&mres=544&taps=6&cpu=16&video=%2Fburnin%2Fload%2Fclip-4096sq30-hevc10.mp4&run=abc123');
-assert.strictEqual(B.thermalSrc('cooldown', 'abc123'), '/burnin/load/thermal/index.html?c=0&m=0&cpu=0&run=abc123');
+  '/burnin/load/thermal/index.html?c=1&res=1344&m=1&mres=544&taps=6&cpu=16&video=%2Fburnin%2Fload%2Fclip-4096sq30-hevc10.mp4&phase=full&run=abc123');
+assert.strictEqual(B.thermalSrc('cooldown', 'abc123'), '/burnin/load/thermal/index.html?c=0&m=0&cpu=0&phase=cooldown&run=abc123');
 assert.strictEqual(B.thermalSrc('nothing', 'abc123'), null);
 for (const p of Object.values(B.PHASE_PARAMS)) for (const k of ['res', 'mres']) assert.ok(p[k] === undefined || p[k] % 4 === 0, 'a target is a whole number of tiles');
 assert.ok(fs.existsSync(process.env.PAGE_DIR + '/..' + B.PHASE_PARAMS.full.video.replace('/burnin', '/burnin')), 'the clip of the thermal load exists');

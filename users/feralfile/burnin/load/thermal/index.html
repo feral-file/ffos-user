@@ -19,7 +19,7 @@ video { position: fixed; right: 0; bottom: 0; width: 25vw; }
 // The query is the load (burnin.js thermalSrc builds it from PHASE_PARAMS):
 //   c=<compute passes a frame>  res=<side of the compute target, px>
 //   m=<memory passes a frame>   mres=<side of the memory target, px>  taps=<rounds of 4 fetches>
-//   cpu=<workers>  video=<url>  run=<the run this page reports for>
+//   cpu=<workers>  video=<url>  run=<the run>  phase=<the phase this page reports for>
 // Every second it posts what it has done since it loaded (frames, worker
 // loops, decoded video frames, whether the GPU context was lost) to
 // /thermal/report. The sampler takes the differences, and is the judge of a
@@ -27,7 +27,7 @@ video { position: fixed; right: 0; bottom: 0; width: 25vw; }
 const q = new URLSearchParams(location.search), num = (k, d) => Number(q.get(k) ?? d);
 const C = num('c', 0), RES = num('res', 1344), ITER = 8;
 const M = num('m', 0), MRES = num('mres', 544), TAPS = num('taps', 6);
-const CPU = num('cpu', 0), VIDEO = q.get('video'), RUN = q.get('run') || '';
+const CPU = num('cpu', 0), VIDEO = q.get('video'), RUN = q.get('run') || '', PHASE = q.get('phase') || '';
 const TILES = 4;      // RES and MRES are multiples of it
 const canvas = document.getElementById('c');
 // The canvas is only where the result is shown. The work is done in targets
@@ -171,6 +171,6 @@ setInterval(() => {
   let clip = 0;
   try { if (video) clip = video.getVideoPlaybackQuality().totalVideoFrames; } catch (e) { /* no count */ }
   fetch('/thermal/report', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ run: RUN, frames, loops, clip, lost }) }).catch(() => {});
+    body: JSON.stringify({ run: RUN, phase: PHASE, frames, loops, clip, lost }) }).catch(() => {});
 }, 1000);
 </script>
