@@ -128,7 +128,7 @@ func main() {
 	ramHandler := NewMemoryHandler(log, commandHandler)
 	diskHandler := NewDiskHandler(log, commandHandler)
 	gpuHandler := NewGPUHandler(log, commandHandler)
-	cpuHandler := NewCPUHandler(log, func(ctx context.Context, active bool) error {
+	thermalHandler := NewThermalHandler(log, func(ctx context.Context, active bool) error {
 		return nativePlayerRequest(ctx, nativePlayerSocket(), map[string]bool{"thermal": active})
 	})
 	defer gpuHandler.GracefulShutdown(ctx)
@@ -137,7 +137,7 @@ func main() {
 	defer chromiumMonitor.Stop()
 
 	// Initialize mediator
-	mediator := NewMediator(dbusClient, diskHandler, ramHandler, gpuHandler, cpuHandler, log)
+	mediator := NewMediator(dbusClient, diskHandler, ramHandler, gpuHandler, thermalHandler, log)
 	mediator.Start()
 	defer mediator.Stop()
 
