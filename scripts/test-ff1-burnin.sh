@@ -593,6 +593,9 @@ r.start("short1"); r.step(20)
 open(r.a.run_dir + "/thermal.stop", "w").write("short1\n"); r.step(1)
 j = r.json(); assert j["run"] is None and j["record"]["run"] == "ABC123", "a stray Enter must not replace a finished hour"
 assert json.load(open(r.a.results + "/thermal-SHORT1.json"))["ended"] == "key"
+# Asked for and cancelled within one tick: no run, nothing latched.
+r.start("quick1"); open(r.a.run_dir + "/thermal.stop", "w").write("quick1\n"); r.step(20, report=False)
+assert r.json()["run"] is None and r.json()["bad"] == [] and not os.path.exists(r.a.results + "/thermal-QUICK1.json")
 # A stop for another run is ignored.
 r.start("other1"); r.step(2); open(r.a.run_dir + "/thermal.stop", "w").write("abc123\n"); r.step(1)
 assert r.json()["run"]["id"] == "other1"

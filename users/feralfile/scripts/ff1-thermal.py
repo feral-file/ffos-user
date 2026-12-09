@@ -634,7 +634,10 @@ class Sampler:
         stop_id, start_id = self.take("thermal.stop"), self.take("thermal.start")
         if stop_id and self.run and stop_id == self.run["id"]:
             self.end("key", now)
-        if start_id and self.hold != "chip":
+        # Enter and a key within one tick leave both files: the run was
+        # cancelled before it began, so it is not begun (it would find no
+        # load page and latch a stopped load on a healthy unit).
+        if start_id and start_id != stop_id and self.hold != "chip":
             self.begin(start_id, now, sample)
 
         over = over_limit(sample, self.limits)
