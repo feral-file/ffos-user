@@ -6,6 +6,7 @@ import (
 	go_os "os"
 	go_exec "os/exec"
 	go_signal "os/signal"
+	"syscall"
 )
 
 //go:generate mockgen -source=os.go -destination=../mocks/os.go -package=mocks -mock_names=OS=MockOS
@@ -114,6 +115,8 @@ type ExecCmd interface {
 	Wait() error
 	Output() ([]byte, error)
 	CombinedOutput() ([]byte, error)
+	// Terminate sends SIGTERM to the started process.
+	Terminate() error
 	// Pid reports the started process's PID, or 0 before Start succeeds.
 	// Note that for `systemd-run --scope` this is the PID of the WRAPPED
 	// command, not of systemd-run: --scope creates the unit and then execs
@@ -149,6 +152,10 @@ func (e execCmd) Output() ([]byte, error) {
 
 func (e execCmd) CombinedOutput() ([]byte, error) {
 	return e.cmd.CombinedOutput()
+}
+
+func (e execCmd) Terminate() error {
+	return e.cmd.Process.Signal(syscall.SIGTERM)
 }
 
 func (e execCmd) Pid() int {

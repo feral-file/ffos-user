@@ -26,10 +26,9 @@ import (
 // zero-config behavior.
 const (
 	DefaultRootDir             = "/home/feralfile/.cache/offline-artworks"
-	DefaultHeadlessBinaryPath  = "/usr/bin/chromium"
+	DefaultHeadlessBinaryPath  = "/usr/bin/feral-display"
 	DefaultHeadlessUserDataDir = "/home/feralfile/.cache/offline-artworks-headless-profile"
-	// DefaultHeadlessDebugPort is distinct from the kiosk's 9222 so the
-	// two Chromium processes (capture vs. player surface) never collide.
+	// Reserve a separate DevTools port for offline capture and L1 rendering.
 	DefaultHeadlessDebugPort    = 9223
 	DefaultHeadlessIdleTeardown = 30 * time.Second
 	DefaultStaticServerAddr     = "127.0.0.1:8082"

@@ -18,7 +18,7 @@
 #     the WebGL works' shader loading refuse file:// URLs. The page tells it
 #     which screen it shows (RUN_DIR/screen) and asks for the unit checks
 #     (RUN_DIR/hardware.request);
-#   - the screen: the page in cage, restarted whenever Chromium exits (each
+#   - the screen: the page in Cage, restarted whenever the browser exits (each
 #     restart is counted, and turns the verdict red);
 #   - the sampler. Every SAMPLE_SECONDS it writes status.json from the
 #     checks' results and the system sample (temperatures, kernel errors
@@ -481,27 +481,22 @@ blank_cursors() {
   done
 }
 
-# The page in cage, until Chromium exits. The flags are the kiosk's
-# decode and graphics path (start-kiosk.sh), so the video and WebGL segments
-# exercise what an installed unit plays. The log holds the latest Chromium run
-# and the one before (.1, where the reason for a restart is): it lives in RAM
-# for a run of days.
+# Use the image's CEF Views worker to render the loopback factory page.
+# Keep the previous browser log (.1) in RAM to diagnose a restart.
 FEATURES="UseOzonePlatform,VaapiVideoDecoder,VaapiIgnoreDriverChecks,Vulkan,DefaultANGLEVulkan,VulkanFromANGLE"
 screen_once() {
-  rm -rf "$RUN_DIR/chromium"
-  [ -f "$RUN_DIR/chromium.log" ] && mv -f "$RUN_DIR/chromium.log" "$RUN_DIR/chromium.log.1"
+  rm -rf "$RUN_DIR/browser"
+  [ -f "$RUN_DIR/browser.log" ] && mv -f "$RUN_DIR/browser.log" "$RUN_DIR/browser.log.1"
+  # Use the same AMD compression setting as the production display workers.
   XCURSOR_PATH="$RUN_DIR/cursors" XCURSOR_THEME=default XCURSOR_SIZE=24 \
-    cage -s -- chromium "http://127.0.0.1:$BURNIN_PORT/burnin/index.html" \
+    AMD_DEBUG=nodcc \
+    cage -s -- /usr/bin/feral-display --cef \
+    "--ffos-start-url=http://127.0.0.1:$BURNIN_PORT/burnin/index.html" \
     --no-sandbox \
-    --kiosk \
-    --no-first-run \
-    --disable-sync \
-    --disable-infobars \
-    --disable-features=TranslateUI \
     --autoplay-policy=no-user-gesture-required \
     --ozone-platform=wayland \
     --enable-features="$FEATURES" \
-    --user-data-dir="$RUN_DIR/chromium" >"$RUN_DIR/chromium.log" 2>&1
+    --user-data-dir="$RUN_DIR/browser" >"$RUN_DIR/browser.log" 2>&1
 }
 
 screen_loop() {

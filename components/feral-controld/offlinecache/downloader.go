@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	go_http "net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -90,6 +91,8 @@ const (
 	// teardowns (scheduleTeardown) still wait unbounded — only shutdown
 	// is budget-constrained.
 	scopeCloseWait = 1 * time.Second
+	// Let CEF close its browser and helpers before escalating to a scope stop.
+	feralDisplayExitGrace = 500 * time.Millisecond
 	// scopeStopWait bounds how long stopScope waits for the reaper after
 	// issuing `systemctl --user stop` before falling back to killing
 	// systemd-run directly. Longer than scopeStopTimeoutSec so the
@@ -221,14 +224,14 @@ type downloader struct {
 	mu         sync.Mutex
 	cmd        wrapper.ExecCmd
 	procCancel context.CancelFunc
-	// scopeUnit is the transient systemd scope the CURRENT generation's
-	// Chromium runs in ("" = plain spawn). stopLocked needs it to tear
-	// the process down via `systemctl --user stop`: with a scope, cmd is
-	// systemd-run — Chromium's PARENT — and killing it via procCancel
-	// would orphan Chromium inside the scope, still holding the debug
-	// port and profile lock (exactly the race Acquire's reap-wait exists
-	// to prevent).
+	// scopeUnit is the current generation's transient systemd scope (empty
+	// for a plain spawn). Stopping the unit also cleans up any helpers that
+	// survived the browser process.
 	scopeUnit string
+	// procExited closes when the browser itself exits. scopeStopped waits
+	// for systemd to stop any helpers left in a feral-display scope.
+	procExited   chan struct{}
+	scopeStopped chan struct{}
 	// procDone identifies the CURRENT process generation and is closed
 	// once that generation's reaper goroutine (start()'s go func) has
 	// observed cmd.Wait() return. Unlike cmd/procCancel, stopLocked does
@@ -277,6 +280,10 @@ func (d *downloader) endpoint() string {
 	return fmt.Sprintf("http://127.0.0.1:%d", d.debugPort)
 }
 
+func (d *downloader) usesFeralDisplay() bool {
+	return filepath.Base(d.binaryPath) == "feral-display"
+}
+
 // Acquire reserves the capture slot and ensures Chromium is running. If a
 // prior generation was killed (Close/idle-teardown) but has not finished
 // being reaped yet, Acquire waits for that reap before starting a
@@ -286,6 +293,10 @@ func (d *downloader) endpoint() string {
 // a race that is otherwise easy to hit because stopLocked's kill is
 // asynchronous (cmd.Wait() completing is what actually frees them).
 func (d *downloader) Acquire(ctx context.Context) (string, error) {
+	return d.acquire(ctx, false)
+}
+
+func (d *downloader) acquire(ctx context.Context, fresh bool) (string, error) {
 	select {
 	case d.sem <- struct{}{}:
 	case <-ctx.Done():
@@ -306,9 +317,13 @@ func (d *downloader) Acquire(ctx context.Context) (string, error) {
 			d.teardownCancel = nil
 		}
 		if d.cmd != nil {
-			// A live generation is already running; reuse it.
-			d.mu.Unlock()
-			return d.endpoint(), nil
+			if !fresh {
+				d.mu.Unlock()
+				return d.endpoint(), nil
+			}
+			// A probe needs its own profile and the browser's initial
+			// off-screen page. Keep the slot while the old process exits.
+			d.stopLocked()
 		}
 		waitDone := d.procDone
 		d.mu.Unlock()
@@ -325,7 +340,7 @@ func (d *downloader) Acquire(ctx context.Context) (string, error) {
 		}
 	}
 
-	if err := d.start(ctx); err != nil {
+	if err := d.start(ctx, fresh); err != nil {
 		<-d.sem
 		return "", err
 	}
@@ -351,6 +366,10 @@ func (d *downloader) Acquire(ctx context.Context) (string, error) {
 // already recorded and can correctly cancel it (see Acquire's own
 // teardownCancel check) instead of racing past it.
 func (d *downloader) Release() {
+	d.release(false)
+}
+
+func (d *downloader) release(stopNow bool) <-chan struct{} {
 	defer func() {
 		select {
 		case <-d.sem:
@@ -363,15 +382,21 @@ func (d *downloader) Release() {
 	}()
 
 	d.mu.Lock()
+	if stopNow {
+		done := d.stopLocked()
+		d.mu.Unlock()
+		return done
+	}
 	if d.closed || d.cmd == nil {
 		d.mu.Unlock()
-		return
+		return nil
 	}
 	teardownCtx, cancel := context.WithCancel(context.Background())
 	d.teardownCancel = cancel
 	d.mu.Unlock()
 
 	go d.scheduleTeardown(teardownCtx)
+	return nil
 }
 
 func (d *downloader) scheduleTeardown(ctx context.Context) {
@@ -393,8 +418,15 @@ func (d *downloader) scheduleTeardown(ctx context.Context) {
 	}
 }
 
-func (d *downloader) start(ctx context.Context) error {
-	if err := d.os.MkdirAll(d.userDataDir, dirPerm); err != nil {
+func (d *downloader) start(ctx context.Context, fresh bool) error {
+	profile := d.userDataDir
+	if fresh {
+		profile = filepath.Join(profile, "l1-probe")
+		if err := d.os.RemoveAll(profile); err != nil {
+			return fmt.Errorf("offline cache: clear the nightly probe profile: %w", err)
+		}
+	}
+	if err := d.os.MkdirAll(profile, dirPerm); err != nil {
 		return fmt.Errorf("offline cache: create headless chromium user-data-dir: %w", err)
 	}
 
@@ -402,7 +434,6 @@ func (d *downloader) start(ctx context.Context) error {
 	args := []string{
 		fmt.Sprintf("--remote-debugging-port=%d", d.debugPort),
 		"--remote-debugging-address=127.0.0.1",
-		"--headless=new",
 		// WebGL context creation must SUCCEED here (plain --disable-gpu
 		// forces it to fail outright rather than fall back to software
 		// rendering — see below), because an artwork that feature-detects
@@ -451,8 +482,14 @@ func (d *downloader) start(ctx context.Context) error {
 		// "autoplay always allowed" behavior here as it does live on the
 		// kiosk, or those requests never fire during capture.
 		"--autoplay-policy=no-user-gesture-required",
-		"--user-data-dir=" + d.userDataDir,
-		"about:blank",
+		"--user-data-dir=" + profile,
+	}
+	if d.usesFeralDisplay() {
+		args = append(args, "--cef", "--ffos-headless", "--ozone-platform=headless")
+	} else {
+		// Older full images may still run a package-updated controld with
+		// their existing Chromium configuration.
+		args = append(args, "--headless=new", "about:blank")
 	}
 
 	// Wrap the spawn in a resource-capped transient systemd scope when
@@ -486,15 +523,29 @@ func (d *downloader) start(ctx context.Context) error {
 	}
 	if err := cmd.Start(); err != nil {
 		cancel()
+		if fresh {
+			d.removeProbeProfile(profile)
+		}
 		return fmt.Errorf("offline cache: start headless chromium: %w", err)
 	}
 
 	done := make(chan struct{})
+	exited := make(chan struct{})
+	var scopeStopped chan struct{}
+	if scopeUnit != "" && d.usesFeralDisplay() {
+		scopeStopped = make(chan struct{})
+	}
 	d.mu.Lock()
 	d.cmd = cmd
 	d.procCancel = cancel
 	d.procDone = done
+	d.procExited = exited
+	d.scopeStopped = scopeStopped
 	d.scopeUnit = scopeUnit
+	closed := d.closed
+	if closed {
+		d.stopLocked()
+	}
 	d.mu.Unlock()
 
 	// CommandContext ties the process to procCtx: canceling it (stopLocked)
@@ -506,12 +557,28 @@ func (d *downloader) start(ctx context.Context) error {
 	// of proceeding while it is still exiting in the background.
 	go func() {
 		waitErr := cmd.Wait()
+		close(exited)
 		if waitErr != nil {
 			d.logger.Debug("offline cache: headless chromium process exited", zap.Error(waitErr))
+		}
+		if scopeStopped != nil {
+			d.mu.Lock()
+			if d.procDone == done && d.cmd != nil {
+				// The browser exited on its own. Reap its scope too.
+				d.stopLocked()
+			}
+			d.mu.Unlock()
+			<-scopeStopped
+		}
+		if fresh {
+			d.removeProbeProfile(profile)
 		}
 		d.reapCompleted(done)
 	}()
 
+	if closed {
+		return ErrDownloaderClosed
+	}
 	if err := d.waitForDebugEndpoint(ctx); err != nil {
 		d.mu.Lock()
 		waitDone := d.stopLocked()
@@ -527,6 +594,12 @@ func (d *downloader) start(ctx context.Context) error {
 		d.warnOnScopeEscape(scopeUnit, cmd.Pid())
 	}
 	return nil
+}
+
+func (d *downloader) removeProbeProfile(profile string) {
+	if err := d.os.RemoveAll(profile); err != nil {
+		d.logger.Warn("offline cache: remove nightly probe profile", zap.Error(err))
+	}
 }
 
 // scopeRunArgs builds the systemd-run argument list for one capture
@@ -928,7 +1001,8 @@ func (d *downloader) probeDebugEndpoint(ctx context.Context) bool {
 // d.mu; it is safe to call when no process is running (returns nil).
 //
 // Plain spawn: cancels the process context (killing Chromium via
-// CommandContext's contract) synchronously.
+// CommandContext's contract) synchronously. Feral-display gets a short
+// window to handle SIGTERM before the same fallback on either spawn path.
 //
 // Scoped spawn: `systemd-run --scope` creates the unit and then execs in
 // place, so cmd is NOT a surviving systemd-run parent — the PID it holds
@@ -954,7 +1028,9 @@ func (d *downloader) probeDebugEndpoint(ctx context.Context) bool {
 // lock.
 func (d *downloader) stopLocked() <-chan struct{} {
 	done := d.procDone
-	if d.scopeUnit != "" && d.cmd != nil {
+	if d.cmd != nil && d.usesFeralDisplay() {
+		go d.stopFeralDisplay(d.cmd, d.scopeUnit, d.procExited, d.scopeStopped, d.procCancel)
+	} else if d.scopeUnit != "" && d.cmd != nil {
 		go d.stopScope(d.scopeUnit, done, d.procCancel)
 	} else if d.procCancel != nil {
 		d.procCancel()
@@ -963,6 +1039,26 @@ func (d *downloader) stopLocked() <-chan struct{} {
 	d.procCancel = nil
 	d.scopeUnit = ""
 	return done
+}
+
+func (d *downloader) stopFeralDisplay(cmd wrapper.ExecCmd, unit string, exited <-chan struct{}, scopeStopped chan<- struct{}, backstop context.CancelFunc) {
+	defer backstop()
+	// The browser owns its renderer and GPU child shutdown. Sending SIGTERM
+	// to all of them at once can crash CEF while it is closing the page.
+	if cmd.Terminate() == nil {
+		timer := time.NewTimer(feralDisplayExitGrace)
+		defer timer.Stop()
+		select {
+		case <-exited:
+		case <-timer.C:
+		}
+	}
+	if scopeStopped != nil {
+		defer close(scopeStopped)
+		// An exact glob lets systemctl stop leftover helpers and succeeds
+		// when systemd already collected the empty scope.
+		d.stopScope(strings.TrimSuffix(unit, ".scope")+".scop[e]", exited, backstop)
+	}
 }
 
 // reapCompleted runs once a process generation's cmd.Wait() has actually
@@ -986,6 +1082,8 @@ func (d *downloader) reapCompleted(done chan struct{}) {
 		d.cmd = nil
 		d.procCancel = nil
 		d.procDone = nil
+		d.procExited = nil
+		d.scopeStopped = nil
 		// A scoped generation that exits on its own (crash, cgroup OOM
 		// kill) never went through stopLocked, so clear the unit here
 		// too; --collect garbage-collects the dead scope on the systemd
@@ -1011,9 +1109,9 @@ func (d *downloader) Close() error {
 		return nil
 	}
 	if hadLiveCmd && !scoped {
-		// THIS Close call sent a plain-spawn SIGKILL: the reap is
-		// near-immediate, so waiting for it keeps the strongest
-		// guarantee at zero real cost. hadLiveCmd matters: a nil cmd
+		// THIS Close call stopped a plain spawn. Its stop signal is
+		// followed by a direct kill after at most feralDisplayExitGrace.
+		// Wait for the reap to keep the shutdown guarantee. A nil cmd
 		// with a live procDone means a teardown was ALREADY in flight
 		// when Close ran (idle teardown or a readiness-failure stop) and
 		// its kind is no longer knowable here — stopLocked cleared
