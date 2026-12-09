@@ -223,7 +223,7 @@ can undo. Every hub route refuses a non-local source first with
 | `locked` | `401 {"error":{"code":"locked"}}` | controller-tier commands only |
 
 Owner-tier plaintext (`sshAccess`, `factoryReset`, `startWifiSetup`,
-`shutdown`, input injection, …) is refused on the LAN in every state (a
+`shutdown`, …) is refused on the LAN in every state (a
 retired device's `factoryReset` is the one exception, spec §8). The
 relayer column applies only to an image that still configures a legacy
 relayer (none from the 3.0.0 LAN-open build on, spec §15.4).
