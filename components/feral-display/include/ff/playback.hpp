@@ -142,6 +142,13 @@ class Playback {
   uint64_t generation_ = 1, revision_ = 1;
   std::optional<Occurrence> selected_, presented_;
   Json overlay_ = nullptr;
+  // feral-file#3635: an automatic offline Wi-Fi join QR displays for one minute
+  // from the first passive softap_qr of the offline episode, then clears over a
+  // ready work and stays cleared across SoftAP recheck blinks until online or
+  // an explicit setup request.
+  static constexpr int64_t passive_softap_display_ms = 60000;
+  std::optional<int64_t> passive_softap_started_at_;
+  bool passive_softap_cleared_ = false;
   bool online_ = false, connectivity_known_ = false;
   // Set while online is only assumed because controld never reported.
   bool connectivity_assumed_ = false;

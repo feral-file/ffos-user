@@ -147,6 +147,34 @@ int main(){
   check(ff::pointer_ease(0,100,16,0)==100,"No time constant means no easing");
   double drawn=0;int frames=0;while(drawn!=36&&frames<100){drawn=ff::pointer_ease(drawn,36,1000./60,ff::pointer_ease_time_ms);++frames;}
   check(frames>=4&&frames<=14,"A 36 pixel batch spreads over the frames to the next batch and settles within a quarter second");
+
+  // feral-file#3635 edge cases for the 1-minute passive Wi-Fi join QR.
+  {
+   const auto dir2 = std::filesystem::temp_directory_path()/("ff-overlay-3635-"+ff::uuid());
+   std::filesystem::create_directories(dir2);
+   ff::Store s2((dir2/"state.sqlite").string());
+   ff::Playback pb(s2);
+   pb.tick(1000, ff::wall_ms());
+   pb.command("connectivity.set", {{"online", false}});
+   auto passive_qr = setup("softap_qr", {{"ssid", "FF1-new"}, {"passive", true}});
+   pb.command("overlay.set", passive_qr);
+   pb.tick(70000, ff::wall_ms());
+   check(!pb.overlay().is_null(), "Brand-new unit with no saved work keeps the Wi-Fi join QR past 1 minute");
+   // A phone attaching during the first minute sends non-passive client_attached.
+   ff::Json pl = {{"dpVersion","1.1.0"},{"id","p1"},{"items",{{{"id","i1"},{"source","https://example.org/a.html"}}}}};
+   pb.command("playback.replace", {{"playlist", pl}});
+   auto id = pb.desired()->id;
+   pb.committed(id);
+   // Late frame_ready after the 60s window already elapsed clears passive QR immediately.
+   const auto rev = pb.revision();
+   pb.frame_ready(id);
+   check(pb.overlay().is_null() && pb.revision() > rev, "Late frame_ready clears an expired passive Wi-Fi QR immediately");
+   // Phone attaching to the hotspot sends non-passive softap_qr and stays visible past 1 minute.
+   pb.command("overlay.set", setup("softap_qr", {{"ssid", "FF1-new"}, {"client_attached", true}}));
+   pb.tick(200000, ff::wall_ms());
+   check(!pb.overlay().is_null(), "Attached phone setup QR never auto-clears");
+   std::filesystem::remove_all(dir2);
+  }
   std::filesystem::remove_all(directory);std::cout<<"Native setup panel, QR, ownership, title card fade and loading cover tests passed\n";return 0;
  }catch(const std::exception& e){std::filesystem::remove_all(directory);std::cerr<<e.what()<<'\n';return 1;}
 }
