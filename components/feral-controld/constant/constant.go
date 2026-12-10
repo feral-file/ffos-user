@@ -13,6 +13,10 @@ const (
 	DISPLAY_AT_PLAYLIST_FILE = "/home/feralfile/.state/display-at-playlist.json"
 	CONTENT_POLICY_FILE      = "/home/feralfile/.state/content-policy.json"
 	SERIES_PLAYBACK_FILE     = "/home/feralfile/.state/series-playback.json"
+	// AUTO_UPDATE_FILE stores the owner's automatic-updates preference
+	// ("true\n" or "false\n"; absent means true) read by ffos's
+	// feral-updater.sh --auto and feral-recovery-update.sh (feral-file#3657).
+	AUTO_UPDATE_FILE = "/home/feralfile/.state/auto-update"
 	// MEDIA_HEALTH_STORE_FILE is the per-device media observation store
 	// (feral-file/ffos-user#392): permanent, cleared only by factory reset,
 	// and carried across full-image OTAs once the ffos updater includes its

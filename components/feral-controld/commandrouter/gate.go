@@ -129,6 +129,7 @@ func DefaultGateConfig() GateConfig {
 		// re-display count to at most two per burst regardless of how many
 		// setSeriesPlayback calls the gate admits.
 		commands.CMD_SET_SERIES_PLAYBACK: {Rate: heavy.Rate, Burst: heavy.Burst, Weight: heavy.Weight, Dedupe: false},
+		commands.CMD_SET_AUTO_UPDATE:     {Rate: heavy.Rate, Burst: heavy.Burst, Weight: heavy.Weight, Dedupe: false},
 
 		// User-initiated power toggles: loosely capped (executor coalesces).
 		commands.CMD_SLEEP_NOW: userAction,
@@ -207,6 +208,7 @@ func DefaultGateConfig() GateConfig {
 		// no CDP round trip — but is still deduped at the query tier for the
 		// same unlisted-Default concurrency-slot reason as getContentPolicy.
 		commands.CMD_GET_SERIES_PLAYBACK: query,
+		commands.CMD_GET_AUTO_UPDATE:     query,
 		// getMediaHealth reads the local store plus one serialized CDP
 		// checkStatus round trip for the item list, so it is deduped at the
 		// query tier like getRecentlyPlayed; the handler rejects a non-empty
