@@ -1358,6 +1358,7 @@ func initializeApp(
 		autoUpdateStore = autoupdate.Fallback(constants.AUTO_UPDATE_FILE)
 	}
 	commandrouter.SetAutoUpdate(rawCmdHandler, autoUpdateStore, logger)
+	devicectl.SetAutoUpdateEnabled(executor, autoUpdateStore.Snapshot)
 	if autoUpdateSource, ok := commandrouter.AutoUpdateSource(rawCmdHandler); ok {
 		status.SetAutoUpdateSource(poller, autoUpdateSource)
 	} else {

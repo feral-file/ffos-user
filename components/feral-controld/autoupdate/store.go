@@ -28,6 +28,20 @@ type Store struct {
 	durable               bool
 	durabilityUnconfirmed bool
 	snap                  atomic.Bool
+	syncDir               func(string) error
+}
+
+func syncDirPath(dir string) error {
+	d, err := os.Open(dir) //nolint:gosec // G304: dir derived from fixed state path.
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // Open loads the persisted auto-update state from path. An absent file means
@@ -76,8 +90,30 @@ func (s *Store) Unlock() { s.mu.Unlock() }
 // Snapshot returns the current setting without acquiring mu.
 func (s *Store) Snapshot() bool { return s.snap.Load() }
 
-// DurableLocked reports whether on-disk state was loaded or saved cleanly.
-func (s *Store) DurableLocked() bool { return s.durable }
+// DurableLocked reports whether on-disk state was loaded or saved cleanly and
+// its parent directory entry is confirmed durable (mirrors seriesplayback.Store).
+func (s *Store) DurableLocked() bool { return s.durable && !s.durabilityUnconfirmed }
+
+// ConfirmDurableLocked retries synchronizing the parent directory after an
+// ErrDurabilityUncertain write.
+func (s *Store) ConfirmDurableLocked() error {
+	syncFn := s.syncDir
+	if syncFn == nil {
+		syncFn = syncDirPath
+	}
+	if err := syncFn(filepath.Dir(s.path)); err != nil {
+		return err
+	}
+	s.durabilityUnconfirmed = false
+	return nil
+}
+
+// SetSyncDirForTest overrides directory synchronization in tests.
+func (s *Store) SetSyncDirForTest(fn func(string) error) {
+	s.mu.Lock()
+	s.syncDir = fn
+	s.mu.Unlock()
+}
 
 // CurrentLocked returns the current setting while holding Lock.
 func (s *Store) CurrentLocked() bool { return s.enabled }
@@ -128,16 +164,13 @@ func (s *Store) SetLocked(enabled bool) error {
 	s.durable = true
 	s.snap.Store(enabled)
 
-	if d, err := os.Open(dir); err == nil { //nolint:gosec // G304: dir derived from fixed state path.
-		syncErr := d.Sync()
-		_ = d.Close()
-		if syncErr != nil {
-			s.durabilityUnconfirmed = true
-			return ErrDurabilityUncertain
-		}
-	} else {
+	syncFn := s.syncDir
+	if syncFn == nil {
+		syncFn = syncDirPath
+	}
+	if err := syncFn(dir); err != nil {
 		s.durabilityUnconfirmed = true
-		return ErrDurabilityUncertain
+		return fmt.Errorf("%w: %w", ErrDurabilityUncertain, err)
 	}
 	s.durabilityUnconfirmed = false
 	return nil

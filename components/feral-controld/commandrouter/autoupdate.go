@@ -73,8 +73,17 @@ func (h *handler) handleAutoUpdate(command commands.Command) (interface{}, error
 		}
 		h.autoUpdate.Lock()
 		err := h.autoUpdate.SetLocked(enabled)
+		if errors.Is(err, autoupdate.ErrDurabilityUncertain) {
+			if confirmErr := h.autoUpdate.ConfirmDurableLocked(); confirmErr != nil {
+				h.autoUpdate.Unlock()
+				h.logger.Error("auto-update setting written but its directory entry could not be made durable; reporting unavailable",
+					zap.Error(err), zap.NamedError("confirm", confirmErr))
+				return autoUpdateFailure("autoUpdateUnavailable"), nil
+			}
+			err = nil
+		}
 		h.autoUpdate.Unlock()
-		if err != nil && !errors.Is(err, autoupdate.ErrDurabilityUncertain) {
+		if err != nil {
 			h.logger.Error("failed to persist auto-update setting", zap.Error(err))
 			return autoUpdateFailure("autoUpdateUnavailable"), nil
 		}
