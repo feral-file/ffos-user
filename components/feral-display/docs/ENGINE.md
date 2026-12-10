@@ -10,14 +10,7 @@ decoder and presentation checks.
 
 [maintenance/cef-ff1.json](../maintenance/cef-ff1.json) pins the Linux x86-64
 CEF archive and SHA-256 consumed by [tools/build-ff1.sh](../tools/build-ff1.sh).
-The interim pin is [obs-rust release 8078](https://github.com/obs-rust/cef/releases/tag/8078),
-built from upstream CEF 156.0.8 and Chromium 156.0.8078.48 with H.264/AAC
-enabled and without the fork's OBS-specific patches. The 4K30 H.264 fixture
-used VA-API on FF1. The 4096×4096 H.264 fixture used software decoding.
-
-The intended replacement is an in-house upstream CEF build on a dedicated
-Linux runner, with the recipe, pinned inputs and any patches published so
-others can rebuild it. Before production distribution, confirm how the
+The FF1 SDK comes from the [Feral File CEF 158.0.7 release](https://github.com/feral-file/ff-display-cef/releases/tag/cef-158.0.7). It enables VA-API and proprietary codecs on Linux x86-64. Before production distribution, confirm how the
 dependency fits Canon's display-path licensing rule, audit required notices
 and source availability, and verify H.264/AAC patent coverage for the finished
 device and its updates. Those checks also apply to an in-house build.
