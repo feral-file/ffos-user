@@ -128,7 +128,7 @@ func (p *playbackCache) observe(items []dp1playlist.PlaylistItem, index int, rea
 		// Lock order is playback then service, shared with automaticCaptureContext.
 		// A manual Download that joined the job owns its completion instead.
 		p.s.mu.Lock()
-		if p.s.automaticIntent != nil && p.s.automaticIntent.Load() && p.s.automaticCancel != nil && !slices.Contains(sources, p.s.sourceByKey[p.s.automaticKey]) {
+		if p.s.automaticRunningIntent != nil && p.s.automaticRunningIntent.Load() && p.s.automaticCancel != nil && !slices.Contains(sources, p.s.sourceByKey[p.s.automaticRunningKey]) {
 			p.s.automaticCancel()
 		}
 		p.s.mu.Unlock()
@@ -240,6 +240,8 @@ func (s *service) automaticCaptureContext(ctx context.Context, j captureJob) (co
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.automaticRunningKey = j.sourceKey
+	s.automaticRunningIntent = j.automatic
 	s.automaticCancel = cancel
 	if j.automatic.Load() && s.automatic != nil && !slices.Contains(s.automatic.sources, j.item.Source) {
 		cancel()

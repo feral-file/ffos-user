@@ -268,3 +268,133 @@ func TestObserveLiveSoftware_RetriesPartialCaptureWithBackoffAndBeforeStartRetur
 	require.NoError(t, err)
 	assert.True(t, rec.Coverage.Complete)
 }
+
+func TestObserveLiveSoftware_RefreshesOnDependencyChangeAndHonorsClearAndPromotion(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/art", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>art"))
+	})
+	mux.HandleFunc("/v1.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = w.Write([]byte("v1"))
+	})
+	mux.HandleFunc("/v2.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = w.Write([]byte("v2"))
+	})
+	mux.HandleFunc("/art-b", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>art-b"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	clk := &controllableClock{Clock: wrapper.NewClock(), now: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)}
+	store := offlinecache.NewStore(t.TempDir(), wrapper.NewOS(), wrapper.NewJSON(), zap.NewNop())
+	httpClient := wrapper.NewHTTPClient()
+	cap := offlinecache.NewCapturer(
+		nil, nil, httpClient, httpClient, publicResolver{}, store,
+		wrapper.NewJSON(), wrapper.NewIO(), clk, 0, zap.NewNop(),
+	)
+
+	// Gate admission so we can also test queuing A then B and promoting A.
+	var allowAdmit atomic.Bool
+	allowAdmit.Store(true)
+	gate := &toggleAdmission{allow: &allowAdmit}
+	svc := offlinecache.NewService(
+		store, &fixedClassifier{class: offlinecache.ClassSoftware}, cap, nil, wrapper.NewJSON(), 0, 0, nil,
+		offlinecache.AdmissionOptions{Controller: gate, Clock: clk, RetryInterval: 10 * time.Millisecond}, zap.NewNop(),
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, svc.Start(ctx))
+	defer svc.Stop()
+
+	type liveObserver interface {
+		ObserveLiveSoftware(string, []offlinecache.ObservedResource) bool
+	}
+	obs := svc.(liveObserver)
+	srcA := srv.URL + "/art"
+	srcB := srv.URL + "/art-b"
+
+	// F4: capture v1, then observe v2 dependency change -> fallback refreshes to v2.
+	v1Obs := []offlinecache.ObservedResource{
+		{URL: srcA, Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "text/html"}},
+		{URL: srv.URL + "/v1.js", Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "application/javascript"}},
+	}
+	v2Obs := []offlinecache.ObservedResource{
+		{URL: srcA, Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "text/html"}},
+		{URL: srv.URL + "/v2.js", Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "application/javascript"}},
+	}
+	assert.True(t, obs.ObserveLiveSoftware(srcA, v1Obs))
+	require.Eventually(t, func() bool {
+		rec, err := store.LoadItem(offlinecache.SourceKey(srcA))
+		if err != nil {
+			return false
+		}
+		_, ok := rec.ResourceByURL(srv.URL + "/v1.js")
+		return ok
+	}, 5*time.Second, 20*time.Millisecond)
+
+	assert.True(t, obs.ObserveLiveSoftware(srcA, v2Obs))
+	require.Eventually(t, func() bool {
+		rec, err := store.LoadItem(offlinecache.SourceKey(srcA))
+		if err != nil {
+			return false
+		}
+		_, ok := rec.ResourceByURL(srv.URL + "/v2.js")
+		return ok
+	}, 5*time.Second, 20*time.Millisecond, "dependency change should refresh automatic fallback")
+
+	// F5: explicit ClearItem suppresses repopulation for that source.
+	require.NoError(t, svc.ClearItem(srcA))
+	assert.True(t, obs.ObserveLiveSoftware(srcA, v2Obs))
+	time.Sleep(150 * time.Millisecond)
+	assert.False(t, svc.HasReplayableItem(srcA), "cleared item must not be repopulated by live observation")
+
+	// F6: queue A then B while admission holds; explicit DownloadItem(A) must promote A.
+	allowAdmit.Store(false)
+	mux.HandleFunc("/art-fresh", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>fresh"))
+	})
+	freshA := srv.URL + "/art-fresh"
+	assert.True(t, obs.ObserveLiveSoftware(freshA, []offlinecache.ObservedResource{
+		{URL: freshA, Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "text/html"}},
+	}))
+	assert.True(t, obs.ObserveLiveSoftware(srcB, []offlinecache.ObservedResource{
+		{URL: srcB, Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "text/html"}},
+	}))
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: freshA}))
+	allowAdmit.Store(true)
+
+	require.Eventually(t, func() bool {
+		rec, err := store.LoadItem(offlinecache.SourceKey(freshA))
+		return err == nil && !rec.Automatic && !rec.OfflineFallback
+	}, 5*time.Second, 20*time.Millisecond, "explicit DownloadItem must promote queued automatic job even after another automatic job queued")
+
+	st, err := svc.Status(offlinecache.StatusRequest{Sources: []string{freshA}})
+	require.NoError(t, err)
+	require.Len(t, st.Items, 1)
+	assert.Equal(t, offlinecache.StateReady, st.Items[0].State)
+}
+
+type fixedClassifier struct {
+	class offlinecache.MediaClass
+}
+
+func (c *fixedClassifier) Classify(context.Context, string) (offlinecache.MediaClass, error) {
+	return c.class, nil
+}
+
+type toggleAdmission struct {
+	allow *atomic.Bool
+}
+
+func (g *toggleAdmission) Admit(offlinecache.MediaClass) offlinecache.AdmissionDecision {
+	if g.allow.Load() {
+		return offlinecache.AdmissionDecision{Allowed: true}
+	}
+	return offlinecache.AdmissionDecision{Allowed: false, Reason: "test_hold"}
+}

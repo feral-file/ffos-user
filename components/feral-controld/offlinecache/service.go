@@ -805,9 +805,10 @@ func (q *jobQueue) removeItems(keys map[string]bool) []captureJob {
 }
 
 const (
-	liveObservedRetryInitial = 30 * time.Second
-	liveObservedRetryMax     = 15 * time.Minute
-	liveObservedRetryMaxKeys = 2048
+	liveObservedRetryInitial    = 30 * time.Second
+	liveObservedRetryMax        = 15 * time.Minute
+	liveObservedRetryMaxKeys    = 2048
+	liveObservedRefreshInterval = 24 * time.Hour
 )
 
 type liveObservedRetry struct {
@@ -821,17 +822,21 @@ type service struct {
 	liveRetry        map[string]liveObservedRetry // guarded by mu
 	onCacheChanged   func()
 	overBudgetLogged bool // worker-owned; reset when the store returns under budget
-	// There is at most one automatically queued/in-flight capture. An explicit
-	// Download racing it upgrades that job to an offline snapshot.
-	automaticKey    string
-	automaticIntent *atomic.Bool
-	automaticCancel context.CancelFunc // guarded by mu; only cancels speculative work
-	store           Store
-	classifier      Classifier
-	capturer        Capturer
-	mediaCapturer   MediaCapturer
-	json            wrapper.JSON
-	logger          *zap.Logger
+	// Automatic captures may queue per-source (e.g. multiple live-observed web
+	// works waiting on admission). Tracking intent by source key lets an explicit
+	// DownloadItem(A) promote A to a manual Keep even if B is also queued.
+	// automaticRunningKey/Intent/Cancel track only the single currently-executing
+	// automatic capture so playlist switches can cancel it.
+	automaticIntents       map[string]*atomic.Bool // guarded by mu
+	automaticRunningKey    string                  // guarded by mu
+	automaticRunningIntent *atomic.Bool            // guarded by mu
+	automaticCancel        context.CancelFunc      // guarded by mu; only cancels speculative work
+	store                  Store
+	classifier             Classifier
+	capturer               Capturer
+	mediaCapturer          MediaCapturer
+	json                   wrapper.JSON
+	logger                 *zap.Logger
 
 	captureWindowMs int
 	maxDiskBytes    int64 // <=0 means unlimited
@@ -1442,6 +1447,9 @@ func (s *service) reserveForClear(keys map[string]bool) (res clearReservation, b
 		s.downloadEpoch[key] = s.clearSeq
 	}
 	for _, j := range s.queue.removeItems(keys) {
+		if j.automatic != nil && s.automaticIntents[j.sourceKey] == j.automatic {
+			delete(s.automaticIntents, j.sourceKey)
+		}
 		if j.queuedNotified != nil {
 			res.queuedNotified = append(res.queuedNotified, j.queuedNotified)
 		}
@@ -2411,8 +2419,10 @@ func (s *service) enqueueCaptureWithObserved(item dp1playlist.PlaylistItem, epoc
 	key := SourceKey(item.Source)
 	s.mu.RLock()
 	st, tracked := s.state[key]
-	if !automatic && s.automaticKey == key && s.automaticIntent != nil && (st == StateQueued || st == StateDownloading) {
-		s.automaticIntent.Store(false)
+	if !automatic && (st == StateQueued || st == StateDownloading) {
+		if intent := s.automaticIntents[key]; intent != nil {
+			intent.Store(false)
+		}
 	}
 	queueFull := s.queue.len() >= s.maxQueueLen
 	cleared := s.downloadEpoch[key] != epoch
@@ -2450,8 +2460,10 @@ func (s *service) enqueueCaptureWithObserved(item dp1playlist.PlaylistItem, epoc
 		return enqueueClearWon, ErrServiceNotStarted
 	}
 	if st, ok := s.state[key]; ok && (st == StateQueued || st == StateDownloading) {
-		if !automatic && s.automaticKey == key && s.automaticIntent != nil {
-			s.automaticIntent.Store(false)
+		if !automatic {
+			if intent := s.automaticIntents[key]; intent != nil {
+				intent.Store(false)
+			}
 		}
 		s.mu.Unlock()
 		return enqueueAlreadyQueued, nil
@@ -2480,7 +2492,10 @@ func (s *service) enqueueCaptureWithObserved(item dp1playlist.PlaylistItem, epoc
 	if automatic {
 		intent = &atomic.Bool{}
 		intent.Store(true)
-		s.automaticKey, s.automaticIntent = key, intent
+		if s.automaticIntents == nil {
+			s.automaticIntents = make(map[string]*atomic.Bool)
+		}
+		s.automaticIntents[key] = intent
 	}
 	s.queue.push(captureJob{sourceKey: key, item: item, class: class, automatic: intent, previousState: previousState, previousSource: previousSource, previouslyTracked: previouslyTracked, observed: observed, queuedNotified: queuedNotified})
 	s.mu.Unlock()
@@ -2509,8 +2524,16 @@ func (s *service) enqueueCaptureWithObserved(item dp1playlist.PlaylistItem, epoc
 func (s *service) automaticPending() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	st := s.state[s.automaticKey]
-	return s.automaticIntent != nil && (st == StateQueued || st == StateDownloading)
+	for key, intent := range s.automaticIntents {
+		if intent == nil {
+			continue
+		}
+		st := s.state[key]
+		if st == StateQueued || st == StateDownloading {
+			return true
+		}
+	}
+	return false
 }
 
 // Caller holds s.mu. Failed optimizations preserve a preceding explicit
@@ -2558,9 +2581,16 @@ func (s *service) process(ctx context.Context, j captureJob) {
 		s.mu.Lock()
 		if j.automatic != nil && j.automatic.Load() {
 			s.restoreAutomaticTracking(j)
-			s.automaticIntent = nil
 		} else {
 			s.state[j.sourceKey] = StateFailed
+		}
+		if j.automatic != nil && s.automaticIntents[j.sourceKey] == j.automatic {
+			delete(s.automaticIntents, j.sourceKey)
+		}
+		if j.automatic != nil && s.automaticRunningIntent == j.automatic {
+			s.automaticRunningKey = ""
+			s.automaticRunningIntent = nil
+			s.automaticCancel = nil
 		}
 		s.mu.Unlock()
 		return
@@ -2665,8 +2695,14 @@ func (s *service) process(ctx context.Context, j captureJob) {
 		} else {
 			s.state[j.sourceKey] = terminal
 		}
-		s.automaticIntent = nil
-		s.automaticCancel = nil
+		if s.automaticIntents[j.sourceKey] == j.automatic {
+			delete(s.automaticIntents, j.sourceKey)
+		}
+		if s.automaticRunningIntent == j.automatic {
+			s.automaticRunningKey = ""
+			s.automaticRunningIntent = nil
+			s.automaticCancel = nil
+		}
 		s.mu.Unlock()
 	}
 	s.captureMu.Unlock()
@@ -2781,12 +2817,46 @@ func (s *service) recordLiveObservedOutcome(key string, complete bool) {
 	}
 }
 
+func observedMatchesRecord(observed []ObservedResource, resources []Resource) bool {
+	obsKeys := make(map[string]struct{}, len(observed))
+	for _, obs := range observed {
+		if obs.URL == "" || isIgnoredCaptureURL(obs.URL) {
+			continue
+		}
+		method := strings.ToUpper(strings.TrimSpace(obs.Method))
+		if method == "" {
+			method = "GET"
+		}
+		if method != "GET" && method != "HEAD" && method != "OPTIONS" {
+			continue
+		}
+		obsKeys[resourceKey(method, obs.URL)] = struct{}{}
+	}
+	if len(obsKeys) == 0 {
+		return true
+	}
+	recKeys := make(map[string]struct{}, len(resources))
+	for _, res := range resources {
+		recKeys[resourceKey(res.EffectiveMethod(), res.URL)] = struct{}{}
+	}
+	if len(obsKeys) != len(recKeys) {
+		return false
+	}
+	for k := range obsKeys {
+		if _, ok := recKeys[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // ObserveLiveSoftware queues a browser-free automatic offline capture for a
 // live online web artwork whose resources feral-display just observed. Returns
 // false only when the service is not started yet so the watcher retains the
 // occurrence until startup completes. Skips works that already have an explicit
-// Keep or a complete, replay-ready offline fallback, and retries partial or
-// unusable automatic captures with bounded backoff.
+// Keep, honors the session clear barrier, refreshes automatic fallbacks when
+// the observed resource set changes or ages past bounded revalidation, and
+// retries partial or unusable automatic captures with bounded backoff.
 func (s *service) ObserveLiveSoftware(source string, observed []ObservedResource) bool {
 	if !s.started.Load() {
 		return false
@@ -2797,12 +2867,29 @@ func (s *service) ObserveLiveSoftware(source string, observed []ObservedResource
 	if !strings.HasPrefix(source, "http://") && !strings.HasPrefix(source, "https://") {
 		return true
 	}
+	var barrier uint64
+	if s.automatic != nil {
+		s.automatic.mu.Lock()
+		barrier = s.automatic.clearBarrier
+		s.automatic.mu.Unlock()
+	}
+	if s.ClearedSinceBarrier("", barrier, source) {
+		return true
+	}
 	now := s.clock.Now()
 	key := SourceKey(source)
 	if rec, err := s.store.LoadItem(key); err == nil {
-		// Never overwrite an explicit Keep; skip only when an automatic copy is
-		// complete and browser-policy ready for offline replay.
-		if !rec.Automatic || (rec.Coverage.Complete && rec.freshForPlayback(now) && allResourcesBrowserPolicyReady(rec.Resources)) {
+		// Never overwrite an explicit Keep. For automatic fallbacks, skip only
+		// when complete, browser-policy ready, matching the currently observed
+		// dependency set, and within the bounded revalidation window.
+		if !rec.Automatic {
+			s.mu.Lock()
+			delete(s.liveRetry, key)
+			s.mu.Unlock()
+			return true
+		}
+		if rec.Coverage.Complete && rec.freshForPlayback(now) && allResourcesBrowserPolicyReady(rec.Resources) &&
+			observedMatchesRecord(observed, rec.Resources) && now.Sub(rec.CapturedAt) < liveObservedRefreshInterval {
 			s.mu.Lock()
 			delete(s.liveRetry, key)
 			s.mu.Unlock()
@@ -3720,7 +3807,8 @@ func (s *service) allKnownItemKeys() ([]string, error) {
 func (s *service) itemStatus(key, sourceHint string, withBytes, hideAutomatic bool) (ItemStatus, bool) {
 	s.mu.RLock()
 	trackedState, tracked := s.state[key]
-	speculative := s.automaticKey == key && s.automaticIntent != nil && s.automaticIntent.Load()
+	intent := s.automaticIntents[key]
+	speculative := intent != nil && intent.Load()
 	if speculative {
 		// Polling must obey the same quiet-until-success contract as pushes.
 		// Otherwise a later silent refusal strands a client's progress state.
