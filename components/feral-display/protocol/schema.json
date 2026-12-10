@@ -1598,6 +1598,9 @@
                   "maxLength": 4096,
                   "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
                 },
+                "incomplete": {
+                  "type": "boolean"
+                },
                 "resources": {
                   "type": "array",
                   "maxItems": 512,

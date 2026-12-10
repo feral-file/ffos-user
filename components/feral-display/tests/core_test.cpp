@@ -128,6 +128,18 @@ int main(int argc, char** argv) {
       check(p.revision() > rev_before_obs && p.snapshot()["liveObserved"]["occurrence"] == b &&
             p.snapshot()["liveObserved"]["resources"].size() == 1,
             "Live-observed network resources publish on snapshot for the active occurrence");
+      // Oversized live-observed payloads are capped and marked incomplete so
+      // hello/state frames never approach the 4 MiB watchdog limit.
+      ff::Json huge = ff::Json::array();
+      for (int i = 0; i < 64; ++i) {
+        huge.push_back({{"url","https://example.org/r/" + std::to_string(i)},{"method","GET"},{"status",200},
+                        {"headers",{{"X-Pad", std::string(8000, 'a')}}}});
+      }
+      p.live_observed(b, "https://example.org/b", std::move(huge));
+      check(p.snapshot()["liveObserved"]["incomplete"] == true &&
+            p.snapshot()["liveObserved"]["resources"].empty() &&
+            p.snapshot().dump().size() < 512 * 1024,
+            "Oversized live-observed payload stays bounded and marks incomplete");
       p.command("playback.mode", {{"loop", "none"}}); p.tick(124000, ff::wall_ms());
       check(p.desired()->id == b, "Repeat off holds final item");
       auto mature = playlist(); for (auto& item : mature["items"]) item["contentRating"] = "mature";

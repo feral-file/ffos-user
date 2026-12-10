@@ -343,6 +343,7 @@ type ObservedResource struct {
 type LiveObserved struct {
 	Occurrence string             `json:"occurrence"`
 	Source     string             `json:"source"`
+	Incomplete bool               `json:"incomplete,omitempty"`
 	Resources  []ObservedResource `json:"resources"`
 }
 

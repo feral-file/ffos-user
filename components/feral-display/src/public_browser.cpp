@@ -250,47 +250,64 @@ void PublicBrowser::check_sketch_startup() {
          }
        });
 }
-void PublicBrowser::record_observed_resource(const std::string& raw_url, const std::string& raw_method,
-                                             int status, const std::string& raw_redirect,
-                                             const std::string& mime, const Json& raw_headers) {
-  if (raw_url.empty() || raw_url.size() > 8192 || observed_resources_.size() >= 512) return;
-  auto strip_fragment = [](const std::string& u) {
-    auto hash = u.find('#');
-    return hash == std::string::npos ? u : u.substr(0, hash);
-  };
-  std::string url = strip_fragment(raw_url);
+bool PublicBrowser::is_eligible_observed_request(const std::string& raw_url,
+                                                 const std::string& raw_method) const {
+  if (raw_url.empty() || raw_url.size() > 8192) return false;
+  auto hash = raw_url.find('#');
+  std::string url = hash == std::string::npos ? raw_url : raw_url.substr(0, hash);
   if (!hinted_request_.empty() && url == hinted_request_) url = unhinted_request_;
-  if (!url.starts_with("http://") && !url.starts_with("https://")) return;
+  if (!url.starts_with("http://") && !url.starts_with("https://")) return false;
   auto uri = g_uri_parse(url.c_str(), G_URI_FLAGS_ENCODED, nullptr);
-  if (!uri) return;
+  if (!uri) return false;
   const char* host_c = g_uri_get_host(uri);
   std::string host = host_c ? host_c : "";
   g_uri_unref(uri);
   std::transform(host.begin(), host.end(), host.begin(), [](unsigned char c) { return g_ascii_tolower(c); });
   if (host.empty() || host == "localhost" || host.ends_with(".localhost") || host == "::1" ||
       host.starts_with("127.") || host == "ff-player.internal" || host.ends_with(".invalid"))
-    return;
+    return false;
   std::string method = raw_method.empty() ? "GET" : raw_method;
   std::transform(method.begin(), method.end(), method.begin(), [](unsigned char c) { return g_ascii_toupper(c); });
-  if (method != "GET" && method != "HEAD" && method != "OPTIONS") return;
-  if (status < 200 || status >= 400) return;
+  return method == "GET" || method == "HEAD" || method == "OPTIONS";
+}
+void PublicBrowser::record_observed_resource(const std::string& raw_url, const std::string& raw_method,
+                                             int status, const std::string& raw_redirect,
+                                             const std::string& mime, const Json& raw_headers) {
+  static constexpr size_t kMaxObservedPayloadBytes = 256 * 1024;
+  if (!is_eligible_observed_request(raw_url, raw_method)) return;
+  auto strip_fragment = [](const std::string& u) {
+    auto hash = u.find('#');
+    return hash == std::string::npos ? u : u.substr(0, hash);
+  };
+  std::string url = strip_fragment(raw_url);
+  if (!hinted_request_.empty() && url == hinted_request_) url = unhinted_request_;
+  std::string method = raw_method.empty() ? "GET" : raw_method;
+  std::transform(method.begin(), method.end(), method.begin(), [](unsigned char c) { return g_ascii_toupper(c); });
+  if (status < 200 || status >= 400) {
+    if (status >= 400) observed_incomplete_ = true;
+    return;
+  }
 
   std::string redirect_to;
   if (!raw_redirect.empty()) {
     redirect_to = strip_fragment(raw_redirect);
     if (!hinted_request_.empty() && redirect_to == hinted_request_) redirect_to = unhinted_request_;
-    if (redirect_to.size() > 8192) return;
+    if (redirect_to.size() > 8192) {
+      observed_incomplete_ = true;
+      return;
+    }
   }
 
   Json entry = {{"url", url}, {"method", method}, {"status", status}};
   if (!redirect_to.empty()) entry["redirectTo"] = redirect_to;
   if (!mime.empty() && mime.size() <= 256) entry["mimeType"] = mime;
-  // Carry bounded original response headers so redirects and CORS preflights
-  // preserve Access-Control-Allow-* / Location / security headers on replay.
-  // If headers overflow bounds or contain invalid characters, omit the field
-  // so controld refuses to mark the response browser-ready rather than
-  // replaying truncated policy headers.
-  if (raw_headers.is_object()) {
+  // Carry bounded original response headers ONLY for OPTIONS preflights and
+  // 3xx redirects (the two response types CaptureObserved does not refetch over
+  // HTTP). GET/HEAD 2xx responses are refetched directly, where captureBodyHeaders
+  // records the exact headers on disk without bloating player snapshots.
+  const bool needs_wire_headers =
+      method == "OPTIONS" || (status >= 300 && status < 400 && !redirect_to.empty());
+  if (needs_wire_headers && raw_headers.is_object()) {
     Json headers = Json::object();
     bool ok = true;
     size_t total_bytes = 0;
@@ -308,13 +325,31 @@ void PublicBrowser::record_observed_resource(const std::string& raw_url, const s
       }
       headers[name] = s;
     }
-    if (ok) entry["headers"] = std::move(headers);
+    if (ok) {
+      entry["headers"] = std::move(headers);
+    } else {
+      observed_incomplete_ = true;
+    }
   }
 
+  const size_t entry_bytes = entry.dump().size() + 2;
   const auto key = method + "\n" + url;
   if (auto it = observed_index_.find(key); it != observed_index_.end()) {
+    const size_t prev_bytes = observed_resources_[it->second].dump().size() + 2;
+    const size_t next_total = observed_payload_bytes_ - prev_bytes + entry_bytes;
+    if (next_total > kMaxObservedPayloadBytes) {
+      observed_incomplete_ = true;
+      return;
+    }
+    observed_payload_bytes_ = next_total;
     observed_resources_[it->second] = std::move(entry);
   } else {
+    if (observed_resources_.size() >= 512 ||
+        observed_payload_bytes_ + entry_bytes > kMaxObservedPayloadBytes) {
+      observed_incomplete_ = true;
+      return;
+    }
+    observed_payload_bytes_ += entry_bytes;
     observed_index_[key] = observed_resources_.size();
     observed_resources_.push_back(std::move(entry));
   }
@@ -456,15 +491,38 @@ void PublicBrowser::message(const Json& m) {
             "unverified.");
       }
       // An out-of-process frame is its own target and draws on the same GPU.
+      const auto& target_info = p.at("targetInfo");
       if (type == "iframe") {
         enable_interception(child);
         send("Page.enable", {}, child);
-        if (!offline_ && !capture_ && !bundled_ && !decoration_) send("Network.enable", {}, child);
         enable_webgl(child);
         send("Target.setAutoAttach",
              {{"autoAttach", true}, {"waitForDebuggerOnStart", true}, {"flatten", true}}, child);
+        if (!offline_ && !capture_ && !bundled_ && !decoration_) {
+          send("Network.enable", {}, child, [this, child](const Json&) {
+            send("Runtime.runIfWaitingForDebugger", {}, child);
+          });
+        } else {
+          send("Runtime.runIfWaitingForDebugger", {}, child);
+        }
+      } else if (!offline_ && !capture_ && !bundled_ && !decoration_ &&
+                 (type == "worker" || type == "dedicated_worker" || type == "shared_worker")) {
+        // Dedicated workers load their entry script before attaching and issue
+        // runtime fetches on their own target session; record the worker script
+        // URL and enable Network before resuming so worker dependencies are
+        // captured for offline replay (feral-file#3635).
+        const auto worker_url = target_info.value("url", "");
+        if (!worker_url.empty()) {
+          record_observed_resource(worker_url, "GET", 200, "", "application/javascript", Json::object());
+        }
+        send("Target.setAutoAttach",
+             {{"autoAttach", true}, {"waitForDebuggerOnStart", true}, {"flatten", true}}, child);
+        send("Network.enable", {}, child, [this, child](const Json&) {
+          send("Runtime.runIfWaitingForDebugger", {}, child);
+        });
+      } else {
+        send("Runtime.runIfWaitingForDebugger", {}, child);
       }
-      send("Runtime.runIfWaitingForDebugger", {}, child);
     }
   } else if (routed_document_ && session == session_ && method == "Runtime.executionContextCreated") {
     const auto& context = p.at("context");
@@ -563,12 +621,29 @@ void PublicBrowser::message(const Json& m) {
                                    redir.value("headers", Json::object()));
         }
       }
-      if (observed_in_flight_.size() < 2048) observed_in_flight_[key] = {req_url, req_method};
+      if (is_eligible_observed_request(req_url, req_method)) {
+        if (observed_in_flight_.size() < 2048) {
+          observed_in_flight_[key] = {req_url, req_method};
+          last_observed_at_ = std::chrono::steady_clock::now();
+        } else {
+          observed_incomplete_ = true;
+        }
+      }
     }
     if (session == session_ && p.value("type", "") == "Document" && p.value("frameId", "") == main_frame_) {
       main_document_request_ = req_id;
       if (p.contains("redirectResponse") && p.at("redirectResponse").value("url", "") == navigation_url_)
         navigation_url_ = req_url.empty() ? navigation_url_ : req_url;
+    }
+  } else if (method == "Network.loadingFailed") {
+    if (!offline_ && !capture_ && !bundled_ && !decoration_ && !live_observed_emitted_) {
+      const auto req_id = p.value("requestId", "");
+      const auto key = session + "\n" + req_id;
+      if (auto it = observed_in_flight_.find(key); it != observed_in_flight_.end()) {
+        observed_in_flight_.erase(it);
+        if (!p.value("canceled", false)) observed_incomplete_ = true;
+        last_observed_at_ = std::chrono::steady_clock::now();
+      }
     }
   } else if (method == "Network.responseReceived") {
     const auto& response = p.value("response", Json::object());
@@ -745,13 +820,17 @@ void PublicBrowser::poll() {
     }
     const auto probe = health_.poll(std::chrono::steady_clock::now(), loaded_);
     if (!offline_ && !capture_ && !bundled_ && !decoration_ && loaded_ && !live_observed_emitted_ &&
-        !observed_resources_.empty()) {
+        (!observed_resources_.empty() || observed_incomplete_)) {
       const auto now = std::chrono::steady_clock::now();
       const auto quiet = last_observed_at_ > loaded_at_ ? now - last_observed_at_ : now - loaded_at_;
-      if (quiet >= std::chrono::seconds(3) || now - loaded_at_ >= std::chrono::seconds(15)) {
+      const bool quiet_ready = observed_in_flight_.empty() && quiet >= std::chrono::seconds(3);
+      const bool deadline_reached = now - loaded_at_ >= std::chrono::seconds(15);
+      if (quiet_ready || deadline_reached) {
+        if (!observed_in_flight_.empty()) observed_incomplete_ = true;
         live_observed_emitted_ = true;
         observed_in_flight_.clear();
-        playback_.live_observed(id, occurrence_.item.at("source").get<std::string>(), observed_resources_);
+        playback_.live_observed(id, occurrence_.item.at("source").get<std::string>(),
+                                observed_resources_, observed_incomplete_);
       }
     }
     require(probe != CefHealthProbe::Action::write_timeout, "browser_backpressure",

@@ -28,7 +28,14 @@ func watchLiveObservedSoftware(
 		started := time.Now()
 		err := player.Watch(ctx, func(delivery playerlink.SnapshotDelivery) {
 			lo := delivery.Snapshot.LiveObserved
-			if lo == nil || lo.Occurrence == "" || lo.Occurrence == lastOccurrence || lo.Source == "" || len(lo.Resources) == 0 {
+			if lo == nil || lo.Occurrence == "" || lo.Occurrence == lastOccurrence || lo.Source == "" {
+				return
+			}
+			// Never promote an incomplete live observation (pending request at
+			// hard deadline, failed dependency, or payload cap overflow) into a
+			// complete offline fallback.
+			if lo.Incomplete || len(lo.Resources) == 0 {
+				lastOccurrence = lo.Occurrence
 				return
 			}
 			resources := make([]offlinecache.ObservedResource, len(lo.Resources))
