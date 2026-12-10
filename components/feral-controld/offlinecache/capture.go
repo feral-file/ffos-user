@@ -116,6 +116,13 @@ type Capturer interface {
 	Close() error
 }
 
+// ObservedCapturer fetches and stores a software artwork's resources from an
+// already-observed URL list reported by feral-display's live playback, without
+// launching a second headless browser (feral-file#3635).
+type ObservedCapturer interface {
+	CaptureObserved(ctx context.Context, item dp1playlist.PlaylistItem, observed []ObservedResource) (*ItemRecord, error)
+}
+
 type capturer struct {
 	downloader Downloader
 	dialer     wrapper.WebSocketDialer
@@ -460,7 +467,73 @@ func (c *capturer) Capture(ctx context.Context, item dp1playlist.PlaylistItem, c
 	return rec, nil
 }
 
+// CaptureObserved fetches and stores an already-observed list of HTTP resources
+// reported by feral-display during live playback, with no headless browser.
+// Every URL still passes through the guarded fetchClient, disk budget, and
+// BrowserPolicyVersion 2 header capture.
+func (c *capturer) CaptureObserved(ctx context.Context, item dp1playlist.PlaylistItem, observed []ObservedResource) (*ItemRecord, error) {
+	if item.Source == "" {
+		return nil, fmt.Errorf("offline cache: item must have a source")
+	}
+	if len(observed) == 0 {
+		return nil, fmt.Errorf("offline cache: observed resource list is empty")
+	}
+	tracker := newCaptureTracker()
+	for _, obs := range observed {
+		if obs.URL == "" || isIgnoredCaptureURL(obs.URL) {
+			continue
+		}
+		method := strings.ToUpper(strings.TrimSpace(obs.Method))
+		if method == "" {
+			method = go_http.MethodGet
+		}
+		if method != go_http.MethodGet && method != go_http.MethodHead && method != go_http.MethodOptions {
+			continue
+		}
+		res := Resource{
+			BrowserPolicyVersion: 2,
+			URL:                  obs.URL,
+			Status:               obs.Status,
+			RedirectTo:           obs.RedirectTo,
+			SniffedContentType:   obs.MimeType,
+		}
+		if method != go_http.MethodGet {
+			res.Method = method
+		}
+		if obs.RedirectTo != "" {
+			res.HeaderFields = []HeaderField{{Name: "Location", Value: obs.RedirectTo}}
+		}
+		tracker.addObserved(res)
+	}
+	if len(tracker.order) == 0 {
+		return nil, fmt.Errorf("offline cache: no cacheable observed resources for %s", item.Source)
+	}
+	budget := c.newDiskBudget()
+	phaseCtx, phaseCancel := context.WithTimeout(ctx, captureFinalizeWindowDefault)
+	defer phaseCancel()
+	resources, coverage := c.resolveResources(ctx, phaseCtx, tracker, budget)
+	if len(resources) == 0 {
+		return nil, fmt.Errorf("offline cache: no resources resolved for %s", item.Source)
+	}
+	rec := &ItemRecord{
+		Automatic:       isAutomaticCapture(ctx),
+		OfflineFallback: isAutomaticCapture(ctx),
+		Item:            item,
+		Entry:           item.Source,
+		Resources:       resources,
+		Coverage:        coverage,
+		CapturedAt:      c.clock.Now().UTC(),
+	}
+	if err := c.store.SaveItem(rec); err != nil {
+		return nil, fmt.Errorf("offline cache: save observed item %s: %w", item.Source, err)
+	}
+	return rec, nil
+}
+
 func (c *capturer) Close() error {
+	if c.downloader == nil {
+		return nil
+	}
 	return c.downloader.Close()
 }
 
@@ -1033,6 +1106,27 @@ func newCaptureTracker() *captureTracker {
 		failures:      make(map[string]string),
 		pending:       make(map[string]struct{}),
 	}
+}
+
+// addObserved seeds the tracker directly from a live-observed resource entry
+// without requiring a CDP requestId lifecycle. Respects the same resource/URL
+// bounds as CDP capture.
+func (t *captureTracker) addObserved(res Resource) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(res.URL) > MaxCaptureResourceURLBytes || len(res.RedirectTo) > MaxCaptureResourceURLBytes {
+		t.overflow++
+		return
+	}
+	key := resourceKey(res.EffectiveMethod(), res.URL)
+	if _, exists := t.resources[key]; !exists {
+		if len(t.order) >= MaxCaptureResources {
+			t.overflow++
+			return
+		}
+		t.order = append(t.order, key)
+	}
+	t.resources[key] = res
 }
 
 // isIgnoredCaptureURL excludes page-internal URL schemes that are always

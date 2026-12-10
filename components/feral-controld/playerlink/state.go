@@ -35,6 +35,10 @@ type PlaylistRef struct {
 }
 
 type Snapshot struct {
+	// LiveObserved carries the network URLs a live online web artwork fetched,
+	// published once after load settles so controld can cache it offline without
+	// launching a second headless browser (feral-file#3635).
+	LiveObserved      *LiveObserved   `json:"liveObserved,omitempty"`
 	WaitingSource     *WaitingSource  `json:"waitingSource,omitempty"`
 	PresentedOwnsCast *bool           `json:"presentedOwnsCast,omitempty"`
 	Notice            *RuntimeNotice  `json:"notice,omitempty"`
@@ -327,6 +331,20 @@ func (s Snapshot) Preconditions() *Preconditions {
 
 // PresentationURL reports device UI state, never an artist URL or credential.
 // The step=qr hint preserves older phones' claim-QR visibility inference.
+type ObservedResource struct {
+	URL        string `json:"url"`
+	Method     string `json:"method"`
+	Status     int    `json:"status"`
+	RedirectTo string `json:"redirectTo,omitempty"`
+	MimeType   string `json:"mimeType,omitempty"`
+}
+
+type LiveObserved struct {
+	Occurrence string             `json:"occurrence"`
+	Source     string             `json:"source"`
+	Resources  []ObservedResource `json:"resources"`
+}
+
 func (c *Client) PresentationURL(ctx context.Context) (string, error) {
 	s, err := c.Snapshot(ctx)
 	if err != nil {

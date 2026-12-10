@@ -360,8 +360,9 @@ func defaultHeadlessLimits() HeadlessLimits {
 type Runtime struct {
 	// ObservePlayback must be wired before Start. It only retains a bounded
 	// snapshot; the service worker performs all background work.
-	ObservePlayback func([]dp1playlist.PlaylistItem, int, bool)
-	SetCacheChanged func(func())
+	ObservePlayback     func([]dp1playlist.PlaylistItem, int, bool)
+	ObserveLiveSoftware func(string, []ObservedResource)
+	SetCacheChanged     func(func())
 	Service         Service
 	KioskReplay     KioskReplay
 	// Store is the cache's store, for the onchfs materializer (the second
@@ -543,12 +544,14 @@ func Bootstrap(
 	worker := svc.(*service)
 	worker.storage = storage
 	var observePlayback func([]dp1playlist.PlaylistItem, int, bool)
+	var observeLiveSoftware func(string, []ObservedResource)
 	if opts.AutomaticPlayback {
 		worker.automatic = &playbackCache{s: worker}
 		observePlayback = worker.automatic.observe
+		observeLiveSoftware = worker.ObserveLiveSoftware
 	}
 	return Runtime{
-		ObservePlayback: observePlayback, SetCacheChanged: func(fn func()) { worker.onCacheChanged = fn },
+		ObservePlayback: observePlayback, ObserveLiveSoftware: observeLiveSoftware, SetCacheChanged: func(fn func()) { worker.onCacheChanged = fn },
 		Service: svc, KioskReplay: core.KioskReplay, ScopeLost: core.ScopeLost, Store: store,
 		StaticServer: core.StaticServer, Notifier: notifier, SysMetricsSink: sysMetricsSink,
 		NewMediaHealthRenderer: func(routing MediaHealthRouting) mediahealth.Renderer {

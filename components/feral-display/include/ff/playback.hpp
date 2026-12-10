@@ -127,6 +127,10 @@ class Playback {
     if (selected_ && selected_->id == occurrence) { engine_status_ = info; ++revision_; }
   }
   void media_status(const std::string& occurrence, const Json& status);
+  // Live-observed network resources from an online web artwork load, reported
+  // once after the work settles so controld can cache it offline without
+  // spawning a second headless browser.
+  void live_observed(const std::string& occurrence, const std::string& source, Json resources);
   void release_input();
   void defer_input_release(bool defer);
  private:
@@ -170,6 +174,7 @@ class Playback {
   InputRelease input_release_ = InputRelease::immediate;
   std::function<void(const std::string&, double)> seek_;
   Json media_status_ = nullptr;
+  Json live_observed_ = nullptr;
   Json engine_status_ = nullptr, packaged_engine_ = nullptr;
   Json runtime_notice_ = nullptr;
   Json presentation_failure_ = nullptr;

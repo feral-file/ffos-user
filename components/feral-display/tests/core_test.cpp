@@ -123,6 +123,11 @@ int main(int argc, char** argv) {
       p.command("overlay.set", {{"owner","setup"},{"state","hidden"}});
       p.committed(a); check(p.desired()->stage == "loading", "Stale callback ignored");
       p.committed(b); p.presented(b);
+      const auto rev_before_obs = p.revision();
+      p.live_observed(b, "https://example.org/b", ff::Json::array({{{"url","https://example.org/b"},{"method","GET"},{"status",200}}}));
+      check(p.revision() > rev_before_obs && p.snapshot()["liveObserved"]["occurrence"] == b &&
+            p.snapshot()["liveObserved"]["resources"].size() == 1,
+            "Live-observed network resources publish on snapshot for the active occurrence");
       p.command("playback.mode", {{"loop", "none"}}); p.tick(124000, ff::wall_ms());
       check(p.desired()->id == b, "Repeat off holds final item");
       auto mature = playlist(); for (auto& item : mature["items"]) item["contentRating"] = "mature";

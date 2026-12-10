@@ -250,6 +250,51 @@ void PublicBrowser::check_sketch_startup() {
          }
        });
 }
+void PublicBrowser::record_observed_resource(const std::string& raw_url, const std::string& raw_method,
+                                             int status, const std::string& raw_redirect,
+                                             const std::string& mime) {
+  if (raw_url.empty() || raw_url.size() > 8192 || observed_resources_.size() >= 512) return;
+  auto strip_fragment = [](const std::string& u) {
+    auto hash = u.find('#');
+    return hash == std::string::npos ? u : u.substr(0, hash);
+  };
+  std::string url = strip_fragment(raw_url);
+  if (!hinted_request_.empty() && url == hinted_request_) url = unhinted_request_;
+  if (!url.starts_with("http://") && !url.starts_with("https://")) return;
+  auto uri = g_uri_parse(url.c_str(), G_URI_FLAGS_ENCODED, nullptr);
+  if (!uri) return;
+  const char* host_c = g_uri_get_host(uri);
+  std::string host = host_c ? host_c : "";
+  g_uri_unref(uri);
+  std::transform(host.begin(), host.end(), host.begin(), [](unsigned char c) { return g_ascii_tolower(c); });
+  if (host.empty() || host == "localhost" || host.ends_with(".localhost") || host == "::1" ||
+      host.starts_with("127.") || host == "ff-player.internal" || host.ends_with(".invalid"))
+    return;
+  std::string method = raw_method.empty() ? "GET" : raw_method;
+  std::transform(method.begin(), method.end(), method.begin(), [](unsigned char c) { return g_ascii_toupper(c); });
+  if (method != "GET" && method != "HEAD" && method != "OPTIONS") return;
+  if (status < 200 || status >= 400) return;
+
+  std::string redirect_to;
+  if (!raw_redirect.empty()) {
+    redirect_to = strip_fragment(raw_redirect);
+    if (!hinted_request_.empty() && redirect_to == hinted_request_) redirect_to = unhinted_request_;
+    if (redirect_to.size() > 8192) return;
+  }
+
+  Json entry = {{"url", url}, {"method", method}, {"status", status}};
+  if (!redirect_to.empty()) entry["redirectTo"] = redirect_to;
+  if (!mime.empty() && mime.size() <= 256) entry["mimeType"] = mime;
+
+  const auto key = method + "\n" + url;
+  if (auto it = observed_index_.find(key); it != observed_index_.end()) {
+    observed_resources_[it->second] = std::move(entry);
+  } else {
+    observed_index_[key] = observed_resources_.size();
+    observed_resources_.push_back(std::move(entry));
+  }
+  last_observed_at_ = std::chrono::steady_clock::now();
+}
 void PublicBrowser::continue_live(const std::string& request, const std::string& session, const Json& network) {
   auto url = network.at("url").get<std::string>();
   auto route = artwork_route(playback_.artwork_sources(), occurrence_.item, url, true);
@@ -389,6 +434,7 @@ void PublicBrowser::message(const Json& m) {
       if (type == "iframe") {
         enable_interception(child);
         send("Page.enable", {}, child);
+        if (!offline_ && !capture_ && !bundled_ && !decoration_) send("Network.enable", {}, child);
         enable_webgl(child);
         send("Target.setAutoAttach",
              {{"autoAttach", true}, {"waitForDebuggerOnStart", true}, {"flatten", true}}, child);
@@ -459,6 +505,7 @@ void PublicBrowser::message(const Json& m) {
     Json query = {{"source", occurrence_.item.at("source")},
                   {"url", url == hinted_request_ ? unhinted_request_ : url},
                   {"method", network.value("method", "GET")},
+                  {"online", !offline_},
                   {"headers", network.value("headers", Json::object())}};
     if (mixed_cache_ && !offline_ && !local_chain)
       mixed_requests_[session + "\n" + request] = query;
@@ -474,14 +521,44 @@ void PublicBrowser::message(const Json& m) {
     // Playback bounds the wait (60 s without bytes, 5 minutes in all).
     playback_.progress(id);
     if (!loaded_) started_ = std::chrono::steady_clock::now();
-  } else if (method == "Network.requestWillBeSent" && session == session_ &&
-             p.value("type", "") == "Document" && p.value("frameId", "") == main_frame_) {
-    main_document_request_ = p.at("requestId").get<std::string>();
-    if (p.contains("redirectResponse") && p.at("redirectResponse").value("url", "") == navigation_url_)
-      navigation_url_ = p.at("request").value("url", navigation_url_);
-  } else if (method == "Network.responseReceived" && session == session_ &&
-             p.value("frameId", "") == main_frame_) {
-    const auto& response = p.at("response");
+  } else if (method == "Network.requestWillBeSent") {
+    const auto req_id = p.value("requestId", "");
+    const auto& req_obj = p.value("request", Json::object());
+    const auto req_url = req_obj.value("url", "");
+    const auto req_method = req_obj.value("method", "GET");
+    if (!offline_ && !capture_ && !bundled_ && !decoration_ && !live_observed_emitted_ && !req_id.empty()) {
+      const auto key = session + "\n" + req_id;
+      if (p.contains("redirectResponse")) {
+        const auto& redir = p.at("redirectResponse");
+        const auto prev_url = redir.value("url", "");
+        const auto prev_status = redir.value("status", 0);
+        const auto prev_method = observed_in_flight_.contains(key) ? observed_in_flight_[key].method : req_method;
+        if (!prev_url.empty() && prev_status >= 300 && prev_status < 400 && !req_url.empty()) {
+          record_observed_resource(prev_url, prev_method, prev_status, req_url, "");
+        }
+      }
+      if (observed_in_flight_.size() < 2048) observed_in_flight_[key] = {req_url, req_method};
+    }
+    if (session == session_ && p.value("type", "") == "Document" && p.value("frameId", "") == main_frame_) {
+      main_document_request_ = req_id;
+      if (p.contains("redirectResponse") && p.at("redirectResponse").value("url", "") == navigation_url_)
+        navigation_url_ = req_url.empty() ? navigation_url_ : req_url;
+    }
+  } else if (method == "Network.responseReceived") {
+    const auto& response = p.value("response", Json::object());
+    if (!offline_ && !capture_ && !bundled_ && !decoration_ && !live_observed_emitted_) {
+      const auto req_id = p.value("requestId", "");
+      const auto key = session + "\n" + req_id;
+      std::string obs_url = response.value("url", "");
+      std::string obs_method = "GET";
+      if (auto it = observed_in_flight_.find(key); it != observed_in_flight_.end()) {
+        if (obs_url.empty()) obs_url = it->second.url;
+        obs_method = it->second.method;
+        observed_in_flight_.erase(it);
+      }
+      record_observed_resource(obs_url, obs_method, response.value("status", 0), "", response.value("mimeType", ""));
+    }
+    if (session != session_ || p.value("frameId", "") != main_frame_) return;
     const auto type = p.value("type", "");
     const bool main_document = type == "Document" && !main_document_request_.empty() &&
                                p.value("requestId", "") == main_document_request_;
@@ -640,6 +717,16 @@ void PublicBrowser::poll() {
       message(value);
     }
     const auto probe = health_.poll(std::chrono::steady_clock::now(), loaded_);
+    if (!offline_ && !capture_ && !bundled_ && !decoration_ && loaded_ && !live_observed_emitted_ &&
+        !observed_resources_.empty()) {
+      const auto now = std::chrono::steady_clock::now();
+      const auto quiet = last_observed_at_ > loaded_at_ ? now - last_observed_at_ : now - loaded_at_;
+      if (quiet >= std::chrono::seconds(3) || now - loaded_at_ >= std::chrono::seconds(15)) {
+        live_observed_emitted_ = true;
+        observed_in_flight_.clear();
+        playback_.live_observed(id, occurrence_.item.at("source").get<std::string>(), observed_resources_);
+      }
+    }
     require(probe != CefHealthProbe::Action::write_timeout, "browser_backpressure",
             "Could not write the artwork layout health probe while polling the DevTools pipe");
     require(probe != CefHealthProbe::Action::reply_timeout, "renderer_unresponsive",

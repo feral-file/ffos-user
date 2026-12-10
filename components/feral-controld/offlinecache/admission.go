@@ -58,8 +58,12 @@ const (
 	// also keeps captures out of the thermal envelope a heavy kiosk
 	// artwork needs for itself. Raising the quota/cpuset without
 	// re-examining this berth is the amendment hazard to watch.
-	softwareThermalHeadroomC          = 18.0
-	DefaultSoftwareBlockCPUTempC      = WatchdogCriticalCPUTempC - softwareThermalHeadroomC // 75°C
+	// Calibrated above the measured 77.8–79.2°C steady-state WebGL playback
+	// temperature on FF1 hardware (docs/offline-artwork-capture.md §2.1) while
+	// remaining 8°C below feral-watchdog's 93°C CPU hold and alongside DIMM
+	// thermal protection.
+	softwareThermalHeadroomC          = 8.0
+	DefaultSoftwareBlockCPUTempC      = WatchdogCriticalCPUTempC - softwareThermalHeadroomC // 85°C
 	DefaultSoftwareBlockMemoryPercent = 80.0
 
 	// DefaultMemorySafetyCeilingPercent is the line a software capture's

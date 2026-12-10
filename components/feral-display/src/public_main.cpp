@@ -176,6 +176,7 @@ extern "C" int ff_host(int argc, char** argv) {
                                {{"source", occurrence.item.at("source")},
                                 {"url", occurrence.item.at("source")},
                                 {"method", "GET"},
+                                {"online", playback.online()},
                                 {"capsuleId", capsule_id},
                                 {"mimeType", occurrence.item.value("mimeType", "")},
                                 {"headers", ff::Json::object()}},

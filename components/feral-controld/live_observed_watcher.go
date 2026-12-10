@@ -1,0 +1,65 @@
+package main
+
+import (
+	"context"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/feral-file/ffos-user/components/feral-controld/offlinecache"
+	"github.com/feral-file/ffos-user/components/feral-controld/playerlink"
+)
+
+// watchLiveObservedSoftware observes feral-display snapshots and forwards each
+// online web artwork's settled resource list to offlinecache once per
+// occurrence (feral-file#3635).
+func watchLiveObservedSoftware(
+	ctx context.Context,
+	player *playerlink.Client,
+	observe func(string, []offlinecache.ObservedResource),
+	logger *zap.Logger,
+) {
+	if player == nil || observe == nil {
+		return
+	}
+	delay := time.Second
+	var lastOccurrence string
+	for ctx.Err() == nil {
+		started := time.Now()
+		err := player.Watch(ctx, func(delivery playerlink.SnapshotDelivery) {
+			lo := delivery.Snapshot.LiveObserved
+			if lo == nil || lo.Occurrence == "" || lo.Occurrence == lastOccurrence || lo.Source == "" || len(lo.Resources) == 0 {
+				return
+			}
+			lastOccurrence = lo.Occurrence
+			resources := make([]offlinecache.ObservedResource, len(lo.Resources))
+			for i, r := range lo.Resources {
+				resources[i] = offlinecache.ObservedResource{
+					URL:        r.URL,
+					Method:     r.Method,
+					Status:     r.Status,
+					RedirectTo: r.RedirectTo,
+					MimeType:   r.MimeType,
+				}
+			}
+			observe(lo.Source, resources)
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		if logger != nil {
+			logger.Info("Live-observed software watcher disconnected", zap.Error(err))
+		}
+		if time.Since(started) >= time.Minute {
+			delay = time.Second
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		delay = min(delay*2, 30*time.Second)
+	}
+}

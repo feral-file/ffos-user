@@ -36,6 +36,11 @@ func (r *ItemRecord) freshForPlayback(now time.Time) bool {
 	if len(r.Resources) == 0 {
 		return false
 	}
+	// Live-observed software offline fallbacks stay live when online and replay
+	// from disk when offline regardless of HTTP Cache-Control lifetimes.
+	if r.OfflineFallback {
+		return true
+	}
 	for _, resource := range r.Resources {
 		if resource.FreshUntil.IsZero() || !resource.freshAt(now) {
 			return false

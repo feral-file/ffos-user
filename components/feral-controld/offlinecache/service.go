@@ -17,6 +17,7 @@ import (
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 	"go.uber.org/zap"
 
+	"github.com/feral-file/ffos-user/components/feral-controld/contentpath"
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
 	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
 )
@@ -680,6 +681,10 @@ type captureJob struct {
 	//
 	// nil is tolerated (tests that push jobs directly): the barrier is
 	// simply skipped.
+	// observed, when non-empty, supplies the URLs feral-display already saw the
+	// live artwork fetch; captureForClass feeds them directly to CaptureObserved
+	// (plain streamed HTTP GETs, no headless browser).
+	observed       []ObservedResource
 	queuedNotified chan struct{}
 }
 
@@ -2384,6 +2389,10 @@ func (s *service) enqueue(item dp1playlist.PlaylistItem, epoch uint64, class Med
 }
 
 func (s *service) enqueueCapture(item dp1playlist.PlaylistItem, epoch uint64, class MediaClass, automatic bool) (enqueueOutcome, error) {
+	return s.enqueueCaptureWithObserved(item, epoch, class, automatic, nil)
+}
+
+func (s *service) enqueueCaptureWithObserved(item dp1playlist.PlaylistItem, epoch uint64, class MediaClass, automatic bool, observed []ObservedResource) (enqueueOutcome, error) {
 	if !s.started.Load() {
 		return enqueueClearWon, ErrServiceNotStarted
 	}
@@ -2461,7 +2470,7 @@ func (s *service) enqueueCapture(item dp1playlist.PlaylistItem, epoch uint64, cl
 		intent.Store(true)
 		s.automaticKey, s.automaticIntent = key, intent
 	}
-	s.queue.push(captureJob{sourceKey: key, item: item, class: class, automatic: intent, previousState: previousState, previousSource: previousSource, previouslyTracked: previouslyTracked, queuedNotified: queuedNotified})
+	s.queue.push(captureJob{sourceKey: key, item: item, class: class, automatic: intent, previousState: previousState, previousSource: previousSource, previouslyTracked: previouslyTracked, observed: observed, queuedNotified: queuedNotified})
 	s.mu.Unlock()
 
 	// Notified only AFTER the commit above, never before it. An earlier
@@ -2619,6 +2628,7 @@ func (s *service) process(ctx context.Context, j captureJob) {
 	}
 	if err == nil && j.automatic != nil && !j.automatic.Load() && rec.Automatic {
 		rec.Automatic = false
+		rec.OfflineFallback = false
 		for i := range rec.Resources {
 			rec.Resources[i].FreshUntil = time.Time{}
 		}
@@ -2649,7 +2659,9 @@ func (s *service) process(ctx context.Context, j captureJob) {
 	}
 	s.captureMu.Unlock()
 	if automatic {
-		s.automatic.completed(j.item.Source, err)
+		if s.automatic != nil {
+			s.automatic.completed(j.item.Source, err)
+		}
 		if err != nil {
 			// Speculative failures never become controller download failures.
 			return
@@ -2709,10 +2721,42 @@ func (s *service) captureForClass(ctx context.Context, j captureJob) (*ItemRecor
 		return nil, fmt.Errorf("offline cache: %s source must never be queued: %s",
 			j.class, truncateSourceForLog(j.item.Source))
 	}
+	if len(j.observed) > 0 {
+		obs, ok := s.capturer.(ObservedCapturer)
+		if !ok {
+			return nil, fmt.Errorf("offline cache: capturer does not support live-observed capture")
+		}
+		return obs.CaptureObserved(ctx, j.item, j.observed)
+	}
 	if j.class == ClassSoftware {
 		return s.capturer.Capture(ctx, j.item, s.captureWindowMs)
 	}
 	return s.mediaCapturer.Capture(ctx, j.item)
+}
+
+// ObserveLiveSoftware queues a browser-free automatic offline capture for a
+// live online web artwork whose resources feral-display just observed. Skips
+// works that already have an explicit Keep or a fresh offline copy, and uses
+// ClassMedia admission because only plain HTTP GETs run (no headless browser).
+func (s *service) ObserveLiveSoftware(source string, observed []ObservedResource) {
+	if !s.started.Load() || source == "" || len(observed) == 0 || contentpath.IsDeviceLocalSource(source) {
+		return
+	}
+	if !strings.HasPrefix(source, "http://") && !strings.HasPrefix(source, "https://") {
+		return
+	}
+	key := SourceKey(source)
+	if rec, err := s.store.LoadItem(key); err == nil {
+		// Never overwrite an explicit Keep; skip if an offline-ready copy exists.
+		if !rec.Automatic || rec.freshForPlayback(s.clock.Now()) {
+			return
+		}
+	}
+	epoch := s.currentEpoch(key)
+	_, err := s.enqueueCaptureWithObserved(dp1playlist.PlaylistItem{Source: source}, epoch, ClassMedia, true, observed)
+	if err != nil {
+		s.logger.Debug("offline cache: live-observed software capture skipped", zap.String("source", truncateSourceForLog(source)), zap.Error(err))
+	}
 }
 
 // enforceDiskLimit evicts oldest-first (via evictDownTo, preferring
