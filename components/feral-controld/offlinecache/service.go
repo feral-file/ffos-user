@@ -2867,9 +2867,25 @@ func (s *service) ObserveLiveSoftware(source string, observed []ObservedResource
 	if !strings.HasPrefix(source, "http://") && !strings.HasPrefix(source, "https://") {
 		return true
 	}
+	key := SourceKey(source)
+	// Sample the per-source clear epoch BEFORE checking the barrier or loading
+	// from disk so a clear landing concurrently with the store lookup still
+	// causes enqueueCaptureWithObserved to reject admission (enqueueClearWon).
+	epoch := s.currentEpoch(key)
 	var barrier uint64
 	if s.automatic != nil {
 		s.automatic.mu.Lock()
+		if !s.automatic.ready {
+			// Playlist status has not arrived yet (e.g. controld restarted while
+			// feral-display already held a settled work). Retain the observation
+			// so playbackCache.prepare dispatches it as soon as the active
+			// playlist arrives, instead of letting automaticCaptureContext cancel
+			// it against an empty source list.
+			s.automatic.pendingLiveSource = source
+			s.automatic.pendingLiveObserved = append([]ObservedResource(nil), observed...)
+			s.automatic.mu.Unlock()
+			return true
+		}
 		barrier = s.automatic.clearBarrier
 		s.automatic.mu.Unlock()
 	}
@@ -2877,7 +2893,6 @@ func (s *service) ObserveLiveSoftware(source string, observed []ObservedResource
 		return true
 	}
 	now := s.clock.Now()
-	key := SourceKey(source)
 	if rec, err := s.store.LoadItem(key); err == nil {
 		// Never overwrite an explicit Keep. For automatic fallbacks, skip only
 		// when complete, browser-policy ready, matching the currently observed
@@ -2902,7 +2917,6 @@ func (s *service) ObserveLiveSoftware(source string, observed []ObservedResource
 		return true
 	}
 	s.mu.Unlock()
-	epoch := s.currentEpoch(key)
 	_, err := s.enqueueCaptureWithObserved(dp1playlist.PlaylistItem{Source: source}, epoch, ClassMedia, true, observed)
 	if err != nil {
 		s.logger.Debug("offline cache: live-observed software capture skipped", zap.String("source", truncateSourceForLog(source)), zap.Error(err))

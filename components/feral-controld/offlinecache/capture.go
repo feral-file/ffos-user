@@ -551,6 +551,15 @@ func (c *capturer) CaptureObserved(ctx context.Context, item dp1playlist.Playlis
 		Coverage:        coverage,
 		CapturedAt:      c.clock.Now().UTC(),
 	}
+	// Preserve an existing complete, replay-ready offline fallback when an
+	// automatic refresh fails or comes back incomplete: never clobber working
+	// offline coverage with a partial replacement.
+	if rec.OfflineFallback && (!rec.Coverage.Complete || !allResourcesBrowserPolicyReady(rec.Resources)) {
+		if prev, loadErr := c.store.LoadItem(SourceKey(item.Source)); loadErr == nil &&
+			prev.Coverage.Complete && allResourcesBrowserPolicyReady(prev.Resources) {
+			return rec, nil
+		}
+	}
 	if err := c.store.SaveItem(rec); err != nil {
 		return nil, fmt.Errorf("offline cache: save observed item %s: %w", item.Source, err)
 	}

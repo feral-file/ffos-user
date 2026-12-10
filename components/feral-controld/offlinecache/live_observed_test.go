@@ -398,3 +398,68 @@ func (g *toggleAdmission) Admit(offlinecache.MediaClass) offlinecache.AdmissionD
 	}
 	return offlinecache.AdmissionDecision{Allowed: false, Reason: "test_hold"}
 }
+
+func TestObserveLiveSoftware_PreservesWorkingFallbackWhenRefreshFails(t *testing.T) {
+	var scriptFail atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/art", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html><script src=\"/sketch.js\"></script>"))
+	})
+	mux.HandleFunc("/sketch.js", func(w http.ResponseWriter, r *http.Request) {
+		if scriptFail.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = w.Write([]byte("console.log('healthy');"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	clk := &controllableClock{Clock: wrapper.NewClock(), now: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)}
+	store := offlinecache.NewStore(t.TempDir(), wrapper.NewOS(), wrapper.NewJSON(), zap.NewNop())
+	httpClient := wrapper.NewHTTPClient()
+	cap := offlinecache.NewCapturer(
+		nil, nil, httpClient, httpClient, publicResolver{}, store,
+		wrapper.NewJSON(), wrapper.NewIO(), clk, 0, zap.NewNop(),
+	)
+	svc := offlinecache.NewService(
+		store, nil, cap, nil, wrapper.NewJSON(), 0, 0, nil,
+		offlinecache.AdmissionOptions{Clock: clk}, zap.NewNop(),
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, svc.Start(ctx))
+	defer svc.Stop()
+
+	type liveObserver interface {
+		ObserveLiveSoftware(string, []offlinecache.ObservedResource) bool
+	}
+	obs := svc.(liveObserver)
+	src := srv.URL + "/art"
+	observed := []offlinecache.ObservedResource{
+		{URL: src, Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "text/html"}},
+		{URL: srv.URL + "/sketch.js", Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "application/javascript"}},
+	}
+
+	assert.True(t, obs.ObserveLiveSoftware(src, observed))
+	require.Eventually(t, func() bool {
+		return svc.HasReplayableItem(src)
+	}, 5*time.Second, 20*time.Millisecond)
+
+	// Advance past the 24h refresh window and fail /sketch.js with 503.
+	clk.Advance(25 * time.Hour)
+	scriptFail.Store(true)
+	assert.True(t, obs.ObserveLiveSoftware(src, observed))
+	time.Sleep(200 * time.Millisecond)
+
+	// The previously complete fallback must remain intact and replayable.
+	assert.True(t, svc.HasReplayableItem(src), "failed refresh must preserve existing complete fallback")
+	rec, err := store.LoadItem(offlinecache.SourceKey(src))
+	require.NoError(t, err)
+	assert.True(t, rec.Coverage.Complete)
+	scriptRes, ok := rec.ResourceByURL(srv.URL + "/sketch.js")
+	require.True(t, ok)
+	assert.NotEmpty(t, scriptRes.SHA256)
+}

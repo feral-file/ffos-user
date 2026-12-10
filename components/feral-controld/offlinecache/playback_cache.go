@@ -20,15 +20,17 @@ const automaticRetryInterval = 5 * time.Minute
 // restored playlists therefore warm the same cache. Only the service's one
 // capture worker calls prepare; Observe performs no network or disk I/O.
 type playbackCache struct {
-	s            *service
-	mu           sync.Mutex
-	sources      []string
-	index        int
-	ready        bool
-	generation   uint64
-	clearBarrier uint64
-	attempts     map[string]automaticAttempt
-	touched      string
+	s                   *service
+	mu                  sync.Mutex
+	sources             []string
+	index               int
+	ready               bool
+	generation          uint64
+	clearBarrier        uint64
+	attempts            map[string]automaticAttempt
+	touched             string
+	pendingLiveSource   string
+	pendingLiveObserved []ObservedResource
 }
 
 type automaticAttempt struct {
@@ -157,7 +159,12 @@ func (p *playbackCache) prepare(ctx context.Context) {
 	p.touched = current
 	generation, barrier := p.generation, p.clearBarrier
 	sources := append(slices.Clone(p.sources[p.index:]), p.sources[:p.index]...)
+	pendingSource, pendingObs := p.pendingLiveSource, p.pendingLiveObserved
+	p.pendingLiveSource, p.pendingLiveObserved = "", nil
 	p.mu.Unlock()
+	if pendingSource != "" && len(pendingObs) > 0 && slices.Contains(sources, pendingSource) {
+		p.s.ObserveLiveSoftware(pendingSource, pendingObs)
+	}
 	now := p.s.clock.Now()
 	if touch {
 		// An expired automatic entry is not what rendered; the network was.
