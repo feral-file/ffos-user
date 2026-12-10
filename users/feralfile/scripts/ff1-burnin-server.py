@@ -2,8 +2,8 @@
 """ff1-burnin-server.py: the loopback HTTP server of the factory test.
 
 ff1-burnin.sh starts it (docs/plans/factory-test-menu.md §4.5). It serves the
-test page's static tree, as `python3 -m http.server` did, and takes the two
-things the page has to tell the script:
+test page's static tree, as `python3 -m http.server` did, and takes what the
+page has to tell the script and the thermal sampler:
 
   POST /state {"screen": "<name>"}   the screen the page shows now. Written to
                                      RUN_DIR/screen as "<name> <uptime>", the
@@ -13,14 +13,25 @@ things the page has to tell the script:
                                      the same file to know the report is
                                      fresh. Never the wall clock, which
                                      timesyncd may step on this boot.
+                                     With "run": "<id>" and "kind": "<kind>"
+                                     while a measured menu item wants a
+                                     thermal run (none otherwise), written
+                                     the same way, as "<id> <kind> <uptime>",
+                                     to RUN_DIR/thermal.want for the thermal
+                                     sampler (ff1-thermal.py), which owns
+                                     the run and follows the latest report.
   POST /run/hardware {"id": "<id>"}  run the unit checks. Written to
                                      RUN_DIR/hardware.request; the script's
                                      main loop picks it up and reports the id
                                      back in status.json when that run is done.
+  POST /thermal/report {"run", "phase", "frames", "loops", "clip", "lost"}
+                                     the load page's counters, every second.
+                                     Written to RUN_DIR/thermal.report with
+                                     the uptime, as /state is.
 
 It binds a loopback address only: the factory boot may be on a network (a
 remembered Wi-Fi on a fielded unit), and nothing here is for anyone but the
-page on this unit. Both files are written whole, then renamed, so the script
+page on this unit. Every file is written whole, then renamed, so the script
 never reads half of one.
 """
 
@@ -33,9 +44,12 @@ import re
 import sys
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
-MAX_BODY = 1024  # bytes; both bodies are a few dozen
+MAX_BODY = 1024  # bytes; every body is a few dozen
 SCREEN_RE = re.compile(r"^[a-z0-9-]{1,32}$")
 ID_RE = re.compile(r"^[a-z0-9]{1,32}$")
+PHASE_RE = re.compile(r"^[a-z]{1,12}$")
+KIND_RE = re.compile(r"^[a-z]{1,16}$")  # which measured item asks (ff1-thermal.py KINDS)
+RUN_RE = re.compile(r"^[a-z0-9]{6}$")  # a thermal run: six characters, so its QR prefix has one length
 
 
 def write_whole(path, text):
@@ -85,15 +99,40 @@ class Handler(SimpleHTTPRequestHandler):
                 screen = data.get("screen")
                 if not isinstance(screen, str) or not SCREEN_RE.match(screen):
                     return self.reply(400)
-                write_whole(
-                    os.path.join(self.run_dir, "screen"),
-                    f"{screen} {uptime_seconds(self.uptime_file)}\n",
-                )
+                # The thermal run the page wants while a measured item
+                # shows, and its kind, or none. A state, said again with
+                # every report, not a command: the sampler (ff1-thermal.py)
+                # follows the latest one, and knows the kinds.
+                run_id, kind = data.get("run", ""), data.get("kind", "")
+                if not isinstance(run_id, str) or (run_id and not RUN_RE.match(run_id)):
+                    return self.reply(400)
+                if not isinstance(kind, str) or bool(run_id) != bool(kind) or (kind and not KIND_RE.match(kind)):
+                    return self.reply(400)
+                up = uptime_seconds(self.uptime_file)
+                write_whole(os.path.join(self.run_dir, "screen"), f"{screen} {up}\n")
+                write_whole(os.path.join(self.run_dir, "thermal.want"), f"{run_id or '-'} {kind or '-'} {up}\n")
             elif self.path == "/run/hardware":
                 run_id = data.get("id")
                 if not isinstance(run_id, str) or not ID_RE.match(run_id):
                     return self.reply(400)
                 write_whole(os.path.join(self.run_dir, "hardware.request"), run_id + "\n")
+            elif self.path == "/thermal/report":
+                # The load page's counters since it loaded, with the uptime
+                # they arrived at: the sampler takes the differences and
+                # treats a report that stopped coming as a load that stopped.
+                run_id, counts = data.get("run"), [data.get(k) for k in ("frames", "loops", "clip")]
+                phase = data.get("phase")
+                if not isinstance(run_id, str) or not RUN_RE.match(run_id):
+                    return self.reply(400)
+                if not isinstance(phase, str) or not PHASE_RE.match(phase):
+                    return self.reply(400)
+                if not all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c < 1 << 53 for c in counts):
+                    return self.reply(400)
+                lost = 1 if data.get("lost") is True else 0
+                write_whole(
+                    os.path.join(self.run_dir, "thermal.report"),
+                    f"{run_id} {phase} {counts[0]} {counts[1]} {counts[2]} {lost} {uptime_seconds(self.uptime_file)}\n",
+                )
             else:
                 return self.reply(404)
         except (OSError, ValueError, IndexError):
