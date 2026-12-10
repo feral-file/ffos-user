@@ -612,13 +612,16 @@ void PublicBrowser::message(const Json& m) {
     if (!offline_ && !capture_ && !bundled_ && !decoration_ && !live_observed_emitted_ && !req_id.empty()) {
       const auto key = session + "\n" + req_id;
       if (p.contains("redirectResponse")) {
-        const auto& redir = p.at("redirectResponse");
-        const auto prev_url = redir.value("url", "");
-        const auto prev_status = redir.value("status", 0);
-        const auto prev_method = observed_in_flight_.contains(key) ? observed_in_flight_[key].method : req_method;
-        if (!prev_url.empty() && prev_status >= 300 && prev_status < 400 && !req_url.empty()) {
-          record_observed_resource(prev_url, prev_method, prev_status, req_url, "",
-                                   redir.value("headers", Json::object()));
+        if (auto it = observed_in_flight_.find(key); it != observed_in_flight_.end()) {
+          const auto& redir = p.at("redirectResponse");
+          const auto prev_url = redir.value("url", "");
+          const auto prev_status = redir.value("status", 0);
+          const auto prev_method = it->second.method;
+          observed_in_flight_.erase(it);
+          if (!prev_url.empty() && prev_status >= 300 && prev_status < 400 && !req_url.empty()) {
+            record_observed_resource(prev_url, prev_method, prev_status, req_url, "",
+                                     redir.value("headers", Json::object()));
+          }
         }
       }
       if (is_eligible_observed_request(req_url, req_method)) {
@@ -653,15 +656,14 @@ void PublicBrowser::message(const Json& m) {
     if (!offline_ && !capture_ && !bundled_ && !decoration_ && !live_observed_emitted_) {
       const auto req_id = p.value("requestId", "");
       const auto key = session + "\n" + req_id;
-      std::string obs_url = response.value("url", "");
-      std::string obs_method = "GET";
       if (auto it = observed_in_flight_.find(key); it != observed_in_flight_.end()) {
+        std::string obs_url = response.value("url", "");
         if (obs_url.empty()) obs_url = it->second.url;
-        obs_method = it->second.method;
+        std::string obs_method = it->second.method;
         observed_in_flight_.erase(it);
+        record_observed_resource(obs_url, obs_method, response.value("status", 0), "",
+                                 response.value("mimeType", ""), response.value("headers", Json::object()));
       }
-      record_observed_resource(obs_url, obs_method, response.value("status", 0), "",
-                               response.value("mimeType", ""), response.value("headers", Json::object()));
     }
     if (session != session_ || p.value("frameId", "") != main_frame_) return;
     const auto type = p.value("type", "");
