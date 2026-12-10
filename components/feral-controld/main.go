@@ -19,6 +19,7 @@ import (
 	"github.com/gorilla/websocket"
 	"go.uber.org/zap"
 
+	"github.com/feral-file/ffos-user/components/feral-controld/autoupdate"
 	"github.com/feral-file/ffos-user/components/feral-controld/commandrouter"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/config"
@@ -1346,6 +1347,21 @@ func initializeApp(
 		poller.SetSeriesPlaybackSource(seriesPlaybackSource)
 	} else {
 		logger.Warn("Command handler does not support series playback status wiring")
+	}
+	// Automatic updates setting (feral-file#3657): persisted at
+	// /home/feralfile/.state/auto-update so ffos timers and controld share one
+	// source of truth, and reported passively on deviceSettings.autoUpdate.
+	autoUpdateStore, autoUpdateErr := autoupdate.Open(constants.AUTO_UPDATE_FILE)
+	if autoUpdateErr != nil {
+		logger.Error("auto-update setting store unreadable; defaulting to enabled until a durable update succeeds",
+			zap.Error(autoUpdateErr))
+		autoUpdateStore = autoupdate.Fallback(constants.AUTO_UPDATE_FILE)
+	}
+	commandrouter.SetAutoUpdate(rawCmdHandler, autoUpdateStore, logger)
+	if autoUpdateSource, ok := commandrouter.AutoUpdateSource(rawCmdHandler); ok {
+		status.SetAutoUpdateSource(poller, autoUpdateSource)
+	} else {
+		logger.Warn("Command handler does not support auto-update status wiring")
 	}
 	// Kiosk replay restores its remembered scope on attach only while the
 	// device is known to have no internet (feral-file/feral-file#3635); it
