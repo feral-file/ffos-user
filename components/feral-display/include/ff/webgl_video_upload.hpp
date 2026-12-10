@@ -44,11 +44,16 @@ inline constexpr char webgl_video_upload[] = R"JS((() => {
   for (const context of [globalThis.WebGLRenderingContext, globalThis.WebGL2RenderingContext]) {
     if (!context) continue;
     const real = context.prototype.texImage2D;
+    const getParameter = context.prototype.getParameter;
     const {texImage2D} = {
       texImage2D(target, level, internal, format, type, source) {
         // TEXTURE_2D, RGBA, UNSIGNED_BYTE. Forward every other overload verbatim.
         if (arguments.length !== 6 || target !== 0x0DE1 || internal !== 0x1908 ||
             format !== 0x1908 || type !== 0x1401 || !(source instanceof Video))
+          return apply(real, this, arguments);
+        // Canvas uploads can convert to display-p3 even when video conversion
+        // was explicitly disabled. Only stage BROWSER_DEFAULT_WEBGL.
+        if (apply(getParameter, this, [0x9243]) !== 0x9244)
           return apply(real, this, arguments);
         const frame = stage(source);
         try {

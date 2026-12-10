@@ -38,6 +38,11 @@ for (const name of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
       }
     }
     class GL {
+      conversion = 0x9244;
+      getParameter(pname) {
+        assert.equal(pname, 0x9243);
+        return this.conversion;
+      }
       texImage2D(...args) {
         assert.equal(this, gl);
         if (args[5]?.tainted) throw new Error('SecurityError');
@@ -48,7 +53,14 @@ for (const name of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
     const gl = new GL();
     const video = new Video();
     const upload = () => gl.texImage2D(...rgba, video)[5];
+    gl.unpackColorSpace = 'display-p3';
+    gl.conversion = 0;
+    assert.equal(upload(), video, 'NONE preserves native video color handling');
+    gl.conversion = 0x9244;
     const first = upload();
+    gl.conversion = 0;
+    assert.equal(upload(), video, 'honor pixelStorei changes after staging');
+    gl.conversion = 0x9244;
     assert.ok(first instanceof Canvas);
     assert.equal(first.frame, video);
     assert.equal(upload(), first);
