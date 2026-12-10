@@ -85,7 +85,7 @@ func (s *Store) CurrentLocked() bool { return s.enabled }
 // SetLocked atomically persists enabled to disk while holding Lock.
 func (s *Store) SetLocked(enabled bool) error {
 	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("create auto-update state dir: %w", err)
 	}
 	tmp, err := os.CreateTemp(dir, ".auto-update-*.tmp")

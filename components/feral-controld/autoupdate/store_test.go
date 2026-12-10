@@ -23,7 +23,7 @@ func TestStore_DefaultAndPersistRoundTrip(t *testing.T) {
 	store.Unlock()
 	assert.False(t, store.Snapshot())
 
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) //nolint:gosec // G304: test temp dir path
 	require.NoError(t, err)
 	assert.Equal(t, "false\n", string(raw))
 
@@ -36,14 +36,14 @@ func TestStore_DefaultAndPersistRoundTrip(t *testing.T) {
 	reopened.Unlock()
 	assert.True(t, reopened.Snapshot())
 
-	raw, err = os.ReadFile(path)
+	raw, err = os.ReadFile(path) //nolint:gosec // G304: test temp dir path
 	require.NoError(t, err)
 	assert.Equal(t, "true\n", string(raw))
 }
 
 func TestStore_InvalidFileIsNonDurableUntilOverwritten(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "auto-update")
-	require.NoError(t, os.WriteFile(path, []byte("garbage\n"), 0o644))
+	require.NoError(t, os.WriteFile(path, []byte("garbage\n"), 0o600))
 
 	store, err := Open(path)
 	require.Error(t, err)
