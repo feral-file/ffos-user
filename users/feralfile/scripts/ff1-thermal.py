@@ -2,9 +2,10 @@
 """ff1-thermal.py: the thermal sampler of the factory test.
 
 ff1-burnin.sh starts it beside the loopback server and it runs for the whole
-session. Menu item 9 (aging) is a measurement: an hour of fixed load in three
-phases, recorded once a second, so that an aging standard can later be set on
-the records server from what units really do. This process owns all of it:
+session. Two menu items are measurements (KINDS below): the stress test, an
+hour of fixed load in three phases, and the artwork load, one real work.
+Each is recorded once a second, so that a standard can later be set on the
+records server from what units really do. This process owns all of it:
 
   - the run: its clock and phases. The page asks for a run and for its end
     (RUN_DIR/thermal.want, written by ff1-burnin-server.py from the page's reports)
@@ -35,17 +36,28 @@ import struct
 import sys
 import time
 
-# The measured hour, in order. burnin.js PHASE_PARAMS holds each phase's load
-# (the test compares the names). Lengths are here only: the page is told the
-# phase and the seconds left.
-#   full      everything at once: where the whole unit settles, and how long
-#             that takes.
-#   memory    memory traffic with the CPU idle: the DIMM when the chip is not
-#             the hot part.
-#   cooldown  no load: how fast the unit sheds heat.
-PHASES = (("full", 2400), ("memory", 900), ("cooldown", 300))
-LOADED = ("full", "memory")          # the phases a protective stop can end
-AGING_SCREENS = ("boot-aging", "item-9")
+# The kinds of run and the phases of each, in order. A run is of one kind:
+# the page names it with the run it wants (burnin.js RUN_KINDS), and a record
+# says which by its load version (--load-versions, burnin.js LOAD_VERSIONS:
+# the QR has no other field for it, and needs none). burnin.js holds each
+# phase's load (the test compares the names). Lengths are here only: the page
+# is told the phase and the seconds left.
+#   stress    menu item 10: the load pushed as far as it goes.
+#     full      everything at once: where the whole unit settles, and how
+#               long that takes.
+#     memory    memory traffic with the CPU idle: the DIMM when the chip is
+#               not the hot part.
+#     cooldown  no load: how fast the unit sheds heat.
+#   artwork   menu item 11: what a unit does showing a real work, as a
+#             collector's unit plays it (burnin.js ARTWORKS says why this one).
+#     grit      the work.
+#     cooldown  as above.
+KINDS = {
+    "stress": (("full", 2400), ("memory", 900), ("cooldown", 300)),
+    "artwork": (("grit", 1800), ("cooldown", 300)),
+}
+LOADED = ("full", "memory", "grit")   # the phases a protective stop can end
+AGING_SCREENS = ("boot-aging", "item-9", "item-10", "item-11")
 REPORT_FRESH = 15                    # s: an older screen or load report proves nothing
 POINT_SECONDS = 15                   # one point of the QR series
 MIN_RECORD_SECONDS = 60              # a shorter run is not worth showing
@@ -86,7 +98,15 @@ POWER_BITS = 0x00F
 # the GPU is not busy either.
 LOAD_SILENT_SECONDS = 30
 GPU_IDLE_PERCENT = 50
-LAYERS = {"full": ("frames", "loops", "clip"), "memory": ("frames", "clip"), "cooldown": ()}
+LAYERS = {"full": ("frames", "loops", "clip"), "memory": ("frames", "clip"), "grit": ("frames",), "cooldown": ()}
+# A work's frames are counted by the factory page, as the animation frames
+# the work's window is given, and a window is given them whether or not the
+# work draws: a work that never got a WebGL context, threw in its loop or
+# was an error page counts on at the panel's rate. So for these phases the
+# GPU is the witness on its own: the works named here keep it busy for as
+# long as they draw (burnin.js ARTWORKS), and one that leaves it idle for
+# LOAD_SILENT_SECONDS has stopped. A unit with no GPU reading cannot tell.
+GPU_WITNESSED = ("grit",)
 
 # QR text: whole numbers in two characters of this alphabet (43 x 43 = 1849
 # steps). It is the QR alphanumeric set without the space and the colon: a
@@ -469,13 +489,12 @@ class Sampler:
         self.sensors = sensors
         self.clock = clock or self.uptime
         self.limits = sensors.limits()
-        self.phases = args.phases
         self.bad = []                 # latched reasons, for the rest of the session
         self.hold = None              # the part a stop holds the load for
         self.stop = {p: Debounce() for p in PARTS}
         self.run = None
         self.ended = set()            # runs begun this session: none is begun twice
-        self.record = self.newest_on_disk()
+        self.records = self.newest_on_disk()   # kind -> the run its item shows
         self.last_end = None
         self.last_t = None
         self.minute = None
@@ -491,23 +510,26 @@ class Sampler:
 
     # -- what the page and the script left for us --
     def wanted(self, now):
-        """The run the page wants now: (fresh, id or None).
+        """The run the page wants now: (fresh, id or None, its kind).
 
         The page states what it wants, it does not send commands: every
         /state report (on each change of screen and every 5 s) carries the
-        run of item 9, or none, and ff1-burnin-server.py writes the latest to
+        run of the measured item showing and its kind, or none, and
+        ff1-burnin-server.py writes the latest to
         RUN_DIR/thermal.want. Only the latest matters, so reports that
         overwrite each other, arrive within one tick or arrive out of order
         lose nothing: the next one says it again. Start and stop commands in
         files of their own did lose each other (PR #577 review F3, F4)."""
         text = read_text(os.path.join(self.a.run_dir, "thermal.want"))
         try:
-            run_id, at = text.split()
+            run_id, kind, at = text.split()
             if not 0 <= now - float(at) < REPORT_FRESH:
-                return False, None
-            return True, run_id if re.fullmatch(r"[a-z0-9]{6}", run_id) else None
+                return False, None, None
+            if not re.fullmatch(r"[a-z0-9]{6}", run_id) or kind not in KINDS:
+                return True, None, None
+            return True, run_id, kind
         except (AttributeError, ValueError):
-            return False, None
+            return False, None, None
 
     def screen(self, now):
         text = read_text(os.path.join(self.a.run_dir, "screen"))
@@ -539,12 +561,12 @@ class Sampler:
             self.bad.append(reason)
 
     # -- a run --
-    def begin(self, run_id, now, sample):
+    def begin(self, run_id, kind, now, sample):
         self.ended.add(run_id)
         self.run = {
-            "id": run_id, "started": now, "phase": 0, "phase_started": now, "rows": [],
+            "id": run_id, "kind": kind, "started": now, "phase": 0, "phase_started": now, "rows": [],
             "seen": now, "counters": None, "advance": {}, "stops": [],
-            "phases": [{"name": n, "planned": s, "state": "not-reached", "seconds": 0} for n, s in self.phases],
+            "phases": [{"name": n, "planned": s, "state": "not-reached", "seconds": 0} for n, s in self.a.phases.get(kind, KINDS[kind])],
             "start": {"hot": sample["hot"], "dimm": sample["dimm"], "nvme": sample["nvme"], "uptime": int(now),
                       "since_last_run": None if self.last_end is None else int(now - self.last_end)},
         }
@@ -602,7 +624,8 @@ class Sampler:
         rows = run["rows"]
         record = {
             "run": run["id"].upper(), "session": os.path.basename(self.a.results),
-            "version": self.a.version, "load_version": self.a.load_version, "kernel": self.a.kernel,
+            "kind": run["kind"],
+            "version": self.a.version, "load_version": self.a.load_versions[run["kind"]], "kernel": self.a.kernel,
             "bios": self.a.bios, "bios_date": self.a.bios_date,
             "gpu_metrics": any(r["metrics"] for r in rows), "brightness": self.a.brightness,
             "limits": self.limits, "chip_limit": CHIP_LIMIT_C,
@@ -618,12 +641,12 @@ class Sampler:
             write_whole(os.path.join(self.a.results, f"thermal-{record['run']}.json"), json.dumps(record, indent=1) + "\n")
         except OSError:
             pass
-        if ended and self.better(record, self.record):
-            self.record = record
+        if ended and self.better(record, self.records.get(record["kind"])):
+            self.records[record["kind"]] = record
 
     @staticmethod
     def better(new, old):
-        """Which run the summary shows: the newest complete run; when there is
+        """Which run of a kind its item shows: the newest complete run; when there is
         none, the newest that recorded at least a minute. A second run started
         by a stray Enter and ended two minutes later does not take the place
         of a finished hour. A run the chip stop ended does: it is the one
@@ -653,10 +676,13 @@ class Sampler:
                 found.append(((str(record["session"]), float(record["start"]["uptime"])), record))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-        best = None
+        best = {}
         for _, record in sorted(found, key=lambda item: item[0]):
-            if self.better(record, best):
-                best = record
+            # A record made before there were kinds is the stress test's:
+            # it was the only measured load.
+            kind = record.setdefault("kind", "stress")
+            if kind in KINDS and self.better(record, best.get(kind)):
+                best[kind] = record
         return best
 
     # -- one second --
@@ -668,15 +694,15 @@ class Sampler:
         screen = self.screen(now)
 
         # The run follows what the page wants. A fresh report that names no
-        # run, or another one, ends this one (item 9 was left). A report
+        # run, or another one, ends this one (its item was left). A report
         # gone stale ends nothing here: the load page's own silence does,
         # as a fault. A run is begun once: when its hour is over the page
         # still names it, and it must not start again.
-        fresh, want = self.wanted(now)
+        fresh, want, kind = self.wanted(now)
         if self.run and fresh and want != self.run["id"]:
             self.end("key", now)
         if want and not self.run and want not in self.ended and self.hold != "chip":
-            self.begin(want, now, sample)
+            self.begin(want, kind, now, sample)
 
         over = over_limit(sample, self.limits)
         fired = [p for p in PARTS if self.stop[p].feed(p in over)]
@@ -715,7 +741,7 @@ class Sampler:
         elif now - run["seen"] >= REPORT_FRESH:
             # The load page is gone. Latched here and not left to the
             # browser-restart count: a frame that stopped posting while the
-            # browser lives would otherwise drop the hour under a green dot.
+            # browser lives would otherwise drop the run under a green dot.
             self.latch("thermal load stopped: no report")
             return self.end("restart", now)
         delta = {"frames": None, "loops": None, "clip": None}
@@ -734,6 +760,10 @@ class Sampler:
                 gpu_busy = mean(r["gpu_busy"] for r in window(run["rows"], now - LOAD_SILENT_SECONDS, now + 1))
                 if layer != "frames" or (gpu_busy is not None and gpu_busy < GPU_IDLE_PERCENT):
                     self.latch(f"thermal load stopped: no {layer} in {ph['name']}")
+        if ph["name"] in GPU_WITNESSED and now - run["phase_started"] >= LOAD_SILENT_SECONDS:
+            gpu_busy = mean(r["gpu_busy"] for r in window(run["rows"], now - LOAD_SILENT_SECONDS, now + 1))
+            if gpu_busy is not None and gpu_busy < GPU_IDLE_PERCENT:
+                self.latch(f"thermal load stopped: the GPU is idle in {ph['name']}")
         row = {**sample, "t": now, "dt": dt, "phase": run["phase"], **delta}
         run["rows"].append(row)
         self.write_csv(run, ph, row, now)
@@ -747,7 +777,7 @@ class Sampler:
 
     def tick_idle(self, now, sample, screen, fired):
         """Outside a run the stops still hold on every aging screen: boot
-        aging, and today's loop after the hour. What that loop does to a unit
+        aging and item 9's loop. What that loop does to a unit
         in its enclosure was never measured, and a unit may be left on it
         overnight. The load stops until the part is well under its limit."""
         aging = screen in AGING_SCREENS
@@ -812,20 +842,19 @@ class Sampler:
         """WWW/thermal.json, every second, whatever the screen. `at` moves
         even when nothing else does, so the page can tell a live sampler from
         a dead one; `hold` and `bad` are always there; `run` while one is
-        going; `record` is the run the summary shows."""
+        going; `records` holds, by kind, the run that kind's item shows."""
         out = {"at": round(now, 1), "session": os.path.basename(self.a.results), "hold": self.hold,
-               "bad": self.bad, "run": None, "record": None}
+               "bad": self.bad, "run": None, "records": {}}
         if self.run:
             ph = self.run["phases"][self.run["phase"]]
-            out["run"] = {"id": self.run["id"], "phase": ph["name"],
+            out["run"] = {"id": self.run["id"], "kind": self.run["kind"], "phase": ph["name"],
                           "left": max(0, round(ph["planned"] - (now - self.run["phase_started"]))),
                           "elapsed": round(now - self.run["started"])}
-        if self.record:
-            r = self.record
-            out["record"] = {"run": r["run"], "pages": r["qr"], "complete": r["complete"], "ended": r["ended"],
-                             "seconds": r["seconds"], "session": r["session"],
-                             "stops": [s["part"] for s in r["stops"]],
-                             "omitted": [p["name"] for p in r["phases"] if p["state"] == "skipped"]}
+        for kind, r in self.records.items():
+            out["records"][kind] = {"run": r["run"], "pages": r["qr"], "complete": r["complete"], "ended": r["ended"],
+                                    "seconds": r["seconds"], "session": r["session"],
+                                    "stops": [s["part"] for s in r["stops"]],
+                                    "omitted": [p["name"] for p in r["phases"] if p["state"] == "skipped"]}
         try:
             write_whole(os.path.join(self.a.www, "thermal.json"), json.dumps(out))
         except OSError:
@@ -837,11 +866,20 @@ def fmt(value, digits=1):
 
 
 def parse_phases(text):
-    out = []
-    for part in text.split(","):
-        name, seconds = part.split("=")
-        out.append((name, int(seconds)))
-    return tuple(out)
+    """--phases: "<kind>:<phase>=<seconds>,..." for a bench run with other
+    lengths than KINDS."""
+    kind, _, rest = text.partition(":")
+    if kind not in KINDS:
+        raise argparse.ArgumentTypeError(f"unknown kind {kind!r}")
+    return kind, tuple((name, int(seconds)) for name, seconds in (part.split("=") for part in rest.split(",")))
+
+
+def parse_load_versions(text):
+    """--load-versions: "stress=1,artwork=2", one for every kind."""
+    out = {kind: int(version) for kind, version in (part.split("=") for part in text.split(","))}
+    if set(out) != set(KINDS):
+        raise argparse.ArgumentTypeError(f"needs a version for each of {', '.join(KINDS)}")
+    return out
 
 
 def brightness_percent(path):
@@ -858,12 +896,13 @@ def main():
     p.add_argument("--results", required=True, help="the session folder")
     p.add_argument("--log-root", required=True, help="where every session folder is")
     p.add_argument("--version", default="")
-    p.add_argument("--load-version", type=int, required=True, help="burnin.js LOAD_VERSION")
+    p.add_argument("--load-versions", type=parse_load_versions, required=True, help="burnin.js LOAD_VERSIONS")
     p.add_argument("--hwmon", default="/sys/class/hwmon")
     p.add_argument("--cpufreq", default="/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")
     p.add_argument("--uptime", default="/proc/uptime")
-    p.add_argument("--phases", type=parse_phases, default=PHASES)
+    p.add_argument("--phases", type=parse_phases, action="append", default=[])
     a = p.parse_args()
+    a.phases = dict(a.phases)
     a.kernel = os.uname().release
     # The SoC's power and thermal limits are BIOS settings: a record is only
     # comparable with records of the same BIOS.

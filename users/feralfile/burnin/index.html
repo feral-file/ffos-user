@@ -16,12 +16,14 @@
   screen it shows (POST /state) so the script can count aging time, and asks
   it to run the unit checks (POST /run/hardware).
 
-  Item 9 opens with a measured hour: the thermal sampler (ff1-thermal.py)
-  runs three phases of a fixed load and records them; this page asks for the
-  run, shows the phase /thermal.json names (load/thermal/index.html in the
-  frame), and then goes on with the aging loop. The summary shows the
-  record's QR pages (Left / Right). The sampler's protective stops (`hold`
-  in thermal.json) cut the load on every aging screen.
+  Item 9 is that loop until a key, then the aging total as a code. Items 10
+  (stress test) and 11 (artwork load) are measured: the thermal sampler
+  (ff1-thermal.py) runs the phases of the item's kind and records them; this
+  page asks for the run and shows the phase /thermal.json names in the frame
+  (load/thermal/index.html, or a work). When the run is over, or on a key,
+  the item's record shows as QR pages (Left / Right). The sampler's
+  protective stops (`hold` in thermal.json) cut the load on every aging
+  screen.
   ?fast=N divides every duration by N (bench and tests).
 -->
 <html lang="en">
@@ -135,7 +137,13 @@ const holdNow = () => {
 async function readThermal() {
   try {
     const r = await fetch('/thermal.json?' + Date.now(), { cache: 'no-store' });
-    if (r.ok) { thermal = await r.json(); thermalFresh = B.trackFreshness(thermalFresh, thermal.at, mono()); }
+    if (r.ok) {
+      thermal = await r.json(); thermalFresh = B.trackFreshness(thermalFresh, thermal.at, mono());
+      // A run ended by a key is saved a moment after its record screen
+      // opens: draw the record as soon as it is there, not at the next
+      // status read, or the screen says "no record" of a run just made.
+      if (state && B.recordOf(state.screen) !== null) render();
+    }
   } catch (e) { /* keep the last one */ }
 }
 setInterval(readThermal, 1000);
@@ -169,7 +177,7 @@ function dispatch(ev) {
 }
 
 // Keys reach this document, and the frame's too: a segment's page may take
-// the focus, and a key pressed then must still end item 9. Same origin, so
+// the focus, and a key pressed then must still end the item. Same origin, so
 // its window can be listened on. There the key is taken in the capture phase
 // and goes no further: the segment's page has key handlers of its own
 // (display-check stops its slides on Space), and a key this page ignores,
@@ -180,7 +188,7 @@ function onKey(e) {
   const ev = { type: 'key', key: e.key, repeat: e.repeat };
   if (!ev.repeat) typed = B.typedAfter(typed, ev.key);
   if (B.isSkip(typed)) { typed = ''; dispatch({ type: 'skip' }); return; }
-  dispatch({ ...ev, left: warmupLeft(), pages: recordPages().length });
+  dispatch({ ...ev, left: warmupLeft(), pages: recordPages(shownKind()).length });
 }
 addEventListener('keydown', onKey);
 frame.addEventListener('load', () => {
@@ -190,10 +198,11 @@ frame.addEventListener('load', () => {
 // POST /state: on every change and every 5 s. The script counts aging time
 // only while the last report names an aging screen and is under 15 s old, so
 // a page that died stops the count by itself.
-// wantRun: the thermal run item 9 wants, '' for none. It goes with every
-// report, so the sampler follows a state said again every 5 s and not a
-// start and a stop that could overtake or overwrite each other.
-let wantRun = '';
+// wantRun: the thermal run the open measured item wants and its kind, '' for
+// none. They go with every report, so the sampler follows a state said again
+// every 5 s and not a start and a stop that could overtake or overwrite each
+// other.
+let wantRun = '', wantKind = '';
 // Reports go out one after another, each with the state at the time it was
 // asked for: two sent at once travel on two connections and may land in
 // reverse order, and the sampler would then follow the older state (a run
@@ -201,7 +210,7 @@ let wantRun = '';
 // given up after 4 s, so it cannot hold the ones behind it.
 let reporting = Promise.resolve();
 function report() {
-  const body = JSON.stringify({ screen: state.screen, run: wantRun });
+  const body = JSON.stringify({ screen: state.screen, run: wantRun, kind: wantKind });
   reporting = reporting.then(() => fetch('/state', { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body, signal: AbortSignal.timeout(4000) }).catch(() => {}));
 }
@@ -238,7 +247,9 @@ function enter() {
     t.cleanups.push(() => clearTimeout(id));
     aging(t);
   } else if (n === B.AGING_ITEM) {
-    thermalRun(t);
+    aging(t);
+  } else if (B.RUN_KINDS[n]) {
+    thermalRun(t, B.RUN_KINDS[n]);
   } else if (n === B.HARDWARE_ITEM) {
     hardware(t);
   } else if (n === 8) {
@@ -246,7 +257,7 @@ function enter() {
   } else if (n !== null) {
     drawPattern(n);
   } else {
-    // The QR, the menu, the aging summary: still cards. The panel's own rate
+    // The QR, the menu, the aging summary, a record: still cards. The panel's own rate
     // is measured on the first one that stays up long enough.
     render();
     measureRefresh(t);
@@ -302,6 +313,7 @@ function render() {
   if (s === 'qr') return showCard(qrCard(), 'wait');
   if (s === 'menu') return showCard(menuCard(), 'wait');
   if (s === 'aging-summary') { const v = verdictNow(); return showCard(summaryCard(v), v.ok ? 'ok' : 'bad'); }
+  if (B.recordOf(s) !== null) { const v = verdictNow(); return showCard(recordCard(v, B.recordOf(s)), v.ok ? 'ok' : 'bad'); }
   if (s === `item-${B.HARDWARE_ITEM}`) return hardwareCard();
 }
 
@@ -338,40 +350,55 @@ function menuCard() {
     ${whyLine(v)}`;
 }
 
-// The pages of the thermal record the summary shows: the newest complete run
-// on disk (the sampler picks it; it may be from an earlier boot).
-const recordPages = () => (thermal && thermal.record && Array.isArray(thermal.record.pages) ? thermal.record.pages : []);
-const PART_NAMES = { dimm: ['memory module', '内存条'], nvme: ['SSD', '固态硬盘'], chip: ['processor', '处理器'] };
-function summaryCard(v) {
+// Item 9's summary: the aging total, as one code.
+function totals(v) {
   const st = status || {};
-  const total = st.aging_total ?? 0;
-  const head = `<div>Total 累计</div><div class="big">${B.hms(total)}</div>
+  return `<div>Total 累计</div><div class="big">${B.hms(st.aging_total ?? 0)}</div>
       <div>This boot 本次开机: ${B.hms(st.aging_session ?? 0)}</div>
       <div>${v.ok ? 'OK 正常' : ''}</div>${whyLine(v)}`;
-  const pages = recordPages(), rec = thermal && thermal.record;
-  const text = pages.length ? B.thermalPage(boardId(), rec, Math.min(state.page || 0, pages.length - 1), total) : null;
-  if (!text) {
-    // No thermal record yet (the run was ended in its first minute, or the
-    // sampler is not there): the aging total alone, as before.
-    return header('Aging', '老化测试') + `
-    <div class="row"><div>${head}
-      <div>No thermal record: let item 9 run for its first hour. 没有温度记录：请让第 9 项运行满第一个小时。</div>
+}
+function summaryCard(v) {
+  const total = (status || {}).aging_total ?? 0;
+  return header('Aging', '老化测试') + `
+    <div class="row"><div>${totals(v)}
       <div>Scan this code with the factory app. Any key returns to the menu.</div>
       <div class="zh">用出厂检验 App 扫描此码。按任意键返回菜单。</div>
     </div><div id="qr">${boardId() ? qrSvg(B.agingPayload(boardId(), total)) : ''}</div></div>`;
+}
+
+// A measured item's record: the newest complete run of its kind on disk (the
+// sampler picks it; it may be from an earlier boot), as QR pages.
+// shownKind(): the kind whose record shows now, '' on any other screen.
+const shownKind = () => B.RUN_KINDS[B.recordOf(state.screen)] || '';
+const recordOfKind = kind => (thermal && thermal.records && thermal.records[kind]) || null;
+const recordPages = kind => { const r = recordOfKind(kind); return r && Array.isArray(r.pages) ? r.pages : []; };
+const PART_NAMES = { dimm: ['memory module', '内存条'], nvme: ['SSD', '固态硬盘'], chip: ['processor', '处理器'] };
+function recordCard(v, n) {
+  const item = B.ITEMS.find(it => it.n === n), kind = B.RUN_KINDS[n];
+  const total = (status || {}).aging_total ?? 0;
+  const pages = recordPages(kind), rec = recordOfKind(kind);
+  const page = Math.min(state.page || 0, pages.length - 1);
+  const text = pages.length ? B.thermalPage(boardId(), rec, page, total) : null;
+  if (!text) {
+    // No record of this kind (every run was ended in its first minute, or
+    // the sampler is not there): say so, with nothing to scan.
+    return header(item.en, item.zh) + `
+    <div>${whyLine(v)}
+      <div>No temperature record: open item ${n} again and let it run to its end. Any key returns to the menu.</div>
+      <div class="zh">没有温度记录：请重新进入第 ${n} 项并让它运行到结束。按任意键返回菜单。</div>
+    </div>`;
   }
   // The unit gives no thermal verdict: the record is judged on the server.
   // What it does say is how the run went, so a short or stopped one is not
   // scanned as a full one unnoticed.
-  const page = Math.min(state.page || 0, pages.length - 1);
   const notes = [];
-  if (!rec.complete) notes.push(`The measured hour did not finish (${esc(rec.ended)}, ${B.hms(rec.seconds)}). 测量未完成。`);
+  if (!rec.complete) notes.push(`The measured run did not finish (${esc(rec.ended)}, ${B.hms(rec.seconds)}). 测量未完成。`);
   for (const part of rec.stops || []) notes.push(`The load was stopped to protect the ${PART_NAMES[part][0]}. 为保护${PART_NAMES[part][1]}，负载已停止。`);
   for (const ph of rec.omitted || []) notes.push(`Phase ${esc(ph)} was left out: no memory temperature sensor. 已跳过 ${esc(ph)} 阶段：没有内存温度传感器。`);
   if (thermal.session && rec.session !== thermal.session) notes.push(`Measured in an earlier session (${esc(rec.session)}). 来自之前的开机 (${esc(rec.session)})。`);
-  return header('Aging', '老化测试') + `
-    <div class="row"><div>${head}
-      <div>Thermal record ${esc(rec.run)}: code <b>${page + 1} of ${pages.length}</b>. Scan every code with the factory app: → next, ← back. Any other key returns to the menu.</div>
+  return header(item.en, item.zh) + `
+    <div class="row"><div>${whyLine(v)}
+      <div>Temperature record ${esc(rec.run)}: code <b>${page + 1} of ${pages.length}</b>. Scan every code with the factory app: → next, ← back. Any other key returns to the menu.</div>
       <div class="zh">温度记录 ${esc(rec.run)}：第 <b>${page + 1} / ${pages.length}</b> 个码。请用出厂检验 App 逐个扫描：→ 下一个，← 上一个。按其他键返回菜单。</div>
       ${notes.map(n => `<div>${n}</div>`).join('')}
     </div><div id="qr" class="dense">${qrSvg(text, 'Alphanumeric')}</div></div>`;
@@ -644,7 +671,7 @@ async function aging(t) {
 // held(t): while the thermal sampler holds the load for a part (thermal.json
 // `hold`), a dark field naming the part; returns once the hold is gone or
 // the screen is left. A chip hold lasts the session: a key still leaves
-// item 9, and boot aging still ends on its timer.
+// the item, and boot aging still ends on its timer.
 async function held(t) {
   let shown = false;
   while (!t.cancelled && holdNow()) {
@@ -656,21 +683,21 @@ async function held(t) {
   if (shown && !t.cancelled) hideAll();
 }
 
-// thermalRun(t): menu item 9. Names a new run in its reports (wantRun) and
-// shows the phase it names until the run is over (its hour is done, or the
-// sampler ended it), then goes on with the aging loop until a key. The clock
-// is the sampler's: this only follows thermal.json. Once the screen is left
-// the reports name no run, and the sampler ends it and keeps what was
-// recorded.
-async function thermalRun(t) {
+// thermalRun(t, kind): a measured menu item. Names a new run of its kind in
+// its reports (wantRun, wantKind) and shows the phase thermal.json names
+// until the run is over (its time is done, or the sampler ended it); then
+// the item's record shows, to be scanned. The clock is the sampler's: this
+// only follows thermal.json. Once the screen is left the reports name no
+// run, and the sampler ends it and keeps what was recorded.
+async function thermalRun(t, kind) {
   await measureRefresh(t);
   await held(t);
   if (t.cancelled) return;
   const id = B.newRunId(Math.random), asked = mono();
-  wantRun = id; report();
+  wantRun = id; wantKind = kind; report();
   // enter() reports right after the cancel, so the sampler hears at once.
-  t.cleanups.push(() => { dotNote = ''; wantRun = ''; });
-  let shown = '', mine = false;
+  t.cleanups.push(() => { dotNote = ''; wantRun = ''; wantKind = ''; });
+  let shown = '', mine = false, counting = null;
   while (!t.cancelled) {
     const run = thermal && thermal.run;
     if (thermalDead()) break;                      // latched by verdictNow()
@@ -678,8 +705,11 @@ async function thermalRun(t) {
       mine = true;
       if (run.phase !== shown) {
         shown = run.phase;
+        if (counting) counting.cancel();
         frame.src = B.thermalSrc(run.phase, id); frame.classList.remove('hidden');
         dot.className = B.cornerFor(segmentCount++);
+        // A work reports nothing of itself: this page counts its frames.
+        if (B.ARTWORKS[run.phase]) { counting = newToken(); t.cleanups.push(() => counting.cancel()); countWork(counting, id, run.phase); }
       }
       dotNote = `${run.phase} ${B.hms(run.left)}`; tickDot();
     } else if (mine) {
@@ -690,8 +720,39 @@ async function thermalRun(t) {
     await sleep(0.5, t);
   }
   if (t.cancelled) return;
-  dotNote = ''; frame.src = 'about:blank'; frame.classList.add('hidden');
-  return aging(t);
+  dispatch({ type: 'run-over' });
+}
+
+// countWork(c, run, phase): the counters of a work shown as a phase's load,
+// posted every second as the thermal load page posts its own
+// (/thermal/report), until c is cancelled. Frames are the animation frames
+// the work's own window was given: a work that draws slower than the panel
+// is given fewer, so this is its rate. It is no proof the work draws: a
+// work that failed to start is given frames too, at the panel's rate, so
+// the sampler takes an idle GPU as the sign of a work that stopped
+// (ff1-thermal.py GPU_WITNESSED). Same origin (the work is served from this
+// unit), so its window can be read.
+async function countWork(c, run, phase) {
+  let frames = 0, lost = false, win = null;
+  const hook = () => {
+    try {
+      const w = frame.contentWindow;
+      if (!w || w === win || w.location.pathname !== new URL(B.ARTWORKS[phase].src, location.href).pathname) return;
+      win = w;
+      const tick = () => { if (c.cancelled || frame.contentWindow !== w) return; frames++; w.requestAnimationFrame(tick); };
+      w.requestAnimationFrame(tick);
+      // A lost context draws nothing while animation frames go on counting.
+      w.document.addEventListener('webglcontextlost', () => { lost = true; }, true);
+    } catch (e) { /* not readable yet */ }
+  };
+  while (!c.cancelled) {
+    hook();
+    if (win) {
+      fetch('/thermal/report', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ run, phase, frames, loops: 0, clip: 0, lost }), signal: AbortSignal.timeout(4000) }).catch(() => {});
+    }
+    await sleep(1, c);
+  }
 }
 
 (async () => {

@@ -59,7 +59,7 @@ The line tests each Toko from one screen flow and records the result on a
 phone. Today the three tests are three boot entries, each ended by pulling
 the power, so a full test is three power cycles and three trips through the
 boot menu. After this change one entry runs everything: a device QR, ten
-minutes of aging, then a menu of nine tests that all return to the menu.
+minutes of aging, then a menu of eleven tests that all return to the menu.
 
 The unit stays offline for the test. The screen is the only channel from the
 unit to the phone: three QR codes (the device ID, the hardware result, the
@@ -106,7 +106,7 @@ menu → item N → (any key) → menu, cursor on item N+1
 |---|---|---|
 | Device QR | QR `FFT1\|id\|<deviceID>`, the device ID as text, the image version | any key |
 | Boot aging | the load loop (§4.3) | the unit on for 600 s since the QR first showed; keys ignored, `skip` typed opens the menu |
-| Menu | items 1–9, device ID, version, aging total | Up/Down move, Enter opens |
+| Menu | items 1–11, device ID, version, aging total | Up/Down move, Enter opens |
 
 A held key (auto-repeat) is ignored everywhere, as the fields set does today.
 
@@ -130,6 +130,8 @@ Numbers and names are the same as in the phone app, from one list.
 | 7 | Hardware test 硬件测试 | the unit checks, then their result (§4.4) | any key, once the checks are done |
 | 8 | Black/gray loop 黑灰循环 | black (0,0,0) 15 s, gray (128,128,128) 15 s, looping | any key |
 | 9 | Aging 老化测试 | the load loop (§4.3), then the aging summary | any key ends the loop; any key leaves the summary |
+| 10 | Stress test 压力测试 | a measured hour of fixed load, then its record as QR pages (`docs/factory-aging-thermal.md`) | the run's end or any key shows the record; Left / Right turn its pages, any other key leaves |
+| 11 | Artwork load 作品负载测试 | a measured 35 minutes showing a real work, then its record as QR pages (same document) | as 10 |
 
 Geometry, as fractions so another panel needs no change:
 
@@ -166,22 +168,21 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
   boots of this unit, boot aging included. It is kept in
   `/var/log/ff1-burnin/aging_seconds`, written whole then renamed, every
   30 s. A power pull loses at most 30 s.
-- **Item 9 opens with a measured hour** (owner, 2026-12-09): three phases
-  of a fixed load, recorded once a second, before the load loop goes on.
-  The unit judges no temperature; the record is what an aging standard will
-  be set from. `docs/factory-aging-thermal.md` describes it.
+- **Item 9 is plain playback** (owner, 2026-12-10): the load loop and
+  nothing else. The measured hour it opened with for a day (owner,
+  2026-12-09) is menu item 10 now, and item 11 measures a real work; the
+  time either is on screen counts toward the aging total as item 9's does.
+  `docs/factory-aging-thermal.md` describes both.
 - **Aging summary** (item 9, after the key): the total as `h:mm:ss`, this
   session's part, the latched verdict (of aging and the system under it:
   frame rate, kernel faults, adapters, restarts, and what the thermal
-  sampler latched; the hardware test's result is not part of it), and the
-  QR pages of the thermal record, turned with Left and Right. With no
-  record yet it shows `FFT1|aging|<deviceID>|<total seconds>` as before.
-  The device ID in the code lets the phone refuse a scan from the unit
-  next to it.
+  sampler latched; the hardware test's result is not part of it), and
+  `FFT1|aging|<deviceID>|<total seconds>` as a QR. The device ID in the
+  code lets the phone refuse a scan from the unit next to it.
 - There is no minimum aging time.
 - **Aging plays music** (owner, 2026-12-07): the speaker-test clip
   (`burnin/speaker-test/`, 20 s, #557) loops on both speakers through boot
-  aging and item 9, at 40 % (quieter than the hardware test's 63 %: a line
+  aging and items 9 to 11, at 40 % (quieter than the hardware test's 63 %: a line
   of units ages side by side). It is not judged; a person on the line hears
   a unit that plays nothing, or one that buzzes. `ff1-burnin.sh` starts
   `unit-checks.sh aging-sound` when the reported screen is an aging one and
@@ -266,7 +267,8 @@ at 1/6, 1/2, 5/6) is no longer opened by the unit.
 ### 4.5 Page and script
 
 - **One page, one state machine.** `burnin/index.html` loses `?mode=`; its
-  states are `qr`, `boot-aging`, `menu`, `item-1`…`item-9`, `aging-summary`.
+  states are `qr`, `boot-aging`, `menu`, `item-1`…`item-11`, `aging-summary`,
+  `record-10`, `record-11`.
   The transitions are a pure function in `burnin.js`, tested in node.
 - **The loopback server gains two POSTs.** `python3 -m http.server` is
   replaced by a small script in `users/feralfile/scripts/`, same bind

@@ -13,10 +13,11 @@ page has to tell the script and the thermal sampler:
                                      the same file to know the report is
                                      fresh. Never the wall clock, which
                                      timesyncd may step on this boot.
-                                     With "run": "<id>" while menu item 9
-                                     wants a thermal run (none otherwise),
-                                     written the same way to
-                                     RUN_DIR/thermal.want for the thermal
+                                     With "run": "<id>" and "kind": "<kind>"
+                                     while a measured menu item wants a
+                                     thermal run (none otherwise), written
+                                     the same way, as "<id> <kind> <uptime>",
+                                     to RUN_DIR/thermal.want for the thermal
                                      sampler (ff1-thermal.py), which owns
                                      the run and follows the latest report.
   POST /run/hardware {"id": "<id>"}  run the unit checks. Written to
@@ -47,6 +48,7 @@ MAX_BODY = 1024  # bytes; every body is a few dozen
 SCREEN_RE = re.compile(r"^[a-z0-9-]{1,32}$")
 ID_RE = re.compile(r"^[a-z0-9]{1,32}$")
 PHASE_RE = re.compile(r"^[a-z]{1,12}$")
+KIND_RE = re.compile(r"^[a-z]{1,16}$")  # which measured item asks (ff1-thermal.py KINDS)
 RUN_RE = re.compile(r"^[a-z0-9]{6}$")  # a thermal run: six characters, so its QR prefix has one length
 
 
@@ -97,15 +99,18 @@ class Handler(SimpleHTTPRequestHandler):
                 screen = data.get("screen")
                 if not isinstance(screen, str) or not SCREEN_RE.match(screen):
                     return self.reply(400)
-                # The thermal run the page wants while item 9 shows, or none.
-                # A state, said again with every report, not a command: the
-                # sampler (ff1-thermal.py) follows the latest one.
-                run_id = data.get("run", "")
+                # The thermal run the page wants while a measured item
+                # shows, and its kind, or none. A state, said again with
+                # every report, not a command: the sampler (ff1-thermal.py)
+                # follows the latest one, and knows the kinds.
+                run_id, kind = data.get("run", ""), data.get("kind", "")
                 if not isinstance(run_id, str) or (run_id and not RUN_RE.match(run_id)):
+                    return self.reply(400)
+                if not isinstance(kind, str) or bool(run_id) != bool(kind) or (kind and not KIND_RE.match(kind)):
                     return self.reply(400)
                 up = uptime_seconds(self.uptime_file)
                 write_whole(os.path.join(self.run_dir, "screen"), f"{screen} {up}\n")
-                write_whole(os.path.join(self.run_dir, "thermal.want"), f"{run_id or '-'} {up}\n")
+                write_whole(os.path.join(self.run_dir, "thermal.want"), f"{run_id or '-'} {kind or '-'} {up}\n")
             elif self.path == "/run/hardware":
                 run_id = data.get("id")
                 if not isinstance(run_id, str) or not ID_RE.match(run_id):

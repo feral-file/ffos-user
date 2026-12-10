@@ -1,7 +1,7 @@
 // burnin.js: the logic of the factory test page (index.html), kept free of
 // the DOM so scripts/test-ff1-burnin.sh can run it in node. One boot entry
 // opens the page (docs/plans/factory-test-menu.md): the device QR, ten minutes
-// of aging, then a menu of nine tests that all return to the menu.
+// of aging, then a menu of eleven tests that all return to the menu.
 //
 // The page is served by ff1-burnin.sh's loopback HTTP server, next to
 // /status.json, which the script rewrites every few seconds: the unit-check
@@ -204,8 +204,13 @@ const ITEMS = [
   { n: 7, en: 'Hardware test', zh: '硬件测试' },
   { n: 8, en: 'Black/gray loop', zh: '黑灰循环' },
   { n: 9, en: 'Aging', zh: '老化测试' },
+  { n: 10, en: 'Stress test', zh: '压力测试' },
+  { n: 11, en: 'Artwork load', zh: '作品负载测试' },
 ];
-const HARDWARE_ITEM = 7, AGING_ITEM = 9;
+const HARDWARE_ITEM = 7, AGING_ITEM = 9, STRESS_ITEM = 10, ARTWORK_ITEM = 11;
+// The two measured items and the kind of thermal run each asks the sampler
+// for (ff1-thermal.py KINDS). Item 9 is plain playback and asks for none.
+const RUN_KINDS = { [STRESS_ITEM]: 'stress', [ARTWORK_ITEM]: 'artwork' };
 // The warm-up: the unit must have been on this long before the menu opens.
 // It is counted from the start of the session, when the QR first shows, so
 // the time a unit sits on the QR counts and boot aging only plays what is
@@ -230,7 +235,8 @@ function isSkip(typed) {
 }
 // The screens whose time counts as aging. ff1-burnin.sh keeps the same list
 // (AGING_SCREENS); the test compares the two.
-const AGING_SCREENS = ['boot-aging', `item-${AGING_ITEM}`];
+// A measured item loads the unit as aging does, so its time counts too.
+const AGING_SCREENS = ['boot-aging', `item-${AGING_ITEM}`, `item-${STRESS_ITEM}`, `item-${ARTWORK_ITEM}`];
 
 // initialState(status) -> where the page starts. A Chromium restart after
 // boot aging goes back to the menu; before it, or with no status, to the QR.
@@ -243,18 +249,25 @@ function initialState(status) {
 //   { type: 'aged' }              the warm-up is over
 //   { type: 'skip' }              SKIP_WORD was typed
 //   { type: 'checks-done' }       the unit checks of the open hardware test ended
+//   { type: 'run-over' }          the thermal run of the open measured item is over
 // Rules a later edit must keep:
 //   - a held key (auto-repeat) does nothing anywhere;
 //   - no key leaves boot aging (only SKIP_WORD does), and none leaves the
 //     hardware test while its checks run (busy): the brightness check must
 //     put the panel back;
 //   - the QR goes straight to the menu once the warm-up is already over;
-//   - every item returns to the menu with the cursor on the next one.
+//   - every item returns to the menu with the cursor on the next one;
+//   - a measured item (RUN_KINDS) ends on its record, by a key or by itself
+//     when its run is over, so a finished run waits there to be scanned.
 function step(state, ev) {
   const menu = cursor => ({ screen: 'menu', cursor, busy: false });
   if (ev.type === 'aged') return state.screen === 'boot-aging' ? menu(1) : state;
   if (ev.type === 'checks-done') {
     return state.screen === `item-${HARDWARE_ITEM}` && state.busy ? { ...state, busy: false } : state;
+  }
+  if (ev.type === 'run-over') {
+    const open = itemOf(state.screen);
+    return RUN_KINDS[open] ? { ...state, screen: `record-${open}`, page: 0 } : state;
   }
   if (ev.type === 'skip') return state.screen === 'qr' || state.screen === 'boot-aging' ? menu(1) : state;
   if (ev.type !== 'key' || ev.repeat) return state;
@@ -267,24 +280,33 @@ function step(state, ev) {
     if (ev.key === 'Enter') return { ...state, screen: `item-${state.cursor}`, busy: state.cursor === HARDWARE_ITEM };
     return state;
   }
-  if (s === 'aging-summary') {
+  if (s === 'aging-summary') return menu(Math.min(AGING_ITEM + 1, ITEMS.length));
+  const shown = recordOf(s);
+  if (shown !== null) {
     // Left and Right turn the pages of the thermal record's QR (ev.pages of
     // them); any other key leaves, as on every screen.
     const page = state.page || 0, pages = ev.pages || 0;
     if (ev.key === 'ArrowRight') return page + 1 < pages ? { ...state, page: page + 1 } : state;
     if (ev.key === 'ArrowLeft') return page > 0 ? { ...state, page: page - 1 } : state;
-    return menu(Math.min(AGING_ITEM + 1, ITEMS.length));
+    return menu(Math.min(shown + 1, ITEMS.length));
   }
   const n = itemOf(s);
   if (n === null || state.busy) return state;
-  if (n === AGING_ITEM) return { ...state, screen: 'aging-summary', page: 0 };
+  if (n === AGING_ITEM) return { ...state, screen: 'aging-summary' };
+  if (RUN_KINDS[n]) return { ...state, screen: `record-${n}`, page: 0 };
   return menu(Math.min(n + 1, ITEMS.length));
 }
 
 // itemOf('item-4') -> 4; null for any other screen.
 function itemOf(screen) {
-  const m = /^item-([1-9])$/.exec(screen);
-  return m ? Number(m[1]) : null;
+  const m = /^item-(\d{1,2})$/.exec(screen);
+  return m && ITEMS.some(it => it.n === Number(m[1])) ? Number(m[1]) : null;
+}
+// recordOf('record-10') -> 10, the measured item whose record shows; null
+// for any other screen.
+function recordOf(screen) {
+  const m = /^record-(\d{1,2})$/.exec(screen);
+  return m && RUN_KINDS[Number(m[1])] ? Number(m[1]) : null;
 }
 
 // --- the patterns ---------------------------------------------------------------
@@ -299,7 +321,7 @@ const GEOMETRY = {
 };
 
 // pattern(n, width, height) -> what item n draws on a width × height panel, in
-// panel pixels, or null for an item that is not a pattern (7, 8, 9):
+// panel pixels, or null for an item that is not a pattern (7 and up):
 //   { bg, fg, line, labelPx,
 //     circles: [{ label, cx, cy, r }],   r is the clear radius: the outline goes outside it
 //     box: { x, y, w, h } | null }       the clear zone: the line goes just outside it
@@ -355,15 +377,21 @@ function agingPayload(deviceId, totalSeconds) {
   return `FFT1|aging|${deviceId}|${Math.max(0, Math.floor(totalSeconds))}`;
 }
 
-// --- the thermal measurement (menu item 9) -----------------------------------------
-// Item 9 opens with a measured hour: three phases of a fixed load, run and
-// recorded by scripts/ff1-thermal.py, which owns the clock, the record and
-// the protective stops. The page asks for a run, shows the phase thermal.json
-// names, and draws the QR pages of the record. Each phase's load is here; its
-// length is the sampler's. LOAD_VERSION goes into every record: raise it with
-// any change to PHASE_PARAMS or to load/thermal/index.html, or records made
-// under different loads would be compared as one.
-const LOAD_VERSION = 1;
+// --- the measured items (menu items 10 and 11) ---------------------------------------
+// Each is a run of phases, run and recorded by scripts/ff1-thermal.py, which
+// owns the clock, the record and the protective stops (its KINDS has the
+// phases and their lengths). The page asks for a run of the item's kind,
+// shows the phase thermal.json names, and draws the QR pages of the record.
+// Each phase's load is here.
+//
+// LOAD_VERSIONS goes into every record and is what tells the two kinds
+// apart there (the QR has no other field for it): the two numbers must stay
+// different, and each must be raised with any change to its load
+// (PHASE_PARAMS and load/thermal/index.html for stress; ARTWORKS and the
+// works' files for artwork), or records made under different loads would be
+// compared as one. The records server names the phases by this number
+// (ff-factory-qc docs/spec.md). One line, in this form: ff1-burnin.sh reads it.
+const LOAD_VERSIONS = { stress: 1, artwork: 2 };
 const THERMAL_CLIP = '/burnin/load/clip-4096sq30-hevc10.mp4';
 const PHASE_PARAMS = {
   // Everything at once: compute and memory passes on the GPU, a worker on
@@ -375,10 +403,23 @@ const PHASE_PARAMS = {
   // No load: how fast the unit sheds heat.
   cooldown: { c: 0, m: 0, cpu: 0 },
 };
+// The work of the artwork load, a phase of its name: a real work as a
+// collector's unit shows it (why this one: docs/factory-aging-thermal.md).
+// A work posts no counters, so the page counts its frames (index.html
+// countWork). Another work is another entry here and a phase in
+// ff1-thermal.py KINDS.
+const ARTWORKS = {
+  // Transparent Grit, Dmitri Cherniak (three.js, fragment shaders): the GPU
+  // busy and the SoC near its power cap whatever the panel's size. It draws
+  // a new variation on every load; the work done does not change with it
+  // (docs/factory-aging-thermal.md), so the file is the published one.
+  grit: { src: '/burnin/load/transparent-grit/index.html' },
+};
 // thermal.json is rewritten every second for the whole session; older than
 // this on the page's clock, the sampler is dead.
 const THERMAL_STALE_SECONDS = 15;
 function thermalSrc(phase, runId) {
+  if (ARTWORKS[phase]) return ARTWORKS[phase].src;
   const params = PHASE_PARAMS[phase];
   if (!params) return null;
   const q = Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
@@ -406,10 +447,10 @@ function thermalPage(deviceId, record, page, totalSeconds) {
 }
 
 const api = {
-  LOAD_VERSION, PHASE_PARAMS, THERMAL_STALE_SECONDS, thermalSrc, newRunId, thermalPage,
+  LOAD_VERSIONS, PHASE_PARAMS, ARTWORKS, THERMAL_STALE_SECONDS, thermalSrc, newRunId, thermalPage,
   SLIDES_SECONDS, SEGMENTS, shuffled, START_SECONDS, REFRESH_SECONDS, WARMUP_SECONDS, LIMITS,
   emptyStats, fail, trackFreshness, staleFor, latchStatus, withRefresh, minFps, dropAllowance, recordSegment, recordVideo, verdict, hms, cornerFor, running, advanceUptime, uptimeAt,
-  ITEMS, HARDWARE_ITEM, AGING_ITEM, BOOT_AGING_SECONDS, bootAgingLeft, SKIP_WORD, typedAfter, isSkip, AGING_SCREENS, initialState, step, itemOf,
+  ITEMS, HARDWARE_ITEM, AGING_ITEM, STRESS_ITEM, ARTWORK_ITEM, RUN_KINDS, recordOf, BOOT_AGING_SECONDS, bootAgingLeft, SKIP_WORD, typedAfter, isSkip, AGING_SCREENS, initialState, step, itemOf,
   GEOMETRY, pattern, BLACK_GRAY_SECONDS, blackGrayAt, DEVICE_ID_RE, idPayload, agingPayload,
 };
 if (typeof module !== 'undefined') module.exports = api;

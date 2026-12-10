@@ -9,12 +9,12 @@ video { position: fixed; right: 0; bottom: 0; width: 25vw; }
 <canvas id="c"></canvas>
 <script>
 'use strict';
-// The load of the factory test's thermal measurement (menu item 9; the
+// The load of the factory test's thermal measurement (menu item 10, the stress test, and the cooldown of item 11; the
 // sampler is scripts/ff1-thermal.py). A fixed amount of work: nothing here
 // depends on the panel's size, on the window or on chance, so two units do
 // the same work and their rates compare. Any change to this file or to
 // burnin.js PHASE_PARAMS changes what the records mean: raise
-// burnin.js LOAD_VERSION with it.
+// burnin.js LOAD_VERSIONS with it.
 //
 // The query is the load (burnin.js thermalSrc builds it from PHASE_PARAMS):
 //   c=<compute passes a frame>  res=<side of the compute target, px>
