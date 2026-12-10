@@ -847,6 +847,10 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     // routing; retry it now that the real report has supplied the sources.
     const bool was_assumed=connectivity_assumed_;
     bool was_online=online_;online_=online;connectivity_known_=true;connectivity_assumed_=false;
+    if (online_) {
+      passive_softap_started_at_.reset();
+      passive_softap_cleared_ = false;
+    }
     const bool went_offline = was_online && !online_;
     if (went_offline && selected_ && presented_ && selected_->id == presented_->id &&
         !offline_slot_started_at_)
@@ -871,7 +875,23 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     // Legacy ready is a non-visible setup state, not a success title panel.
     if(state=="hidden" || (owner=="setup" && state=="ready")) {
       if(!overlay_.is_null() && overlay_["owner"]==owner)overlay_=nullptr;
-    } else { overlay_=p; if (!overlay().is_null()) release_input(); }
+    } else {
+      if (owner == "setup" && state == "softap_qr") {
+        const bool passive = p.contains("fields") && p["fields"].value("passive", false);
+        if (passive) {
+          // Anchor the 1-minute display window on the first passive join QR of
+          // this offline episode; subsequent SoftAP recheck blinks inherit it.
+          if (!passive_softap_started_at_) passive_softap_started_at_ = now_;
+        } else {
+          // Explicit setup (user-requested, attached phone, retry after failure)
+          // owns the screen immediately and starts fresh for any later episode.
+          passive_softap_started_at_.reset();
+          passive_softap_cleared_ = false;
+        }
+      }
+      overlay_=p;
+      if (!overlay().is_null()) release_input();
+    }
     ++revision_; return {{"outcome", "applied"}};
   }
   if (method == "input.dispatch") {
@@ -1044,8 +1064,12 @@ Json Playback::overlay() const {
   // to explain it, a held work would look frozen. The request stays stored
   // so a later hide by its owner still matches.
   if (overlay_.is_object() && overlay_panel(overlay_).empty()) return nullptr;
+  // feral-file#3635: on an offline unit with a ready saved work, the automatic
+  // Wi-Fi join QR shows for one minute after the episode's first raise, then
+  // clears and stays cleared across SoftAP recheck blinks.
   if (overlay_.is_object() && overlay_.value("owner", "") == "setup" &&
       overlay_.contains("fields") && overlay_["fields"].value("passive",false) && connectivity_known_ && !online_ &&
+      passive_softap_cleared_ &&
       (presented_ || (selected_ && selected_->frame_available && selected_->stage != "failed")))
     return nullptr;
   return overlay_;
@@ -1135,7 +1159,11 @@ void Playback::committed(const std::string& id) {
   selected_->navigation_committed = true; selected_->stage = "committed"; ++revision_;
 }
 void Playback::frame_ready(const std::string& id) {
-  if(selected_&&selected_->id==id&&selected_->stage=="committed")selected_->frame_available=true;
+  if (selected_ && selected_->id == id && selected_->stage == "committed") {
+    const bool had_overlay = !overlay().is_null();
+    selected_->frame_available = true;
+    if (had_overlay && overlay().is_null()) ++revision_;
+  }
 }
 void Playback::composed(const std::string& id, uint64_t display_revision,
                         const Json* transition_stage) {
@@ -1269,8 +1297,17 @@ void Playback::execute_schedule(int64_t wall_time_ms){
 void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
   wall_now_=wall_time_ms;
   sweep_documents();
-  if (!clock_started_) { selected_at_ = presented_at_ = pause_at_ = started_at_ = monotonic_ms; clock_started_ = true; }
+  if (!clock_started_) {
+    selected_at_ = presented_at_ = pause_at_ = started_at_ = monotonic_ms;
+    if (passive_softap_started_at_) passive_softap_started_at_ = monotonic_ms;
+    clock_started_ = true;
+  }
   now_ = monotonic_ms;
+  if (passive_softap_started_at_ && !passive_softap_cleared_ &&
+      now_ - *passive_softap_started_at_ >= passive_softap_display_ms) {
+    passive_softap_cleared_ = true;
+    ++revision_;
+  }
   // controld normally reports connectivity within seconds of start. If it
   // never does (crashed or stuck at boot), do not leave the wall black: start
   // as online, as the 3.1.0 player did on its own. Works load directly,
