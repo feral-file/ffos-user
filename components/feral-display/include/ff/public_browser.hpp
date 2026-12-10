@@ -99,6 +99,25 @@ class PublicBrowser {
   };
   std::deque<Submission> submissions_;
   bool capture_replay_ = false, mixed_cache_ = false, restart_on_online_ = false;
+  // Live network observation for online web artworks (feral-file#3635): collect
+  // observed GET/HEAD/OPTIONS URLs without fetching response bodies over CDP,
+  // then report once after the page settles so controld caches them directly.
+  struct ObservedRequest {
+    std::string url;
+    std::string method;
+  };
+  std::map<std::string, ObservedRequest> observed_in_flight_;
+  std::map<std::string, size_t> observed_index_;
+  Json observed_resources_ = Json::array();
+  std::string observed_entry_;
+  size_t observed_payload_bytes_ = 0;
+  bool observed_incomplete_ = false;
+  std::chrono::steady_clock::time_point last_observed_at_;
+  bool live_observed_emitted_ = false;
+  bool is_eligible_observed_request(const std::string& url, const std::string& method) const;
+  void record_observed_resource(const std::string& url, const std::string& method, int status,
+                                const std::string& redirect_to, const std::string& mime,
+                                const Json& raw_headers);
   // Set when the navigation carries `display_mode`: the request URL without it
   // (the key captures are stored under), the one with it, and the fit/crop value it was given.
   std::string unhinted_request_, hinted_request_;

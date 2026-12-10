@@ -375,10 +375,23 @@ func SourceKey(source string) string {
 // on this one record. Saving refreshes the cached artifact for all of
 // them, and deleting it removes the cached artifact for all of them (no
 // refcount, by design — see Store.DeleteItem's doc).
+// ObservedResource is one HTTP resource observed during live artwork playback
+// in feral-display, handed to offlinecache so controld can fetch and store its
+// bytes directly without spawning a second headless browser (feral-file#3635).
+type ObservedResource struct {
+	URL        string            `json:"url"`
+	Method     string            `json:"method"`
+	Status     int               `json:"status"`
+	RedirectTo string            `json:"redirectTo,omitempty"`
+	MimeType   string            `json:"mimeType,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+}
+
 type ItemRecord struct {
-	Capsule      *CapsuleRecord `json:"capsule,omitempty"`
-	LastPlayedAt time.Time      `json:"lastPlayedAt,omitempty"`
-	Automatic    bool           `json:"automatic,omitempty"`
+	Capsule         *CapsuleRecord `json:"capsule,omitempty"`
+	LastPlayedAt    time.Time      `json:"lastPlayedAt,omitempty"`
+	Automatic       bool           `json:"automatic,omitempty"`
+	OfflineFallback bool           `json:"offlineFallback,omitempty"`
 	// Item is the DP-1 playlist item as resolved by dp1.DP1. Item.Source
 	// is this record's identity (see SourceKey) and is never rewritten —
 	// replay interception keys on the original URL — which preserves the

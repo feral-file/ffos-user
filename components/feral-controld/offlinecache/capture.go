@@ -116,6 +116,13 @@ type Capturer interface {
 	Close() error
 }
 
+// ObservedCapturer fetches and stores a software artwork's resources from an
+// already-observed URL list reported by feral-display's live playback, without
+// launching a second headless browser (feral-file#3635).
+type ObservedCapturer interface {
+	CaptureObserved(ctx context.Context, item dp1playlist.PlaylistItem, entry string, observed []ObservedResource) (*ItemRecord, error)
+}
+
 type capturer struct {
 	downloader Downloader
 	dialer     wrapper.WebSocketDialer
@@ -460,7 +467,186 @@ func (c *capturer) Capture(ctx context.Context, item dp1playlist.PlaylistItem, c
 	return rec, nil
 }
 
+// CaptureObserved fetches and stores an already-observed list of HTTP resources
+// reported by feral-display during live playback, with no headless browser.
+// Every URL still passes through the guarded fetchClient, disk budget, and
+// BrowserPolicyVersion 2 header capture.
+func stripURLFragment(raw string) string {
+	before, _, _ := strings.Cut(raw, "#")
+	return before
+}
+
+func resolveObservedEntry(source, entry string, resources []Resource) string {
+	hasGet := func(target string) bool {
+		if target == "" {
+			return false
+		}
+		for _, r := range resources {
+			if r.EffectiveMethod() == go_http.MethodGet && r.URL == target {
+				return true
+			}
+		}
+		return false
+	}
+	entryClean := stripURLFragment(entry)
+	if hasGet(entryClean) {
+		return entryClean
+	}
+	sourceNoFrag := stripURLFragment(source)
+	if hasGet(sourceNoFrag) {
+		return sourceNoFrag
+	}
+	if srcURL, err := go_url.Parse(sourceNoFrag); err == nil && srcURL.Host != "" {
+		for _, r := range resources {
+			if r.EffectiveMethod() != go_http.MethodGet {
+				continue
+			}
+			if resURL, err := go_url.Parse(r.URL); err == nil && strings.EqualFold(resURL.Host, srcURL.Host) {
+				return r.URL
+			}
+		}
+	}
+	for _, r := range resources {
+		if r.EffectiveMethod() == go_http.MethodGet {
+			return r.URL
+		}
+	}
+	if entryClean != "" {
+		return entryClean
+	}
+	return sourceNoFrag
+}
+
+func (c *capturer) CaptureObserved(ctx context.Context, item dp1playlist.PlaylistItem, entry string, observed []ObservedResource) (*ItemRecord, error) {
+	if item.Source == "" {
+		return nil, fmt.Errorf("offline cache: item must have a source")
+	}
+	if len(observed) == 0 {
+		return nil, fmt.Errorf("offline cache: observed resource list is empty")
+	}
+	tracker := newCaptureTracker()
+	for _, obs := range observed {
+		if obs.URL == "" || isIgnoredCaptureURL(obs.URL) {
+			continue
+		}
+		method := strings.ToUpper(strings.TrimSpace(obs.Method))
+		if method == "" {
+			method = go_http.MethodGet
+		}
+		if method != go_http.MethodGet && method != go_http.MethodHead && method != go_http.MethodOptions {
+			continue
+		}
+		rawHeaders := obs.Headers
+		isRedirect := obs.Status >= go_http.StatusMultipleChoices && obs.Status < go_http.StatusBadRequest && obs.RedirectTo != ""
+		if rawHeaders == nil && method != go_http.MethodOptions && !isRedirect {
+			// GET/HEAD 2xx resources are refetched over HTTP below, where
+			// fetchAndStoreBody replaces HeaderFields and BrowserPolicyVersion
+			// from the real fetched response via captureBodyHeaders.
+			// OPTIONS preflights and 3xx redirects are not refetched, so a
+			// missing header map must stay nil and fail browser-policy validation.
+			rawHeaders = map[string]string{}
+		}
+		if rawHeaders != nil && isRedirect && headerValue(rawHeaders, "Location") == "" {
+			copied := make(map[string]string, len(rawHeaders)+1)
+			for k, v := range rawHeaders {
+				copied[k] = v
+			}
+			copied["Location"] = obs.RedirectTo
+			rawHeaders = copied
+		}
+		tracker.recordResource(observedResponse{
+			URL:                obs.URL,
+			Status:             obs.Status,
+			ContentType:        headerValue(rawHeaders, "Content-Type"),
+			SniffedContentType: obs.MimeType,
+			RedirectTo:         obs.RedirectTo,
+			Headers:            filterReplayableHeaders(rawHeaders),
+			RawHeaders:         rawHeaders,
+			Method:             method,
+		})
+	}
+	if len(tracker.order) == 0 {
+		return nil, fmt.Errorf("offline cache: no cacheable observed resources for %s", item.Source)
+	}
+	budget := c.newDiskBudget()
+	phaseCtx, phaseCancel := context.WithTimeout(ctx, captureFinalizeWindowDefault)
+	defer phaseCancel()
+	resources, coverage := c.resolveResources(ctx, phaseCtx, tracker, budget)
+	if len(resources) == 0 {
+		return nil, fmt.Errorf("offline cache: no resources resolved for %s", item.Source)
+	}
+	var missingPolicy []string
+	for _, r := range resources {
+		if r.BrowserPolicyVersion < deviceLocalBrowserPolicyVersion {
+			missingPolicy = append(missingPolicy, fmt.Sprintf("missing_replay_headers:%s", r.URL))
+		}
+	}
+	if len(missingPolicy) > 0 {
+		coverage.Complete = false
+		if coverage.Reason != "" {
+			coverage.Reason += "; "
+		}
+		coverage.Reason += strings.Join(missingPolicy, "; ")
+	}
+	entryURL := resolveObservedEntry(item.Source, entry, resources)
+	sourceNoFrag := stripURLFragment(item.Source)
+	if sourceNoFrag != "" && entryURL != "" && sourceNoFrag != entryURL {
+		hasSourceGet := false
+		for _, r := range resources {
+			if r.EffectiveMethod() == go_http.MethodGet && r.URL == sourceNoFrag {
+				hasSourceGet = true
+				break
+			}
+		}
+		if !hasSourceGet {
+			// Browser normalized source (e.g. bare IPFS CID trailing slash)
+			// without an HTTP 3xx; preserve a redirect alias so offline replay
+			// starting from item.Source resolves to the captured entry URL.
+			alias := Resource{
+				URL:                  sourceNoFrag,
+				Status:               go_http.StatusFound,
+				RedirectTo:           entryURL,
+				BrowserPolicyVersion: deviceLocalBrowserPolicyVersion,
+				HeaderFields:         []HeaderField{{Name: "Location", Value: entryURL}},
+			}
+			resources = append([]Resource{alias}, resources...)
+		}
+	}
+	rec := &ItemRecord{
+		Automatic:       isAutomaticCapture(ctx),
+		OfflineFallback: isAutomaticCapture(ctx),
+		Item:            item,
+		Entry:           entryURL,
+		Resources:       resources,
+		Coverage:        coverage,
+		CapturedAt:      c.clock.Now().UTC(),
+	}
+	// Never downgrade an explicit Keep that completed while this automatic
+	// capture was in flight.
+	if rec.Automatic {
+		if prev, loadErr := c.store.LoadItem(SourceKey(item.Source)); loadErr == nil && !prev.Automatic {
+			return prev, nil
+		}
+	}
+	// Preserve an existing complete, replay-ready offline fallback when an
+	// automatic refresh fails or comes back incomplete: never clobber working
+	// offline coverage with a partial replacement.
+	if rec.OfflineFallback && (!rec.Coverage.Complete || !allResourcesBrowserPolicyReady(rec.Resources)) {
+		if prev, loadErr := c.store.LoadItem(SourceKey(item.Source)); loadErr == nil &&
+			prev.Coverage.Complete && allResourcesBrowserPolicyReady(prev.Resources) {
+			return rec, nil
+		}
+	}
+	if err := c.store.SaveItem(rec); err != nil {
+		return nil, fmt.Errorf("offline cache: save observed item %s: %w", item.Source, err)
+	}
+	return rec, nil
+}
+
 func (c *capturer) Close() error {
+	if c.downloader == nil {
+		return nil
+	}
 	return c.downloader.Close()
 }
 

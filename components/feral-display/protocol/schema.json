@@ -1582,6 +1582,93 @@
             }
           ]
         },
+        "liveObserved": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "occurrence": {
+                  "type": "string",
+                  "maxLength": 64,
+                  "description": "Wire limit is 64 UTF-8 bytes, additionally enforced by peers.",
+                  "minLength": 1
+                },
+                "source": {
+                  "type": "string",
+                  "maxLength": 4096,
+                  "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                },
+                "entry": {
+                  "type": "string",
+                  "maxLength": 4096,
+                  "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                },
+                "incomplete": {
+                  "type": "boolean"
+                },
+                "resources": {
+                  "type": "array",
+                  "maxItems": 512,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "url": {
+                        "type": "string",
+                        "maxLength": 4096,
+                        "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                      },
+                      "method": {
+                        "enum": [
+                          "GET",
+                          "HEAD",
+                          "OPTIONS"
+                        ]
+                      },
+                      "status": {
+                        "type": "integer",
+                        "minimum": 200,
+                        "maximum": 399
+                      },
+                      "redirectTo": {
+                        "type": "string",
+                        "maxLength": 4096,
+                        "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                      },
+                      "mimeType": {
+                        "type": "string",
+                        "maxLength": 4096,
+                        "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                      },
+                      "headers": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string",
+                          "maxLength": 4096,
+                          "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                        }
+                      }
+                    },
+                    "required": [
+                      "url",
+                      "method",
+                      "status"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "occurrence",
+                "source",
+                "resources"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "schedule": {
           "anyOf": [
             {

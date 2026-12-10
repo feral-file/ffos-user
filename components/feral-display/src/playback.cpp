@@ -400,6 +400,7 @@ void Playback::select(bool recovering,bool skipping_failure) {
   eos_pending_ = false;
   const bool previous_autoplay_hold = selected_ && selected_->autoplay_hold;
   selected_.reset();
+  live_observed_ = nullptr;
   media_status_ = nullptr;
   engine_status_ = packaged_engine_;
   ++revision_;
@@ -1126,7 +1127,7 @@ Json Playback::snapshot(bool references) const {
           // list and step the queue in this order; it differs from document
           // order only while shuffled.
           {"order", state_.value("order", Json::array())},
-          {"context", state_["context"]}, {"overlay", overlay()}, {"online", online_}, {"connectivityKnown",connectivity_known_}, {"media",media_status_}, {"mediaPaused",media_paused()},
+          {"context", state_["context"]}, {"overlay", overlay()}, {"online", online_}, {"connectivityKnown",connectivity_known_}, {"media",media_status_}, {"mediaPaused",media_paused()}, {"liveObserved", live_observed_},
           {"schedule",std::move(schedule)},{"scheduleOutcome",state_.value("scheduleOutcome",Json(nullptr))},
           {"pendingUpdate",state_.value("pendingUpdate",Json(nullptr)).is_null()?Json(nullptr):Json{
             {"id",state_["pendingUpdate"]["id"]},{"itemCount",doc(state_["pendingUpdate"]["playlist"])["items"].size()}}},
@@ -1149,6 +1150,22 @@ void Playback::media_status(const std::string& id,const Json& status) {
   if(!selected_||selected_->id!=id||now_-media_status_at_<1000)return;
   media_status_=status;media_status_["occurrence"]=id;media_status_["sampledAtMs"]=wall_ms();
   ++revision_;media_status_at_=now_;
+}
+void Playback::live_observed(const std::string& id, const std::string& source, Json resources,
+                             bool incomplete, const std::string& entry) {
+  if (!selected_ || selected_->id != id) return;
+  // Hard aggregate cap far below the 4 MiB watchdog hello frame limit so a
+  // header-heavy artwork can never break player health probes (feral-file#3635).
+  static constexpr size_t kMaxLiveObservedBytes = 256 * 1024;
+  Json payload = {{"occurrence", id}, {"source", source}, {"resources", std::move(resources)}};
+  if (!entry.empty()) payload["entry"] = entry;
+  if (incomplete || payload.dump().size() > kMaxLiveObservedBytes) {
+    payload["resources"] = Json::array();
+    payload["incomplete"] = true;
+  }
+  if (payload == live_observed_) return;
+  live_observed_ = std::move(payload);
+  ++revision_;
 }
 void Playback::progress(const std::string& id) {
   if (selected_ && selected_->id == id) progress_at_ = now_;
