@@ -363,8 +363,8 @@ type Runtime struct {
 	ObservePlayback     func([]dp1playlist.PlaylistItem, int, bool)
 	ObserveLiveSoftware func(string, []ObservedResource)
 	SetCacheChanged     func(func())
-	Service         Service
-	KioskReplay     KioskReplay
+	Service             Service
+	KioskReplay         KioskReplay
 	// Store is the cache's store, for the onchfs materializer (the second
 	// producer of records; see Core).
 	Store Store
