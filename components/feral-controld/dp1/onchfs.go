@@ -75,6 +75,12 @@ func parseOnchfsSource(source string) (contentpath.Onchfs, bool) {
 // family closes that. A work with no provenance falls back to the
 // resolver's ordering (EVM first, Tezos only on confirmed EVM absence;
 // onchfs.Resolver).
+//
+// contract.chainId (DP-1 v1.2.0) is deliberately not read here. It names the
+// network of the token's contract, not where the work's files were written:
+// a token on Ethereum whose source is in the Base onchfs contract is
+// ordinary. Narrowing the lookup to the token's network would make such a
+// work unreadable, so every EVM chain is asked whatever chainId says.
 func onchfsItemSource(item dp1playlist.PlaylistItem) string {
 	o, ok := parseOnchfsSource(item.Source)
 	if !ok {

@@ -1,6 +1,7 @@
 #include "ff/public_browser.hpp"
 #include "ff/plain_text_layout.hpp"
 #include "ff/webgl_texture_ceiling.hpp"
+#include "ff/webgl_video_upload.hpp"
 #include "ff/sketch_startup.hpp"
 #include "ff/video_decode_fallback.hpp"
 
@@ -322,6 +323,15 @@ void PublicBrowser::message(const Json& m) {
     }
     if (!patterns.empty()) send("Fetch.enable", {{"patterns", patterns}}, child);
   };
+  auto enable_webgl = [&](const std::string& child) {
+    // Install in the artwork's world after Page.enable and before its first script.
+    send("Page.addScriptToEvaluateOnNewDocument", {{"source", webgl_texture_ceiling}}, child);
+    if (!software_video_) {
+      send("Page.addScriptToEvaluateOnNewDocument", {{"source", webgl_video_upload}}, child);
+      // Keep the console-triggered fallback for uploads we cannot stage.
+      send("Log.enable", {}, child);
+    }
+  };
   if (method == "Page.javascriptDialogOpening") {
     send("Page.handleJavaScriptDialog", {{"accept", false}}, session);
   } else if (method == "Target.attachedToTarget") {
@@ -332,11 +342,8 @@ void PublicBrowser::message(const Json& m) {
       send("Page.enable", {}, child);
       send("Page.addScriptToEvaluateOnNewDocument",
            {{"source", plain_text_layout}, {"worldName", "ff-plain-text-layout"}}, child);
-      // No worldName: the work reads the limit from its own world.
-      send("Page.addScriptToEvaluateOnNewDocument", {{"source", webgl_texture_ceiling}}, child);
+      enable_webgl(child);
       send("Network.enable", {}, child);
-      // GPU-side WebGL errors reach the host only as console entries.
-      if (!software_video_) send("Log.enable", {}, child);
       if (routed_document_) {
         send("Audits.enable", {}, child);
         send("Runtime.enable", {}, child);
@@ -378,18 +385,14 @@ void PublicBrowser::message(const Json& m) {
             "Dedicated-worker resource replay is tested; service-worker dependencies remain "
             "unverified.");
       }
-      if (type == "iframe")
-        enable_interception(child);
-      if (type == "iframe" && !software_video_) send("Log.enable", {}, child);
       // An out-of-process frame is its own target and draws on the same GPU.
       if (type == "iframe") {
-        // The script only runs in a target whose Page domain is enabled.
+        enable_interception(child);
         send("Page.enable", {}, child);
-        send("Page.addScriptToEvaluateOnNewDocument", {{"source", webgl_texture_ceiling}}, child);
-      }
-      if (type == "iframe")
+        enable_webgl(child);
         send("Target.setAutoAttach",
              {{"autoAttach", true}, {"waitForDebuggerOnStart", true}, {"flatten", true}}, child);
+      }
       send("Runtime.runIfWaitingForDebugger", {}, child);
     }
   } else if (routed_document_ && session == session_ && method == "Runtime.executionContextCreated") {

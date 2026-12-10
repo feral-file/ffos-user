@@ -20,9 +20,15 @@ for the current recovery contract; the native cutover replaces CDP monitoring.
   not evidence of CDP ownership. It now launches the native CEF host under Cage.
 - RAM critical remains 95%: restart after 15 seconds, reboot after 60 seconds.
   GPU recovery keeps its existing delayed escalation and cancellation contract.
-- CPU protection is a level-triggered native hold after ten seconds at 93 C,
-  cleared below 88 C. Reaffirm levels after host restarts; preserve durable
-  playback. Service-health recovery must never replace the current playlist.
+- Thermal protection (`thermal.go`) is a level-triggered native hold, on while
+  either part asks for it. The memory module: ten seconds at the critical
+  temperature its own sensor reports (`dimm.critical_temperature` in
+  `sysmetrics`), cleared 10 C below. It is the module's only protection; never
+  replace the sensor's limit with a constant measured on one unit. No reading
+  or no limit means no hold. The CPU: ten seconds at 93 C, cleared below 88 C,
+  a fallback above the 90 C the SoC firmware regulates to. Reaffirm the hold
+  after host restarts; preserve durable playback. Service-health recovery must
+  never replace the current playlist.
 - The controld OTA-stop exemption requires both `/run/feral-controld-ota-stop`
   and the updater lock; keep the marker aligned with ffos ota-control-state.sh.
 - SystemdWatchdog only sends sd_notify keepalives. Incident metrics are

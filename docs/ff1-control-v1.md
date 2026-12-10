@@ -836,8 +836,8 @@ Unknown commands fail closed: they are owner-only.
 
 | Tier | Commands |
 |---|---|
-| owner | everything not listed below; specifically `sshAccess`, `clearDisplayCache`, `factoryReset`, `startWifiSetup`, `updateToLatestVersion`, `setDeviceName`, `showPairingQRCode`, `getMintPairingSession`, `startMintPairingSession`, `joinMintPairingChannel`, `closeMintPairingSession`, `mintPairingApprovalDecision`, `setContentPolicy`, `setSeriesPlayback`, `analyticsToggle`, `betaFeaturesToggle`, `shutdown`, `sendKeyboardEvent`, `tapGesture`, `doubleTapGesture`, `longPressGesture`, `dragGesture`, `clickAndDragGesture`, `zoomGesture`, `cursorUpdate`, `disconnect`, `approveController`, `revokeController` (a controller may name only its own `ctl`, §5.5), `listControllers`, `registerController`, `releaseOwnership`, `setLanControl` |
-| controller | playback: `displayPlaylist`, `displayDefaultPlaylist`, `refreshArtwork`, `refreshPlaylist`, `checkStatus`, `moveToArtwork`, `updateIndex`, `setShuffle`, `setLoop`, `updateArtFraming`, `updateDisplaySettings`, `updateDefaultDuration`, `getRecentlyPlayed`, `playRecentlyPlayed`; status form (§9.1): `setStatusForm`, `getPlaylistItems`; offline cache: `downloadPlaylistItem`, `downloadPlaylist`, `clearPlaylistItemCache`, `clearPlaylistCache`, `getOfflineCacheStatus`; claim: `connect` (see below); device: `getDeviceStatus`, `deviceMetrics`, `rotate`, `setVolume`, `toggleMute`, `ddcPanelControl`, `ddcPanelStatus`, `setSleepSchedule`, `setSleepMode`, `sleepNow`, `wakeNow`, `reboot`, `runNetworkDiagnostics`, `getContentPolicy`, `getSeriesPlayback`, `uploadLogs` |
+| owner | everything not listed below; specifically `sshAccess`, `clearDisplayCache`, `factoryReset`, `startWifiSetup`, `updateToLatestVersion`, `setDeviceName`, `showPairingQRCode`, `getMintPairingSession`, `startMintPairingSession`, `joinMintPairingChannel`, `closeMintPairingSession`, `mintPairingApprovalDecision`, `setContentPolicy`, `setSeriesPlayback`, `analyticsToggle`, `betaFeaturesToggle`, `shutdown`, `disconnect`, `approveController`, `revokeController` (a controller may name only its own `ctl`, §5.5), `listControllers`, `registerController`, `releaseOwnership`, `setLanControl` |
+| controller | playback: `displayPlaylist`, `displayDefaultPlaylist`, `refreshArtwork`, `refreshPlaylist`, `checkStatus`, `moveToArtwork`, `updateIndex`, `setShuffle`, `setLoop`, `updateArtFraming`, `updateDisplaySettings`, `updateDefaultDuration`, `getRecentlyPlayed`, `playRecentlyPlayed`; status form (§9.1): `setStatusForm`, `getPlaylistItems`; offline cache: `downloadPlaylistItem`, `downloadPlaylist`, `clearPlaylistItemCache`, `clearPlaylistCache`, `getOfflineCacheStatus`; claim: `connect` (see below); device: `getDeviceStatus`, `deviceMetrics`, `rotate`, `setVolume`, `toggleMute`, `ddcPanelControl`, `ddcPanelStatus`, `setSleepSchedule`, `setSleepMode`, `sleepNow`, `wakeNow`, `reboot`, `runNetworkDiagnostics`, `getContentPolicy`, `getSeriesPlayback`, `uploadLogs`; input to the work on screen: `sendKeyboardEvent`, `tapGesture`, `doubleTapGesture`, `longPressGesture`, `dragGesture`, `clickAndDragGesture`, `zoomGesture`, `cursorUpdate` |
 | internal | never accepted from any external principal, owner included (`permission_denied`): `resolveRecentlyPlayed` (router-internal), `ping`, `mintPairingDisplay`, `setupDisplay` (controld → player paint/probe commands that would otherwise fall through to the player over CDP), and `ff1Envelope` (an envelope inside an envelope) |
 | display (§5.7) | not a tier but a role outside the table: `displayPlaylist` in the exact Play shape (§5.7), the relay v2 orientation query (`getDeviceStatus` with `{}`), and the self-revoke; everything else `permission_denied`. `control.Permits(principal, cmd, req)` decides it, in the authority and in the router's re-check |
 
@@ -848,8 +848,30 @@ did (playback, offline cache, status reads, rotate, volume, DDC, sleep and
 wake, reboot, network diagnostics, `uploadLogs`, which changes nothing on
 the device). What cannot be undone that way (wiping, a shell, Wi-Fi, an
 update, `shutdown`, which leaves the device off until someone presses its
-button, owner settings, input injection) is owner tier, on every route. A
-command added to the controller tier is checked against this test first.
+button, owner settings) is owner tier, on every route. A command added to
+the controller tier is checked against this test first.
+
+Input to the work on screen (keyboard, gestures, `cursorUpdate`) is in the
+set by a second test: it reaches nothing the set does not already reach.
+Each event goes to the player's `input.dispatch` for the presented work
+only, never to the OS (the player refuses it while an overlay, sleep or a
+pending composition holds the screen, and the browser shows no context
+menu), and `displayPlaylist` already lets anyone on the LAN put any page the
+owner's content policy admits on the screen. What input adds is limited to
+the presented work: user activation for that page, the links the work itself
+offers (a click can follow one to a page the content policy would not have
+cast; the policy is a viewing preference, not a security boundary), and the
+work's in-progress state (a drawing or a game the owner has under way),
+which a reload would discard anyway. Owner-only input protected little and kept every non-owner out of
+interactive works. On a network the owner does not trust, `setLanControl`
+closes the LAN to input and playback alike.
+
+Residual: input shares the router's global input rate bucket and its
+concurrency budget across all principals, so a LAN sender can hold that
+budget with held gestures and slow everyone's commands, owners included,
+without any outside resource. The owner's remedy is `setLanControl`, which
+the authority answers outside the router gate; if the LAN hub's own
+in-flight cap is also saturated, the owner sends it over the relay.
 
 `connect` is controller tier because every ff-app command, released and new,
 starts with it. Only an owner claims or rebinds: under the protocol (any
@@ -873,7 +895,8 @@ phantom entry, so a new command cannot ship without a tier.
 ### 7.2 Device states and plaintext policy
 
 The rule (feral-file#3551): on the device's own network, anyone may do what
-the next command can undo, the LAN-open set (the controller tier, §7.1).
+the next command can undo, and input to the work on screen, which reaches
+nothing more: the LAN-open set (the controller tier, §7.1).
 What cannot be undone is the owner's alone, by envelope, on every route.
 Off the network nothing happens without a grant. The owner can close the
 LAN to plaintext altogether with `setLanControl` (§5.5).
@@ -887,7 +910,7 @@ LAN to plaintext altogether with `setLanControl` (§5.5).
 The first-owner path in `legacy` needs nothing more in plaintext:
 `showPairingQRCode` puts the invitation on the physical screen, `connect`
 is in the LAN-open set, and `enroll` itself is an envelope (§5.1). Owner-tier
-plaintext (`sshAccess`, `factoryReset`, `startWifiSetup`, input injection,
+plaintext (`sshAccess`, `factoryReset`, `startWifiSetup`,
 `shutdown`, …) is refused on the LAN in every state, before an owner exists
 too (the one exception is a retired device's `factoryReset`, §8). The legacy relayer column is the pre-protocol behavior and is kept only
 for images that still configure a legacy relayer; images from the 3.0.0
@@ -1831,10 +1854,12 @@ and the ff1-cli test suite does the same with `jose`.
   `control.enabled=true`, so this is a development-build state only.
 - By design, anyone on the device's own network can run the LAN-open set on
   an owned device while the owner's switch is open: display art, change
-  playback and volume, sleep, wake, reboot, read status and receive the
-  status notifications (§9). Nothing in the set outlasts the next command,
-  except a DDC power off (VCP D6), which some panels cannot undo over DDC
-  (accepted). An
+  playback and volume, sleep, wake, reboot, send input to the work on
+  screen, read status and receive the status notifications (§9). Nothing in
+  the set outlasts the next command, except a DDC power off (VCP D6), which
+  some panels cannot undo over DDC, and input's effect on the presented
+  work's in-progress state (a drawing or game under way), which no command
+  restores (both accepted, §7.1). An
   owner who shares the network with people it does not trust (offices,
   hotels, museums) closes the switch (`setLanControl`, §5.5).
 - Residual, accepted: `lan.json` survives `releaseOwnership` (§5.5); the

@@ -126,7 +126,7 @@ Audit against revisions in `evidence/baseline.json`. This inventory is not an im
 | displayAt and schedule/boot intent | playlistschedule/scheduler.go, player/src/playback.cpp | Redesigned: host timer/persistence only; Go no longer executes cohorts | Scheduling regression suite, boot-ID, deferred supersession, storage lock |
 | Source refresh | playlist-refresher/refresher.go | Controld fetch/trust, native atomic update; no recast on unchanged items | Stale generation/outgoing presentation and timed refresh tests |
 | Reconnect after player failure | playerlink/reconcile.go, main.go | Runtime-instance replay of device intent; removed page-navigation recovery | FF1 controld restart retains exact occurrence; KILL/STOP restore playlist |
-| Watchdog events | feral-watchdog/player_health.go, cpu.go, systemd_service.go | Typed transient health levels; removed browser navigation | Host STOP recovery, thermal hold/release, race/policy tests |
+| Watchdog events | feral-watchdog/player_health.go, thermal.go, systemd_service.go | Typed transient health levels; removed browser navigation | Host STOP recovery, thermal hold/release, race/policy tests |
 | Screenshot | screenshot/native.go, hub/control.go | Compositor capture; enrolled-device protection preserved | Native capture 607×1080; enrolled HTTP endpoint refuses with 403 |
 | Readiness and OOM | player-ready-check.sh, ffos earlyoom-hook.sh | Native command-loop readiness; native process accounting | Active target, startup contract tests; OOM names inspected |
 

@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>FF1 thermal load</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}canvas{position:fixed;inset:0;width:100vw;height:100vh}
+#hud{position:fixed;left:16px;top:16px;color:#0f0;font:20px monospace;background:#000a;padding:6px 10px}</style>
+<canvas id="c"></canvas><div id="hud"></div>
+<script>
+// Query: ?gpu=<passes per frame, 0 = off>&cpu=<workers>&iter=<fbm octaves>&scale=<render scale>
+const q = new URLSearchParams(location.search);
+const GPU = +(q.get('gpu') ?? 4), CPU = +(q.get('cpu') ?? 0), ITER = +(q.get('iter') ?? 8), RES = +(q.get('res') ?? 2560), MEM = +(q.get('mem') ?? 0), CMEM = +(q.get('cmem') ?? 0), VID = q.get('video');
+const c = document.getElementById('c'), hud = document.getElementById('hud');
+const fit = () => { c.width = innerWidth; c.height = innerHeight; }; fit(); addEventListener('resize', fit);
+const gl = c.getContext('webgl2', { antialias: false, powerPreference: 'high-performance' });
+const vs = `#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p,0.,1.); }`;
+// Domain-warped fbm: ALU-heavy, no textures, the cost is ITER*~3 noise taps a pixel a pass.
+const fs = `#version 300 es
+precision highp float; uniform sampler2D m0,m1,m2,m3; uniform vec2 r; uniform float t; uniform float seed; out vec4 o;
+float h(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
+float n(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
+  return mix(mix(h(i),h(i+vec2(1,0)),f.x), mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x), f.y); }
+float fbm(vec2 p){ float a=.5, s=0.; for(int k=0;k<${ITER};k++){ s+=a*n(p); p=p*2.03+vec2(1.7,9.2); a*=.5; } return s; }
+void main(){ vec2 u = (gl_FragCoord.xy*2.-r)/min(r.x,r.y)*1.5 + seed;
+  vec2 w = vec2(fbm(u+t*.11), fbm(u+vec2(5.2,1.3)-t*.07));
+  vec2 w2 = vec2(fbm(u+3.*w+vec2(1.7,9.2)+t*.05), fbm(u+3.*w+vec2(8.3,2.8)));
+  float f = fbm(u+3.*w2);
+  vec3 col = mix(vec3(.05,.1,.35), vec3(.95,.55,.15), f);
+  col = mix(col, vec3(.9,.95,1.), dot(w2,w2)*.45); col = mix(col, vec3(.1,.6,.5), w.x*w.x*.5);
+  ${MEM>0?`for(int k=0;k<6;k++){ vec2 q2 = fract(u*float(k+3)*17.13+vec2(h(u+float(k)),h(u.yx-float(k)))); col += (texture(m0,q2).rgb+texture(m1,q2.yx).rgb+texture(m2,1.-q2).rgb+texture(m3,q2*.5).rgb-2.)*.004; }`:''}
+  o = vec4(col, 1./float(${Math.max(GPU,1)})); }`;
+function sh(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+const pr = gl.createProgram(); gl.attachShader(pr, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(pr); gl.useProgram(pr);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,3,-1,-1,3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.bindAttribLocation(pr, 0, 'p'); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const uR = gl.getUniformLocation(pr,'r'), uT = gl.getUniformLocation(pr,'t'), uS = gl.getUniformLocation(pr,'seed');
+gl.uniform2f(uR, RES, RES);
+const fb = gl.createFramebuffer(), ft = gl.createTexture(); gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, ft);
+gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, RES, RES); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, ft, 0);
+for(let k=0;k<4;k++){ gl.uniform1i(gl.getUniformLocation(pr,'m'+k), k); if(k<MEM || MEM>0){ gl.activeTexture(gl.TEXTURE0+k); gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  const S = k<MEM ? 4096 : 4, d = new Uint8Array(S*S*4); let x = 12345+k; for(let j=0;j<d.length;j+=4){ x = (x*1664525+1013904223)>>>0; d[j]=x>>>24; d[j+1]=x>>>16; d[j+2]=x>>>8; d[j+3]=255; }
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,S,S,0,gl.RGBA,gl.UNSIGNED_BYTE,d); gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT); gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.REPEAT); } }
+if(VID){ const v = document.createElement('video'); v.src = VID; v.muted = true; v.loop = true; v.autoplay = true; v.style.cssText='position:fixed;right:0;bottom:0;width:25vw;z-index:2'; document.body.appendChild(v); }
+gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+// CPU: workers in a tight integer/float loop, reporting loops a second (a throttled core does fewer).
+const src = CMEM ? `let n=0; const a=new Float64Array(8<<20), b=new Float64Array(8<<20); function burn(){ const e=performance.now()+200; while(performance.now()<e){ b.set(a); a.set(b); n++; } setTimeout(burn,0); }
+burn(); setInterval(()=>{ postMessage(n); n=0; },1000);` : `let n=0; function burn(){ const e=performance.now()+200; let x=1.1; while(performance.now()<e){ for(let k=0;k<20000;k++){ x=Math.sqrt(x*x+k)%7.3+1; } n++; } setTimeout(burn,0); }
+burn(); setInterval(()=>{ postMessage(n); n=0; },1000);`;
+const url = URL.createObjectURL(new Blob([src], {type:'text/javascript'}));
+const rates = new Array(CPU).fill(0);
+for(let k=0;k<CPU;k++){ const w = new Worker(url); w.onmessage = e => { rates[k] = e.data; }; }
+let frames = 0, last = performance.now(), fps = 0;
+window.__load = () => ({ fps, cpu: rates.reduce((a,b)=>a+b,0), w: c.width, h: c.height });
+function frame(ms){
+  if(GPU > 0){ gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.viewport(0,0,RES,RES); gl.uniform1f(uT, ms/1000); gl.enable(gl.SCISSOR_TEST); const T = RES/4; for(let k=0;k<GPU;k++){ gl.uniform1f(uS, k*.013); for(let ty=0;ty<4;ty++) for(let tx=0;tx<4;tx++){ gl.scissor(tx*T,ty*T,T,T); gl.drawArrays(gl.TRIANGLES,0,3); gl.flush(); } } gl.disable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null); gl.blitFramebuffer(0,0,RES,RES,0,0,c.width,c.height,gl.COLOR_BUFFER_BIT,gl.LINEAR); }
+  frames++; if(ms-last >= 1000){ fps = frames*1000/(ms-last); frames = 0; last = ms;
+    hud.textContent = `${RES}x${RES} mem=${MEM} gpu=${GPU} iter=${ITER} cpu=${CPU}  ${fps.toFixed(1)} fps  cpu ${window.__load().cpu}/s`;
+    fetch('/report?fps='+fps.toFixed(1)+'&cpu='+window.__load().cpu).catch(()=>{}); }
+  requestAnimationFrame(frame);
+}
+c.addEventListener('webglcontextlost', () => { hud.textContent = 'GPU CONTEXT LOST'; hud.style.color = '#f00'; fetch('/report?lost=1').catch(()=>{}); });
+requestAnimationFrame(frame);
+// Temperatures from the logger (t.json, rewritten every second), on a second line of the HUD.
+const th = document.createElement('div'); th.style.cssText='position:fixed;left:16px;top:56px;color:#ff0;font:26px monospace;background:#000c;padding:8px 12px;white-space:pre'; document.body.appendChild(th);
+setInterval(()=>fetch('/t.json?'+Date.now()).then(r=>r.json()).then(j=>{ th.textContent = j.lines.join('\n'); }).catch(()=>{}), 1000);
+</script>

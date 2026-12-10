@@ -155,8 +155,15 @@ func clearSeriesMarker(item dp1playlist.PlaylistItem) dp1playlist.PlaylistItem {
 // is only unique within one contract — feralfile-bot's F1 evidence on
 // ff-player#320 was exactly two different contracts sharing one numeric
 // seriesId being collapsed together (AC8 of feral-file/ffos-user#425).
+//
+// ChainID is the network the document names (DP-1 v1.2.0 contract.chainId),
+// "" when it names none. Chain is only a family: one address can hold a
+// different contract on each EVM network, so two series that differ in
+// chainId alone are two series (dp1#69). An absent chainId is never filled
+// in with a default network; such a series keys on the family as before.
 type SeriesGroupKey struct {
 	Chain    string
+	ChainID  string
 	Address  string
 	SeriesID dp1playlist.SeriesID
 }
@@ -173,7 +180,8 @@ func seriesGroupKey(item dp1playlist.PlaylistItem) (SeriesGroupKey, bool) {
 	if contract.SeriesID == nil {
 		return SeriesGroupKey{}, false
 	}
-	return SeriesGroupKey{Chain: contract.Chain, Address: contract.Address, SeriesID: *contract.SeriesID}, true
+	chainID, _ := contract.Network()
+	return SeriesGroupKey{Chain: contract.Chain, ChainID: chainID, Address: contract.Address, SeriesID: *contract.SeriesID}, true
 }
 
 // unresolvedSeriesGroup wraps a series item the walk could not expand — the

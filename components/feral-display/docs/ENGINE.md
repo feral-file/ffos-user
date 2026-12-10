@@ -10,14 +10,7 @@ decoder and presentation checks.
 
 [maintenance/cef-ff1.json](../maintenance/cef-ff1.json) pins the Linux x86-64
 CEF archive and SHA-256 consumed by [tools/build-ff1.sh](../tools/build-ff1.sh).
-The interim pin is [obs-rust release 8078](https://github.com/obs-rust/cef/releases/tag/8078),
-built from upstream CEF 156.0.8 and Chromium 156.0.8078.48 with H.264/AAC
-enabled and without the fork's OBS-specific patches. The 4K30 H.264 fixture
-used VA-API on FF1. The 4096×4096 H.264 fixture used software decoding.
-
-The intended replacement is an in-house upstream CEF build on a dedicated
-Linux runner, with the recipe, pinned inputs and any patches published so
-others can rebuild it. Before production distribution, confirm how the
+The FF1 SDK comes from the [Feral File CEF 158.0.7 release](https://github.com/feral-file/ff-display-cef/releases/tag/cef-158.0.7). It enables VA-API and proprietary codecs on Linux x86-64. Before production distribution, confirm how the
 dependency fits Canon's display-path licensing rule, audit required notices
 and source availability, and verify H.264/AAC patent coverage for the finished
 device and its updates. Those checks also apply to an in-house build.
@@ -72,6 +65,7 @@ semantics. Its codec coverage is a separate outstanding corpus check.
 | `NO_STACK_PROTECTOR` on process entry | CEF zygote changes the stack canary; [CEF #3912](https://github.com/chromiumembedded/cef/issues/3912) | Build using package hardening flags and exercise renderer forks/restarts |
 | Implicit DMA-BUF producer readiness | Mesa orders imported reads after producer fences; the host completes its GPU copy during the borrowed callback. External BeginFrames and per-turn admission prevent producer/callback backlog | `device-render-loop-check.mjs`, static image/input/GLB readiness, copy/pacing counters. [CEF #4313](https://github.com/chromiumembedded/cef/issues/4313) concerns missing NVIDIA producer fences; host polling does not repair missing fences |
 | WebGL limits reported as 8192 (`include/ff/webgl_texture_ceiling.hpp`) | The AMD GPU reports `MAX_TEXTURE_SIZE` 16384 with 512 MiB of dedicated memory; a work that sizes a shadow map from the limit ran ANGLE Vulkan out of device memory, lost its context and restarted the GPU process. A script in every artwork document and out-of-process frame clamps the texture, renderbuffer and cube-map limits. Worker contexts and WebGPU adapter limits are not covered | On new hardware or an engine/driver update, display `ethereum:0xC1739be27821FA207Ba62a52d31B851013e2Cb7F:63` with the script removed for 60 s; retire it if chromium.log shows no `GL_OUT_OF_MEMORY`. `tests/webgl_texture_ceiling_test.mjs` covers the script |
+| WebGL video upload (`include/ff/webgl_video_upload.hpp`) | On FF1, Chromium 156 and 158 fail to import VA-API frames into ANGLE Vulkan. Restarting with software decoding loses the first click. Hardware-mode documents stage six-argument RGBA unsigned-byte `texImage2D` video uploads through a reusable 2D canvas per video. This adds a frame copy. Explicitly disabled WebGL color conversion uses native uploads. Other paths retain the per-work fallback. | On engine or driver updates, try Hollow Ocean and Generic Mannequin Gets Flayed with fresh state and the script removed. Retire it when a single click produces moving frames through two loops with VA-API, no GL import errors and the same browser PID. |
 | Per-context bundled scheme factory | Global factory registration did not serve independently created request contexts | Image and plain/Draco/KTX2 GLB load under fresh contexts; artist contexts cannot navigate to the bundled renderer |
 
 There is no applied local Chromium patch yet. Do not describe the AMD workaround

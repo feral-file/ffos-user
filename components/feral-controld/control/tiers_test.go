@@ -109,6 +109,14 @@ func TestTierOfAndAllows(t *testing.T) {
 		TierOf(CmdSetLanControl) != TierOwner || TierOf(CmdCaptureScreenshot) != TierOwner {
 		t.Fatal("TierOf: LAN-open tier moves")
 	}
+	// Input to the work on screen is LAN-open: a displayPlaylist from the
+	// LAN can already put any page on the screen, so input adds nothing.
+	for _, cmd := range []string{"sendKeyboardEvent", "tapGesture", "doubleTapGesture", "longPressGesture",
+		"dragGesture", "clickAndDragGesture", "zoomGesture", "cursorUpdate"} {
+		if TierOf(cmd) != TierController {
+			t.Errorf("TierOf(%q) = %s, want controller (LAN-open input)", cmd, TierOf(cmd))
+		}
+	}
 	for _, tc := range []struct {
 		tier Tier
 		role Role
