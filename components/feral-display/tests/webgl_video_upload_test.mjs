@@ -14,6 +14,8 @@ for (const name of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
       videoWidth = 1920;
       videoHeight = 1080;
       readyState = 4;
+      currentSrc = 'first.mp4';
+      seeking = false;
     }
     class Canvas {
       constructor(width, height) {
@@ -29,6 +31,7 @@ for (const name of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
             assert.equal(this.globalCompositeOperation, 'copy');
             assert.deepEqual([x, y], [0, 0]);
             this.canvas.frame = video;
+            this.canvas.draws = (this.canvas.draws || 0) + 1;
             if (video.crossOriginBlocked) this.canvas.tainted = true;
           },
         };
@@ -50,11 +53,22 @@ for (const name of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
     assert.equal(first.frame, video);
     assert.equal(upload(), first);
     const second = new Video();
-    assert.equal(gl.texImage2D(...rgba, second)[5], first);
-    assert.equal(first.frame, second);
+    const other = gl.texImage2D(...rgba, second)[5];
+    assert.notEqual(other, first);
+    assert.equal(other.frame, second);
+    video.readyState = 1;
+    video.seeking = true;
+    assert.equal(upload(), first, 'loop seek must avoid the native NV12 import');
+    assert.equal(first.draws, 2, 'hold the last frame while seeking');
+    video.currentSrc = 'new.mp4';
+    assert.equal(upload(), video, 'never reuse the previous source during a seek');
+    video.seeking = false;
+    video.readyState = 4;
+    const changed = upload();
+    assert.notEqual(changed, first);
     video.videoHeight = 1920;
     const resized = upload();
-    assert.notEqual(resized, first);
+    assert.notEqual(resized, changed);
     assert.equal(resized.height, 1920);
     video.crossOriginBlocked = true;
     assert.throws(upload, /SecurityError/);

@@ -3,32 +3,41 @@
 namespace ff {
 // ANGLE Vulkan cannot import FF1's VA-API NV12 frames into GL directly.
 // Stage the observed texImage2D(video) overload through one RGBA surface per
-// document. This keeps the first play gesture and the hardware decoder alive.
+// video element. This keeps the first play gesture and the hardware decoder alive.
 inline constexpr char webgl_video_upload[] = R"JS((() => {
   const Canvas = globalThis.OffscreenCanvas;
   const Video = globalThis.HTMLVideoElement;
   if (!Canvas || !Video) return;
   const apply = Reflect.apply;
-  let scratch;
+  const surfaces = new WeakMap();
 
   function stage(video) {
     const width = video.videoWidth, height = video.videoHeight;
-    if (video.readyState < 2 || !width || !height) return video;
+    if (!width || !height) return video;
+    if (video.readyState < 2 && !video.seeking) return video;
     try {
-      if (!scratch || scratch.canvas.width !== width || scratch.canvas.height !== height) {
-        scratch = new Canvas(width, height).getContext('2d');
-        if (!scratch) return video;
+      let scratch = surfaces.get(video);
+      if (!scratch || scratch.canvas.width !== width || scratch.canvas.height !== height ||
+          scratch.source !== video.currentSrc) {
+        if (video.readyState < 2) return video;
+        const canvas = new Canvas(width, height);
+        const context = canvas.getContext('2d');
+        if (!context) return video;
         // A transparent frame must replace all pixels from the previous upload.
-        scratch.globalCompositeOperation = 'copy';
+        context.globalCompositeOperation = 'copy';
+        scratch = {canvas, context, source: video.currentSrc};
+        surfaces.set(video, scratch);
       }
-      if (!scratch.isContextLost()) {
-        scratch.drawImage(video, 0, 0);
+      if (!scratch.context.isContextLost()) {
+        // During a loop seek Chromium can still hand GL the old NV12 frame
+        // at HAVE_METADATA. Keep this video's last RGBA frame until the next one.
+        if (video.readyState >= 2) scratch.context.drawImage(video, 0, 0);
         return scratch.canvas;
       }
     } catch {
       // Leave validation and the existing software-decode fallback to Chromium and the host.
     }
-    scratch = undefined;
+    surfaces.delete(video);
     return video;
   }
 
@@ -46,7 +55,7 @@ inline constexpr char webgl_video_upload[] = R"JS((() => {
           return apply(real, this, [target, level, internal, format, type, frame]);
         } catch (error) {
           // WebGL rejects a cross-origin canvas. Never reuse the tainted surface.
-          scratch = undefined;
+          surfaces.delete(source);
           throw error;
         }
       },
