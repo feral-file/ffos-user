@@ -379,11 +379,12 @@ func SourceKey(source string) string {
 // in feral-display, handed to offlinecache so controld can fetch and store its
 // bytes directly without spawning a second headless browser (feral-file#3635).
 type ObservedResource struct {
-	URL        string `json:"url"`
-	Method     string `json:"method"`
-	Status     int    `json:"status"`
-	RedirectTo string `json:"redirectTo,omitempty"`
-	MimeType   string `json:"mimeType,omitempty"`
+	URL        string            `json:"url"`
+	Method     string            `json:"method"`
+	Status     int               `json:"status"`
+	RedirectTo string            `json:"redirectTo,omitempty"`
+	MimeType   string            `json:"mimeType,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
 }
 
 type ItemRecord struct {

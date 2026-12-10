@@ -118,7 +118,7 @@ type app struct {
 	ReplayInternet           *internetVerdict
 	OfflineCacheService      offlinecache.Service
 	OfflineCacheStaticServer offlinecache.StaticServer
-	observeLiveSoftware      func(string, []offlinecache.ObservedResource)
+	observeLiveSoftware      func(string, []offlinecache.ObservedResource) bool
 	// OfflineCacheNotifier's shutdown (its background WS-delivery worker,
 	// stopped via CloseWithin — see run's defer) is driven directly here
 	// rather than through OfflineCacheService: Service only holds it via
@@ -366,9 +366,6 @@ func (app *app) run(ctx context.Context, conf *config.Config) error {
 		var watchers sync.WaitGroup
 		watchers.Go(func() { app.SetupUI.Run(watchCtx, app.nativePlayer) })
 		watchers.Go(func() { app.kioskUA.Run(watchCtx) })
-		if app.observeLiveSoftware != nil {
-			watchers.Go(func() { watchLiveObservedSoftware(watchCtx, app.nativePlayer, app.observeLiveSoftware, app.Logger) })
-		}
 		defer func() { cancel(); watchers.Wait() }()
 		app.Mediator.SetConnectivityPlayer(app.nativePlayer)
 	}
@@ -571,6 +568,17 @@ func (app *app) run(ctx context.Context, conf *config.Config) error {
 			app.Logger.Error("Failed to start offline cache service", zap.Error(err))
 		} else {
 			defer app.OfflineCacheService.Stop()
+			// Start after OfflineCacheService.Start so an already-settled work
+			// held by feral-display across a controld restart is never dropped
+			// before the cache worker is accepting observations.
+			if app.nativePlayer != nil && app.observeLiveSoftware != nil {
+				liveCtx, liveCancel := context.WithCancel(ctx)
+				var liveWG sync.WaitGroup
+				liveWG.Go(func() {
+					watchLiveObservedSoftware(liveCtx, app.nativePlayer, app.observeLiveSoftware, app.Logger)
+				})
+				defer func() { liveCancel(); liveWG.Wait() }()
+			}
 		}
 	}
 	if app.OfflineCacheStaticServer != nil {
@@ -1139,7 +1147,7 @@ func initializeApp(
 	var offlineCacheRendererFactory func(offlinecache.MediaHealthRouting) mediahealth.Renderer
 	var offlineCacheAdmission offlinecache.AdmissionController
 	var offlineCacheStore offlinecache.Store
-	var observeLiveSoftware func(string, []offlinecache.ObservedResource)
+	var observeLiveSoftware func(string, []offlinecache.ObservedResource) bool
 	onchfsConfig := config.Get().OnchfsTuning(logger)
 	web3Config := config.Get().Web3Tuning(logger)
 	if offlineCacheConfig != nil && offlineCacheConfig.Enabled {

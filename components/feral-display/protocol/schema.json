@@ -1630,6 +1630,14 @@
                         "type": "string",
                         "maxLength": 4096,
                         "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                      },
+                      "headers": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string",
+                          "maxLength": 4096,
+                          "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                        }
                       }
                     },
                     "required": [

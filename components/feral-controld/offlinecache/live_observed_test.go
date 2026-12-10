@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +17,26 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/offlinecache"
 	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
 )
+
+type controllableClock struct {
+	wrapper.Clock
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *controllableClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *controllableClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+func (c *controllableClock) Since(t time.Time) time.Duration { return c.Now().Sub(t) }
 
 func TestCaptureObserved_NoHeadlessBrowser_OfflineFallbackSurvivesNoCache(t *testing.T) {
 	mux := http.NewServeMux()
@@ -61,9 +83,9 @@ func TestCaptureObserved_NoHeadlessBrowser_OfflineFallbackSurvivesNoCache(t *tes
 	defer svc.Stop()
 
 	type liveObserver interface {
-		ObserveLiveSoftware(string, []offlinecache.ObservedResource)
+		ObserveLiveSoftware(string, []offlinecache.ObservedResource) bool
 	}
-	svc.(liveObserver).ObserveLiveSoftware(item.Source, observed)
+	assert.True(t, svc.(liveObserver).ObserveLiveSoftware(item.Source, observed))
 
 	require.Eventually(t, func() bool {
 		return svc.HasReplayableItem(item.Source)
@@ -85,4 +107,164 @@ func TestCaptureObserved_NoHeadlessBrowser_OfflineFallbackSurvivesNoCache(t *tes
 	require.NoError(t, err)
 	require.Len(t, st.Items, 1)
 	assert.Equal(t, offlinecache.StateNotCached, st.Items[0].State)
+}
+
+func TestCaptureObserved_PreservesCORSHeadersOnPreflightsAndRedirects(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/target.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript")
+		w.Header().Set("Access-Control-Allow-Origin", "https://art.example")
+		_, _ = w.Write([]byte("export const x = 1;"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := offlinecache.NewStore(t.TempDir(), wrapper.NewOS(), wrapper.NewJSON(), zap.NewNop())
+	httpClient := wrapper.NewHTTPClient()
+	cap := offlinecache.NewCapturer(
+		nil, nil, httpClient, httpClient, publicResolver{}, store,
+		wrapper.NewJSON(), wrapper.NewIO(), wrapper.NewClock(), 0, zap.NewNop(),
+	)
+
+	item := dp1playlist.PlaylistItem{Source: srv.URL + "/redirect.js"}
+	withHeaders := []offlinecache.ObservedResource{
+		{
+			URL:    srv.URL + "/target.js",
+			Method: "OPTIONS",
+			Status: 204,
+			Headers: map[string]string{
+				"Access-Control-Allow-Origin":  "https://art.example",
+				"Access-Control-Allow-Methods": "GET, OPTIONS",
+			},
+		},
+		{
+			URL:        srv.URL + "/redirect.js",
+			Method:     "GET",
+			Status:     302,
+			RedirectTo: srv.URL + "/target.js",
+			Headers: map[string]string{
+				"Location":                    srv.URL + "/target.js",
+				"Access-Control-Allow-Origin": "https://art.example",
+			},
+		},
+		{
+			URL:      srv.URL + "/target.js",
+			Method:   "GET",
+			Status:   200,
+			MimeType: "application/javascript",
+			Headers: map[string]string{
+				"Content-Type":                "application/javascript",
+				"Access-Control-Allow-Origin": "https://art.example",
+			},
+		},
+	}
+
+	rec, err := cap.(offlinecache.ObservedCapturer).CaptureObserved(context.Background(), item, withHeaders)
+	require.NoError(t, err)
+	assert.True(t, rec.Coverage.Complete, "expected complete capture with replay headers, got: %s", rec.Coverage.Reason)
+	require.Len(t, rec.Resources, 3)
+
+	preflight := rec.Resources[0]
+	assert.Equal(t, "OPTIONS", preflight.Method)
+	assert.Equal(t, 2, preflight.BrowserPolicyVersion)
+	assert.Equal(t, "https://art.example", preflight.Headers["Access-Control-Allow-Origin"])
+	assert.Contains(t, preflight.HeaderFields, offlinecache.HeaderField{Name: "Access-Control-Allow-Origin", Value: "https://art.example"})
+
+	redir := rec.Resources[1]
+	assert.Equal(t, 302, redir.Status)
+	assert.Equal(t, 2, redir.BrowserPolicyVersion)
+	assert.Equal(t, "https://art.example", redir.Headers["Access-Control-Allow-Origin"])
+	assert.Contains(t, redir.HeaderFields, offlinecache.HeaderField{Name: "Location", Value: srv.URL + "/target.js"})
+	assert.Contains(t, redir.HeaderFields, offlinecache.HeaderField{Name: "Access-Control-Allow-Origin", Value: "https://art.example"})
+
+	// Headerless preflight/redirect must NOT be marked BrowserPolicyVersion 2 or Complete.
+	headerless := []offlinecache.ObservedResource{
+		{URL: srv.URL + "/target.js", Method: "OPTIONS", Status: 204},
+		{URL: srv.URL + "/redirect.js", Method: "GET", Status: 302, RedirectTo: srv.URL + "/target.js"},
+	}
+	incompleteRec, err := cap.(offlinecache.ObservedCapturer).CaptureObserved(context.Background(), item, headerless)
+	require.NoError(t, err)
+	assert.False(t, incompleteRec.Coverage.Complete)
+	for _, r := range incompleteRec.Resources {
+		assert.Zero(t, r.BrowserPolicyVersion)
+	}
+}
+
+func TestObserveLiveSoftware_RetriesPartialCaptureWithBackoffAndBeforeStartReturnsFalse(t *testing.T) {
+	var scriptFail atomic.Bool
+	scriptFail.Store(true)
+	var scriptCalls atomic.Int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/index.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html><script src=\"/sketch.js\"></script>"))
+	})
+	mux.HandleFunc("/sketch.js", func(w http.ResponseWriter, r *http.Request) {
+		scriptCalls.Add(1)
+		if scriptFail.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = w.Write([]byte("console.log('ok');"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	clk := &controllableClock{Clock: wrapper.NewClock(), now: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)}
+	store := offlinecache.NewStore(t.TempDir(), wrapper.NewOS(), wrapper.NewJSON(), zap.NewNop())
+	httpClient := wrapper.NewHTTPClient()
+	cap := offlinecache.NewCapturer(
+		nil, nil, httpClient, httpClient, publicResolver{}, store,
+		wrapper.NewJSON(), wrapper.NewIO(), clk, 0, zap.NewNop(),
+	)
+	svc := offlinecache.NewService(
+		store, nil, cap, nil, wrapper.NewJSON(), 0, 0, nil,
+		offlinecache.AdmissionOptions{Clock: clk}, zap.NewNop(),
+	)
+
+	type liveObserver interface {
+		ObserveLiveSoftware(string, []offlinecache.ObservedResource) bool
+	}
+	obs := svc.(liveObserver)
+	item := dp1playlist.PlaylistItem{Source: srv.URL + "/index.html"}
+	observed := []offlinecache.ObservedResource{
+		{URL: srv.URL + "/index.html", Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "text/html"}},
+		{URL: srv.URL + "/sketch.js", Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "application/javascript"}},
+	}
+
+	// Before Start, ObserveLiveSoftware must return false so the watcher keeps the occurrence.
+	assert.False(t, obs.ObserveLiveSoftware(item.Source, observed))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, svc.Start(ctx))
+	defer svc.Stop()
+
+	// First observation saves a partial fallback because /sketch.js returns 503.
+	assert.True(t, obs.ObserveLiveSoftware(item.Source, observed))
+	require.Eventually(t, func() bool {
+		rec, err := store.LoadItem(offlinecache.SourceKey(item.Source))
+		return err == nil && !rec.Coverage.Complete
+	}, 5*time.Second, 25*time.Millisecond)
+	assert.False(t, svc.HasReplayableItem(item.Source))
+
+	// Origin recovers; immediate retry is gated by backoff.
+	scriptFail.Store(false)
+	callsBefore := scriptCalls.Load()
+	assert.True(t, obs.ObserveLiveSoftware(item.Source, observed))
+	time.Sleep(150 * time.Millisecond)
+	assert.Equal(t, callsBefore, scriptCalls.Load(), "immediate retry should wait out backoff")
+
+	// Advance clock past backoff; next observation repairs the partial record.
+	clk.Advance(time.Minute)
+	assert.True(t, obs.ObserveLiveSoftware(item.Source, observed))
+	require.Eventually(t, func() bool {
+		return svc.HasReplayableItem(item.Source)
+	}, 5*time.Second, 25*time.Millisecond, "partial fallback should repair once origin recovers past backoff")
+
+	rec, err := store.LoadItem(offlinecache.SourceKey(item.Source))
+	require.NoError(t, err)
+	assert.True(t, rec.Coverage.Complete)
 }

@@ -252,7 +252,7 @@ void PublicBrowser::check_sketch_startup() {
 }
 void PublicBrowser::record_observed_resource(const std::string& raw_url, const std::string& raw_method,
                                              int status, const std::string& raw_redirect,
-                                             const std::string& mime) {
+                                             const std::string& mime, const Json& raw_headers) {
   if (raw_url.empty() || raw_url.size() > 8192 || observed_resources_.size() >= 512) return;
   auto strip_fragment = [](const std::string& u) {
     auto hash = u.find('#');
@@ -285,6 +285,31 @@ void PublicBrowser::record_observed_resource(const std::string& raw_url, const s
   Json entry = {{"url", url}, {"method", method}, {"status", status}};
   if (!redirect_to.empty()) entry["redirectTo"] = redirect_to;
   if (!mime.empty() && mime.size() <= 256) entry["mimeType"] = mime;
+  // Carry bounded original response headers so redirects and CORS preflights
+  // preserve Access-Control-Allow-* / Location / security headers on replay.
+  // If headers overflow bounds or contain invalid characters, omit the field
+  // so controld refuses to mark the response browser-ready rather than
+  // replaying truncated policy headers.
+  if (raw_headers.is_object()) {
+    Json headers = Json::object();
+    bool ok = true;
+    size_t total_bytes = 0;
+    for (const auto& [name, val] : raw_headers.items()) {
+      if (!val.is_string()) continue;
+      const auto& s = val.get_ref<const std::string&>();
+      if (name.find_first_of("\r\n:") != std::string::npos || s.find('\r') != std::string::npos) {
+        ok = false;
+        break;
+      }
+      total_bytes += name.size() + s.size();
+      if (headers.size() >= 128 || total_bytes > 64 * 1024) {
+        ok = false;
+        break;
+      }
+      headers[name] = s;
+    }
+    if (ok) entry["headers"] = std::move(headers);
+  }
 
   const auto key = method + "\n" + url;
   if (auto it = observed_index_.find(key); it != observed_index_.end()) {
@@ -534,7 +559,8 @@ void PublicBrowser::message(const Json& m) {
         const auto prev_status = redir.value("status", 0);
         const auto prev_method = observed_in_flight_.contains(key) ? observed_in_flight_[key].method : req_method;
         if (!prev_url.empty() && prev_status >= 300 && prev_status < 400 && !req_url.empty()) {
-          record_observed_resource(prev_url, prev_method, prev_status, req_url, "");
+          record_observed_resource(prev_url, prev_method, prev_status, req_url, "",
+                                   redir.value("headers", Json::object()));
         }
       }
       if (observed_in_flight_.size() < 2048) observed_in_flight_[key] = {req_url, req_method};
@@ -556,7 +582,8 @@ void PublicBrowser::message(const Json& m) {
         obs_method = it->second.method;
         observed_in_flight_.erase(it);
       }
-      record_observed_resource(obs_url, obs_method, response.value("status", 0), "", response.value("mimeType", ""));
+      record_observed_resource(obs_url, obs_method, response.value("status", 0), "",
+                               response.value("mimeType", ""), response.value("headers", Json::object()));
     }
     if (session != session_ || p.value("frameId", "") != main_frame_) return;
     const auto type = p.value("type", "");

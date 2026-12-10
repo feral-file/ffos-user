@@ -332,11 +332,12 @@ func (s Snapshot) Preconditions() *Preconditions {
 // PresentationURL reports device UI state, never an artist URL or credential.
 // The step=qr hint preserves older phones' claim-QR visibility inference.
 type ObservedResource struct {
-	URL        string `json:"url"`
-	Method     string `json:"method"`
-	Status     int    `json:"status"`
-	RedirectTo string `json:"redirectTo,omitempty"`
-	MimeType   string `json:"mimeType,omitempty"`
+	URL        string            `json:"url"`
+	Method     string            `json:"method"`
+	Status     int               `json:"status"`
+	RedirectTo string            `json:"redirectTo,omitempty"`
+	MimeType   string            `json:"mimeType,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
 }
 
 type LiveObserved struct {

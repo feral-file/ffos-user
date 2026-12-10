@@ -16,7 +16,7 @@ import (
 func watchLiveObservedSoftware(
 	ctx context.Context,
 	player *playerlink.Client,
-	observe func(string, []offlinecache.ObservedResource),
+	observe func(string, []offlinecache.ObservedResource) bool,
 	logger *zap.Logger,
 ) {
 	if player == nil || observe == nil {
@@ -31,7 +31,6 @@ func watchLiveObservedSoftware(
 			if lo == nil || lo.Occurrence == "" || lo.Occurrence == lastOccurrence || lo.Source == "" || len(lo.Resources) == 0 {
 				return
 			}
-			lastOccurrence = lo.Occurrence
 			resources := make([]offlinecache.ObservedResource, len(lo.Resources))
 			for i, r := range lo.Resources {
 				resources[i] = offlinecache.ObservedResource{
@@ -40,9 +39,12 @@ func watchLiveObservedSoftware(
 					Status:     r.Status,
 					RedirectTo: r.RedirectTo,
 					MimeType:   r.MimeType,
+					Headers:    r.Headers,
 				}
 			}
-			observe(lo.Source, resources)
+			if observe(lo.Source, resources) {
+				lastOccurrence = lo.Occurrence
+			}
 		})
 		if ctx.Err() != nil {
 			return

@@ -804,9 +804,21 @@ func (q *jobQueue) removeItems(keys map[string]bool) []captureJob {
 	return removed
 }
 
+const (
+	liveObservedRetryInitial = 30 * time.Second
+	liveObservedRetryMax     = 15 * time.Minute
+	liveObservedRetryMaxKeys = 2048
+)
+
+type liveObservedRetry struct {
+	nextAt time.Time
+	delay  time.Duration
+}
+
 type service struct {
 	storage          *storagePolicy
 	automatic        *playbackCache
+	liveRetry        map[string]liveObservedRetry // guarded by mu
 	onCacheChanged   func()
 	overBudgetLogged bool // worker-owned; reset when the store returns under budget
 	// There is at most one automatically queued/in-flight capture. An explicit
@@ -2662,6 +2674,10 @@ func (s *service) process(ctx context.Context, j captureJob) {
 		if s.automatic != nil {
 			s.automatic.completed(j.item.Source, err)
 		}
+		if len(j.observed) > 0 {
+			complete := err == nil && rec != nil && rec.Coverage.Complete && allResourcesBrowserPolicyReady(rec.Resources)
+			s.recordLiveObservedOutcome(j.sourceKey, complete)
+		}
 		if err != nil {
 			// Speculative failures never become controller download failures.
 			return
@@ -2734,29 +2750,77 @@ func (s *service) captureForClass(ctx context.Context, j captureJob) (*ItemRecor
 	return s.mediaCapturer.Capture(ctx, j.item)
 }
 
-// ObserveLiveSoftware queues a browser-free automatic offline capture for a
-// live online web artwork whose resources feral-display just observed. Skips
-// works that already have an explicit Keep or a fresh offline copy, and uses
-// ClassMedia admission because only plain HTTP GETs run (no headless browser).
-func (s *service) ObserveLiveSoftware(source string, observed []ObservedResource) {
-	if !s.started.Load() || source == "" || len(observed) == 0 || contentpath.IsDeviceLocalSource(source) {
+func (s *service) recordLiveObservedOutcome(key string, complete bool) {
+	now := s.clock.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if complete {
+		delete(s.liveRetry, key)
 		return
 	}
-	if !strings.HasPrefix(source, "http://") && !strings.HasPrefix(source, "https://") {
-		return
+	if s.liveRetry == nil {
+		s.liveRetry = make(map[string]liveObservedRetry)
 	}
-	key := SourceKey(source)
-	if rec, err := s.store.LoadItem(key); err == nil {
-		// Never overwrite an explicit Keep; skip if an offline-ready copy exists.
-		if !rec.Automatic || rec.freshForPlayback(s.clock.Now()) {
-			return
+	if len(s.liveRetry) >= liveObservedRetryMaxKeys {
+		for k, entry := range s.liveRetry {
+			if !now.Before(entry.nextAt) {
+				delete(s.liveRetry, k)
+			}
+		}
+		if len(s.liveRetry) >= liveObservedRetryMaxKeys {
+			s.liveRetry = make(map[string]liveObservedRetry)
 		}
 	}
+	delay := liveObservedRetryInitial
+	if prev, ok := s.liveRetry[key]; ok && prev.delay > 0 {
+		delay = min(prev.delay*2, liveObservedRetryMax)
+	}
+	s.liveRetry[key] = liveObservedRetry{
+		nextAt: now.Add(delay),
+		delay:  delay,
+	}
+}
+
+// ObserveLiveSoftware queues a browser-free automatic offline capture for a
+// live online web artwork whose resources feral-display just observed. Returns
+// false only when the service is not started yet so the watcher retains the
+// occurrence until startup completes. Skips works that already have an explicit
+// Keep or a complete, replay-ready offline fallback, and retries partial or
+// unusable automatic captures with bounded backoff.
+func (s *service) ObserveLiveSoftware(source string, observed []ObservedResource) bool {
+	if !s.started.Load() {
+		return false
+	}
+	if source == "" || len(observed) == 0 || contentpath.IsDeviceLocalSource(source) {
+		return true
+	}
+	if !strings.HasPrefix(source, "http://") && !strings.HasPrefix(source, "https://") {
+		return true
+	}
+	now := s.clock.Now()
+	key := SourceKey(source)
+	if rec, err := s.store.LoadItem(key); err == nil {
+		// Never overwrite an explicit Keep; skip only when an automatic copy is
+		// complete and browser-policy ready for offline replay.
+		if !rec.Automatic || (rec.Coverage.Complete && rec.freshForPlayback(now) && allResourcesBrowserPolicyReady(rec.Resources)) {
+			s.mu.Lock()
+			delete(s.liveRetry, key)
+			s.mu.Unlock()
+			return true
+		}
+	}
+	s.mu.Lock()
+	if retry, ok := s.liveRetry[key]; ok && now.Before(retry.nextAt) {
+		s.mu.Unlock()
+		return true
+	}
+	s.mu.Unlock()
 	epoch := s.currentEpoch(key)
 	_, err := s.enqueueCaptureWithObserved(dp1playlist.PlaylistItem{Source: source}, epoch, ClassMedia, true, observed)
 	if err != nil {
 		s.logger.Debug("offline cache: live-observed software capture skipped", zap.String("source", truncateSourceForLog(source)), zap.Error(err))
 	}
+	return true
 }
 
 // enforceDiskLimit evicts oldest-first (via evictDownTo, preferring

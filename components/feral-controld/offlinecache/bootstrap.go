@@ -361,7 +361,7 @@ type Runtime struct {
 	// ObservePlayback must be wired before Start. It only retains a bounded
 	// snapshot; the service worker performs all background work.
 	ObservePlayback     func([]dp1playlist.PlaylistItem, int, bool)
-	ObserveLiveSoftware func(string, []ObservedResource)
+	ObserveLiveSoftware func(string, []ObservedResource) bool
 	SetCacheChanged     func(func())
 	Service             Service
 	KioskReplay         KioskReplay
@@ -544,7 +544,7 @@ func Bootstrap(
 	worker := svc.(*service)
 	worker.storage = storage
 	var observePlayback func([]dp1playlist.PlaylistItem, int, bool)
-	var observeLiveSoftware func(string, []ObservedResource)
+	var observeLiveSoftware func(string, []ObservedResource) bool
 	if opts.AutomaticPlayback {
 		worker.automatic = &playbackCache{s: worker}
 		observePlayback = worker.automatic.observe

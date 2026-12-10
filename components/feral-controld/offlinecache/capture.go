@@ -490,20 +490,34 @@ func (c *capturer) CaptureObserved(ctx context.Context, item dp1playlist.Playlis
 		if method != go_http.MethodGet && method != go_http.MethodHead && method != go_http.MethodOptions {
 			continue
 		}
-		res := Resource{
-			BrowserPolicyVersion: 2,
-			URL:                  obs.URL,
-			Status:               obs.Status,
-			RedirectTo:           obs.RedirectTo,
-			SniffedContentType:   obs.MimeType,
+		rawHeaders := obs.Headers
+		isRedirect := obs.Status >= go_http.StatusMultipleChoices && obs.Status < go_http.StatusBadRequest && obs.RedirectTo != ""
+		if rawHeaders == nil && method != go_http.MethodOptions && !isRedirect {
+			// GET/HEAD 2xx resources are refetched over HTTP below, where
+			// fetchAndStoreBody replaces HeaderFields and BrowserPolicyVersion
+			// from the real fetched response via captureBodyHeaders.
+			// OPTIONS preflights and 3xx redirects are not refetched, so a
+			// missing header map must stay nil and fail browser-policy validation.
+			rawHeaders = map[string]string{}
 		}
-		if method != go_http.MethodGet {
-			res.Method = method
+		if rawHeaders != nil && isRedirect && headerValue(rawHeaders, "Location") == "" {
+			copied := make(map[string]string, len(rawHeaders)+1)
+			for k, v := range rawHeaders {
+				copied[k] = v
+			}
+			copied["Location"] = obs.RedirectTo
+			rawHeaders = copied
 		}
-		if obs.RedirectTo != "" {
-			res.HeaderFields = []HeaderField{{Name: "Location", Value: obs.RedirectTo}}
-		}
-		tracker.addObserved(res)
+		tracker.recordResource(observedResponse{
+			URL:                obs.URL,
+			Status:             obs.Status,
+			ContentType:        headerValue(rawHeaders, "Content-Type"),
+			SniffedContentType: obs.MimeType,
+			RedirectTo:         obs.RedirectTo,
+			Headers:            filterReplayableHeaders(rawHeaders),
+			RawHeaders:         rawHeaders,
+			Method:             method,
+		})
 	}
 	if len(tracker.order) == 0 {
 		return nil, fmt.Errorf("offline cache: no cacheable observed resources for %s", item.Source)
@@ -514,6 +528,19 @@ func (c *capturer) CaptureObserved(ctx context.Context, item dp1playlist.Playlis
 	resources, coverage := c.resolveResources(ctx, phaseCtx, tracker, budget)
 	if len(resources) == 0 {
 		return nil, fmt.Errorf("offline cache: no resources resolved for %s", item.Source)
+	}
+	var missingPolicy []string
+	for _, r := range resources {
+		if r.BrowserPolicyVersion < deviceLocalBrowserPolicyVersion {
+			missingPolicy = append(missingPolicy, fmt.Sprintf("missing_replay_headers:%s", r.URL))
+		}
+	}
+	if len(missingPolicy) > 0 {
+		coverage.Complete = false
+		if coverage.Reason != "" {
+			coverage.Reason += "; "
+		}
+		coverage.Reason += strings.Join(missingPolicy, "; ")
 	}
 	rec := &ItemRecord{
 		Automatic:       isAutomaticCapture(ctx),
@@ -1106,27 +1133,6 @@ func newCaptureTracker() *captureTracker {
 		failures:      make(map[string]string),
 		pending:       make(map[string]struct{}),
 	}
-}
-
-// addObserved seeds the tracker directly from a live-observed resource entry
-// without requiring a CDP requestId lifecycle. Respects the same resource/URL
-// bounds as CDP capture.
-func (t *captureTracker) addObserved(res Resource) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if len(res.URL) > MaxCaptureResourceURLBytes || len(res.RedirectTo) > MaxCaptureResourceURLBytes {
-		t.overflow++
-		return
-	}
-	key := resourceKey(res.EffectiveMethod(), res.URL)
-	if _, exists := t.resources[key]; !exists {
-		if len(t.order) >= MaxCaptureResources {
-			t.overflow++
-			return
-		}
-		t.order = append(t.order, key)
-	}
-	t.resources[key] = res
 }
 
 // isIgnoredCaptureURL excludes page-internal URL schemes that are always

@@ -112,7 +112,8 @@ class PublicBrowser {
   std::chrono::steady_clock::time_point last_observed_at_;
   bool live_observed_emitted_ = false;
   void record_observed_resource(const std::string& url, const std::string& method, int status,
-                                const std::string& redirect_to, const std::string& mime);
+                                const std::string& redirect_to, const std::string& mime,
+                                const Json& raw_headers);
   // Set when the navigation carries `display_mode`: the request URL without it
   // (the key captures are stored under), the one with it, and the fit/crop value it was given.
   std::string unhinted_request_, hinted_request_;
