@@ -124,8 +124,9 @@ int main(int argc, char** argv) {
       p.committed(a); check(p.desired()->stage == "loading", "Stale callback ignored");
       p.committed(b); p.presented(b);
       const auto rev_before_obs = p.revision();
-      p.live_observed(b, "https://example.org/b", ff::Json::array({{{"url","https://example.org/b"},{"method","GET"},{"status",200}}}));
+      p.live_observed(b, "https://example.org/b#edition=1", ff::Json::array({{{"url","https://example.org/b"},{"method","GET"},{"status",200}}}), false, "https://example.org/b");
       check(p.revision() > rev_before_obs && p.snapshot()["liveObserved"]["occurrence"] == b &&
+            p.snapshot()["liveObserved"]["entry"] == "https://example.org/b" &&
             p.snapshot()["liveObserved"]["resources"].size() == 1,
             "Live-observed network resources publish on snapshot for the active occurrence");
       // Oversized live-observed payloads are capped and marked incomplete so

@@ -120,7 +120,7 @@ type Capturer interface {
 // already-observed URL list reported by feral-display's live playback, without
 // launching a second headless browser (feral-file#3635).
 type ObservedCapturer interface {
-	CaptureObserved(ctx context.Context, item dp1playlist.PlaylistItem, observed []ObservedResource) (*ItemRecord, error)
+	CaptureObserved(ctx context.Context, item dp1playlist.PlaylistItem, entry string, observed []ObservedResource) (*ItemRecord, error)
 }
 
 type capturer struct {
@@ -471,7 +471,53 @@ func (c *capturer) Capture(ctx context.Context, item dp1playlist.PlaylistItem, c
 // reported by feral-display during live playback, with no headless browser.
 // Every URL still passes through the guarded fetchClient, disk budget, and
 // BrowserPolicyVersion 2 header capture.
-func (c *capturer) CaptureObserved(ctx context.Context, item dp1playlist.PlaylistItem, observed []ObservedResource) (*ItemRecord, error) {
+func stripURLFragment(raw string) string {
+	before, _, _ := strings.Cut(raw, "#")
+	return before
+}
+
+func resolveObservedEntry(source, entry string, resources []Resource) string {
+	hasGet := func(target string) bool {
+		if target == "" {
+			return false
+		}
+		for _, r := range resources {
+			if r.EffectiveMethod() == go_http.MethodGet && r.URL == target {
+				return true
+			}
+		}
+		return false
+	}
+	entryClean := stripURLFragment(entry)
+	if hasGet(entryClean) {
+		return entryClean
+	}
+	sourceNoFrag := stripURLFragment(source)
+	if hasGet(sourceNoFrag) {
+		return sourceNoFrag
+	}
+	if srcURL, err := go_url.Parse(sourceNoFrag); err == nil && srcURL.Host != "" {
+		for _, r := range resources {
+			if r.EffectiveMethod() != go_http.MethodGet {
+				continue
+			}
+			if resURL, err := go_url.Parse(r.URL); err == nil && strings.EqualFold(resURL.Host, srcURL.Host) {
+				return r.URL
+			}
+		}
+	}
+	for _, r := range resources {
+		if r.EffectiveMethod() == go_http.MethodGet {
+			return r.URL
+		}
+	}
+	if entryClean != "" {
+		return entryClean
+	}
+	return sourceNoFrag
+}
+
+func (c *capturer) CaptureObserved(ctx context.Context, item dp1playlist.PlaylistItem, entry string, observed []ObservedResource) (*ItemRecord, error) {
 	if item.Source == "" {
 		return nil, fmt.Errorf("offline cache: item must have a source")
 	}
@@ -542,14 +588,45 @@ func (c *capturer) CaptureObserved(ctx context.Context, item dp1playlist.Playlis
 		}
 		coverage.Reason += strings.Join(missingPolicy, "; ")
 	}
+	entryURL := resolveObservedEntry(item.Source, entry, resources)
+	sourceNoFrag := stripURLFragment(item.Source)
+	if sourceNoFrag != "" && entryURL != "" && sourceNoFrag != entryURL {
+		hasSourceGet := false
+		for _, r := range resources {
+			if r.EffectiveMethod() == go_http.MethodGet && r.URL == sourceNoFrag {
+				hasSourceGet = true
+				break
+			}
+		}
+		if !hasSourceGet {
+			// Browser normalized source (e.g. bare IPFS CID trailing slash)
+			// without an HTTP 3xx; preserve a redirect alias so offline replay
+			// starting from item.Source resolves to the captured entry URL.
+			alias := Resource{
+				URL:                  sourceNoFrag,
+				Status:               go_http.StatusFound,
+				RedirectTo:           entryURL,
+				BrowserPolicyVersion: deviceLocalBrowserPolicyVersion,
+				HeaderFields:         []HeaderField{{Name: "Location", Value: entryURL}},
+			}
+			resources = append([]Resource{alias}, resources...)
+		}
+	}
 	rec := &ItemRecord{
 		Automatic:       isAutomaticCapture(ctx),
 		OfflineFallback: isAutomaticCapture(ctx),
 		Item:            item,
-		Entry:           item.Source,
+		Entry:           entryURL,
 		Resources:       resources,
 		Coverage:        coverage,
 		CapturedAt:      c.clock.Now().UTC(),
+	}
+	// Never downgrade an explicit Keep that completed while this automatic
+	// capture was in flight.
+	if rec.Automatic {
+		if prev, loadErr := c.store.LoadItem(SourceKey(item.Source)); loadErr == nil && !prev.Automatic {
+			return prev, nil
+		}
 	}
 	// Preserve an existing complete, replay-ready offline fallback when an
 	// automatic refresh fails or comes back incomplete: never clobber working

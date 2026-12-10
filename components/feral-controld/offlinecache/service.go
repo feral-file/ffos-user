@@ -685,6 +685,7 @@ type captureJob struct {
 	// live artwork fetch; captureForClass feeds them directly to CaptureObserved
 	// (plain streamed HTTP GETs, no headless browser).
 	observed       []ObservedResource
+	observedEntry  string
 	queuedNotified chan struct{}
 }
 
@@ -2409,10 +2410,10 @@ func (s *service) enqueue(item dp1playlist.PlaylistItem, epoch uint64, class Med
 }
 
 func (s *service) enqueueCapture(item dp1playlist.PlaylistItem, epoch uint64, class MediaClass, automatic bool) (enqueueOutcome, error) {
-	return s.enqueueCaptureWithObserved(item, epoch, class, automatic, nil)
+	return s.enqueueCaptureWithObserved(item, epoch, class, automatic, "", nil)
 }
 
-func (s *service) enqueueCaptureWithObserved(item dp1playlist.PlaylistItem, epoch uint64, class MediaClass, automatic bool, observed []ObservedResource) (enqueueOutcome, error) {
+func (s *service) enqueueCaptureWithObserved(item dp1playlist.PlaylistItem, epoch uint64, class MediaClass, automatic bool, observedEntry string, observed []ObservedResource) (enqueueOutcome, error) {
 	if !s.started.Load() {
 		return enqueueClearWon, ErrServiceNotStarted
 	}
@@ -2497,7 +2498,7 @@ func (s *service) enqueueCaptureWithObserved(item dp1playlist.PlaylistItem, epoc
 		}
 		s.automaticIntents[key] = intent
 	}
-	s.queue.push(captureJob{sourceKey: key, item: item, class: class, automatic: intent, previousState: previousState, previousSource: previousSource, previouslyTracked: previouslyTracked, observed: observed, queuedNotified: queuedNotified})
+	s.queue.push(captureJob{sourceKey: key, item: item, class: class, automatic: intent, previousState: previousState, previousSource: previousSource, previouslyTracked: previouslyTracked, observed: observed, observedEntry: observedEntry, queuedNotified: queuedNotified})
 	s.mu.Unlock()
 
 	// Notified only AFTER the commit above, never before it. An earlier
@@ -2646,7 +2647,15 @@ func (s *service) process(ctx context.Context, j captureJob) {
 	s.captureMu.Lock()
 	var rec *ItemRecord
 	err := captureCtx.Err()
-	if err == nil {
+	if err == nil && j.automatic != nil && j.automatic.Load() {
+		// Recheck persisted Keep ownership under captureMu so an automatic
+		// observation that raced a completed DownloadItem never downgrades the
+		// explicit Keep to automatic/offlineFallback.
+		if prev, loadErr := s.store.LoadItem(j.sourceKey); loadErr == nil && !prev.Automatic {
+			rec = prev
+		}
+	}
+	if err == nil && rec == nil {
 		rec, err = s.captureForClass(captureCtx, j)
 	}
 	// Close the explicit-download upgrade window atomically with publishing
@@ -2778,7 +2787,7 @@ func (s *service) captureForClass(ctx context.Context, j captureJob) (*ItemRecor
 		if !ok {
 			return nil, fmt.Errorf("offline cache: capturer does not support live-observed capture")
 		}
-		return obs.CaptureObserved(ctx, j.item, j.observed)
+		return obs.CaptureObserved(ctx, j.item, j.observedEntry, j.observed)
 	}
 	if j.class == ClassSoftware {
 		return s.capturer.Capture(ctx, j.item, s.captureWindowMs)
@@ -2817,8 +2826,8 @@ func (s *service) recordLiveObservedOutcome(key string, complete bool) {
 	}
 }
 
-func observedMatchesRecord(observed []ObservedResource, resources []Resource) bool {
-	obsKeys := make(map[string]struct{}, len(observed))
+func observedMatchesRecord(source string, observed []ObservedResource, rec *ItemRecord) bool {
+	obsKeys := make(map[string]struct{}, len(observed)+1)
 	for _, obs := range observed {
 		if obs.URL == "" || isIgnoredCaptureURL(obs.URL) {
 			continue
@@ -2835,8 +2844,12 @@ func observedMatchesRecord(observed []ObservedResource, resources []Resource) bo
 	if len(obsKeys) == 0 {
 		return true
 	}
-	recKeys := make(map[string]struct{}, len(resources))
-	for _, res := range resources {
+	sourceNoFrag := stripURLFragment(source)
+	if sourceNoFrag != "" && rec.Entry != "" && sourceNoFrag != rec.Entry {
+		obsKeys[resourceKey("GET", sourceNoFrag)] = struct{}{}
+	}
+	recKeys := make(map[string]struct{}, len(rec.Resources))
+	for _, res := range rec.Resources {
 		recKeys[resourceKey(res.EffectiveMethod(), res.URL)] = struct{}{}
 	}
 	if len(obsKeys) != len(recKeys) {
@@ -2857,7 +2870,7 @@ func observedMatchesRecord(observed []ObservedResource, resources []Resource) bo
 // Keep, honors the session clear barrier, refreshes automatic fallbacks when
 // the observed resource set changes or ages past bounded revalidation, and
 // retries partial or unusable automatic captures with bounded backoff.
-func (s *service) ObserveLiveSoftware(source string, observed []ObservedResource) bool {
+func (s *service) ObserveLiveSoftware(source, entry string, observed []ObservedResource) bool {
 	if !s.started.Load() {
 		return false
 	}
@@ -2882,6 +2895,7 @@ func (s *service) ObserveLiveSoftware(source string, observed []ObservedResource
 			// playlist arrives, instead of letting automaticCaptureContext cancel
 			// it against an empty source list.
 			s.automatic.pendingLiveSource = source
+			s.automatic.pendingLiveEntry = entry
 			s.automatic.pendingLiveObserved = append([]ObservedResource(nil), observed...)
 			s.automatic.mu.Unlock()
 			return true
@@ -2904,7 +2918,7 @@ func (s *service) ObserveLiveSoftware(source string, observed []ObservedResource
 			return true
 		}
 		if rec.Coverage.Complete && rec.freshForPlayback(now) && allResourcesBrowserPolicyReady(rec.Resources) &&
-			observedMatchesRecord(observed, rec.Resources) && now.Sub(rec.CapturedAt) < liveObservedRefreshInterval {
+			observedMatchesRecord(source, observed, rec) && now.Sub(rec.CapturedAt) < liveObservedRefreshInterval {
 			s.mu.Lock()
 			delete(s.liveRetry, key)
 			s.mu.Unlock()
@@ -2917,7 +2931,7 @@ func (s *service) ObserveLiveSoftware(source string, observed []ObservedResource
 		return true
 	}
 	s.mu.Unlock()
-	_, err := s.enqueueCaptureWithObserved(dp1playlist.PlaylistItem{Source: source}, epoch, ClassMedia, true, observed)
+	_, err := s.enqueueCaptureWithObserved(dp1playlist.PlaylistItem{Source: source}, epoch, ClassMedia, true, entry, observed)
 	if err != nil {
 		s.logger.Debug("offline cache: live-observed software capture skipped", zap.String("source", truncateSourceForLog(source)), zap.Error(err))
 	}

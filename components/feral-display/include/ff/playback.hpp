@@ -131,7 +131,7 @@ class Playback {
   // once after the work settles so controld can cache it offline without
   // spawning a second headless browser.
   void live_observed(const std::string& occurrence, const std::string& source, Json resources,
-                     bool incomplete = false);
+                     bool incomplete = false, const std::string& entry = {});
   void release_input();
   void defer_input_release(bool defer);
  private:

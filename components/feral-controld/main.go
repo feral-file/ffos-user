@@ -118,7 +118,7 @@ type app struct {
 	ReplayInternet           *internetVerdict
 	OfflineCacheService      offlinecache.Service
 	OfflineCacheStaticServer offlinecache.StaticServer
-	observeLiveSoftware      func(string, []offlinecache.ObservedResource) bool
+	observeLiveSoftware      func(string, string, []offlinecache.ObservedResource) bool
 	// OfflineCacheNotifier's shutdown (its background WS-delivery worker,
 	// stopped via CloseWithin — see run's defer) is driven directly here
 	// rather than through OfflineCacheService: Service only holds it via
@@ -1147,7 +1147,7 @@ func initializeApp(
 	var offlineCacheRendererFactory func(offlinecache.MediaHealthRouting) mediahealth.Renderer
 	var offlineCacheAdmission offlinecache.AdmissionController
 	var offlineCacheStore offlinecache.Store
-	var observeLiveSoftware func(string, []offlinecache.ObservedResource) bool
+	var observeLiveSoftware func(string, string, []offlinecache.ObservedResource) bool
 	onchfsConfig := config.Get().OnchfsTuning(logger)
 	web3Config := config.Get().Web3Tuning(logger)
 	if offlineCacheConfig != nil && offlineCacheConfig.Enabled {

@@ -109,6 +109,7 @@ class PublicBrowser {
   std::map<std::string, ObservedRequest> observed_in_flight_;
   std::map<std::string, size_t> observed_index_;
   Json observed_resources_ = Json::array();
+  std::string observed_entry_;
   size_t observed_payload_bytes_ = 0;
   bool observed_incomplete_ = false;
   std::chrono::steady_clock::time_point last_observed_at_;

@@ -16,7 +16,7 @@ import (
 func watchLiveObservedSoftware(
 	ctx context.Context,
 	player *playerlink.Client,
-	observe func(string, []offlinecache.ObservedResource) bool,
+	observe func(string, string, []offlinecache.ObservedResource) bool,
 	logger *zap.Logger,
 ) {
 	if player == nil || observe == nil {
@@ -49,7 +49,7 @@ func watchLiveObservedSoftware(
 					Headers:    r.Headers,
 				}
 			}
-			if observe(lo.Source, resources) {
+			if observe(lo.Source, lo.Entry, resources) {
 				lastOccurrence = lo.Occurrence
 			}
 		})

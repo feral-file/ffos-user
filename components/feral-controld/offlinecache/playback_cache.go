@@ -30,6 +30,7 @@ type playbackCache struct {
 	attempts            map[string]automaticAttempt
 	touched             string
 	pendingLiveSource   string
+	pendingLiveEntry    string
 	pendingLiveObserved []ObservedResource
 }
 
@@ -159,11 +160,11 @@ func (p *playbackCache) prepare(ctx context.Context) {
 	p.touched = current
 	generation, barrier := p.generation, p.clearBarrier
 	sources := append(slices.Clone(p.sources[p.index:]), p.sources[:p.index]...)
-	pendingSource, pendingObs := p.pendingLiveSource, p.pendingLiveObserved
-	p.pendingLiveSource, p.pendingLiveObserved = "", nil
+	pendingSource, pendingEntry, pendingObs := p.pendingLiveSource, p.pendingLiveEntry, p.pendingLiveObserved
+	p.pendingLiveSource, p.pendingLiveEntry, p.pendingLiveObserved = "", "", nil
 	p.mu.Unlock()
 	if pendingSource != "" && len(pendingObs) > 0 && slices.Contains(sources, pendingSource) {
-		p.s.ObserveLiveSoftware(pendingSource, pendingObs)
+		p.s.ObserveLiveSoftware(pendingSource, pendingEntry, pendingObs)
 	}
 	now := p.s.clock.Now()
 	if touch {

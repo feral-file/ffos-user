@@ -1152,12 +1152,13 @@ void Playback::media_status(const std::string& id,const Json& status) {
   ++revision_;media_status_at_=now_;
 }
 void Playback::live_observed(const std::string& id, const std::string& source, Json resources,
-                             bool incomplete) {
+                             bool incomplete, const std::string& entry) {
   if (!selected_ || selected_->id != id) return;
   // Hard aggregate cap far below the 4 MiB watchdog hello frame limit so a
   // header-heavy artwork can never break player health probes (feral-file#3635).
   static constexpr size_t kMaxLiveObservedBytes = 256 * 1024;
   Json payload = {{"occurrence", id}, {"source", source}, {"resources", std::move(resources)}};
+  if (!entry.empty()) payload["entry"] = entry;
   if (incomplete || payload.dump().size() > kMaxLiveObservedBytes) {
     payload["resources"] = Json::array();
     payload["incomplete"] = true;

@@ -83,9 +83,9 @@ func TestCaptureObserved_NoHeadlessBrowser_OfflineFallbackSurvivesNoCache(t *tes
 	defer svc.Stop()
 
 	type liveObserver interface {
-		ObserveLiveSoftware(string, []offlinecache.ObservedResource) bool
+		ObserveLiveSoftware(string, string, []offlinecache.ObservedResource) bool
 	}
-	assert.True(t, svc.(liveObserver).ObserveLiveSoftware(item.Source, observed))
+	assert.True(t, svc.(liveObserver).ObserveLiveSoftware(item.Source, item.Source, observed))
 
 	require.Eventually(t, func() bool {
 		return svc.HasReplayableItem(item.Source)
@@ -159,7 +159,7 @@ func TestCaptureObserved_PreservesCORSHeadersOnPreflightsAndRedirects(t *testing
 		},
 	}
 
-	rec, err := cap.(offlinecache.ObservedCapturer).CaptureObserved(context.Background(), item, withHeaders)
+	rec, err := cap.(offlinecache.ObservedCapturer).CaptureObserved(context.Background(), item, srv.URL+"/target.js", withHeaders)
 	require.NoError(t, err)
 	assert.True(t, rec.Coverage.Complete, "expected complete capture with replay headers, got: %s", rec.Coverage.Reason)
 	require.Len(t, rec.Resources, 3)
@@ -182,7 +182,7 @@ func TestCaptureObserved_PreservesCORSHeadersOnPreflightsAndRedirects(t *testing
 		{URL: srv.URL + "/target.js", Method: "OPTIONS", Status: 204},
 		{URL: srv.URL + "/redirect.js", Method: "GET", Status: 302, RedirectTo: srv.URL + "/target.js"},
 	}
-	incompleteRec, err := cap.(offlinecache.ObservedCapturer).CaptureObserved(context.Background(), item, headerless)
+	incompleteRec, err := cap.(offlinecache.ObservedCapturer).CaptureObserved(context.Background(), item, srv.URL+"/target.js", headerless)
 	require.NoError(t, err)
 	assert.False(t, incompleteRec.Coverage.Complete)
 	for _, r := range incompleteRec.Resources {
@@ -225,7 +225,7 @@ func TestObserveLiveSoftware_RetriesPartialCaptureWithBackoffAndBeforeStartRetur
 	)
 
 	type liveObserver interface {
-		ObserveLiveSoftware(string, []offlinecache.ObservedResource) bool
+		ObserveLiveSoftware(string, string, []offlinecache.ObservedResource) bool
 	}
 	obs := svc.(liveObserver)
 	item := dp1playlist.PlaylistItem{Source: srv.URL + "/index.html"}
@@ -235,7 +235,7 @@ func TestObserveLiveSoftware_RetriesPartialCaptureWithBackoffAndBeforeStartRetur
 	}
 
 	// Before Start, ObserveLiveSoftware must return false so the watcher keeps the occurrence.
-	assert.False(t, obs.ObserveLiveSoftware(item.Source, observed))
+	assert.False(t, obs.ObserveLiveSoftware(item.Source, item.Source, observed))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -243,7 +243,7 @@ func TestObserveLiveSoftware_RetriesPartialCaptureWithBackoffAndBeforeStartRetur
 	defer svc.Stop()
 
 	// First observation saves a partial fallback because /sketch.js returns 503.
-	assert.True(t, obs.ObserveLiveSoftware(item.Source, observed))
+	assert.True(t, obs.ObserveLiveSoftware(item.Source, item.Source, observed))
 	require.Eventually(t, func() bool {
 		rec, err := store.LoadItem(offlinecache.SourceKey(item.Source))
 		return err == nil && !rec.Coverage.Complete
@@ -253,13 +253,13 @@ func TestObserveLiveSoftware_RetriesPartialCaptureWithBackoffAndBeforeStartRetur
 	// Origin recovers; immediate retry is gated by backoff.
 	scriptFail.Store(false)
 	callsBefore := scriptCalls.Load()
-	assert.True(t, obs.ObserveLiveSoftware(item.Source, observed))
+	assert.True(t, obs.ObserveLiveSoftware(item.Source, item.Source, observed))
 	time.Sleep(150 * time.Millisecond)
 	assert.Equal(t, callsBefore, scriptCalls.Load(), "immediate retry should wait out backoff")
 
 	// Advance clock past backoff; next observation repairs the partial record.
 	clk.Advance(time.Minute)
-	assert.True(t, obs.ObserveLiveSoftware(item.Source, observed))
+	assert.True(t, obs.ObserveLiveSoftware(item.Source, item.Source, observed))
 	require.Eventually(t, func() bool {
 		return svc.HasReplayableItem(item.Source)
 	}, 5*time.Second, 25*time.Millisecond, "partial fallback should repair once origin recovers past backoff")
@@ -312,7 +312,7 @@ func TestObserveLiveSoftware_RefreshesOnDependencyChangeAndHonorsClearAndPromoti
 	defer svc.Stop()
 
 	type liveObserver interface {
-		ObserveLiveSoftware(string, []offlinecache.ObservedResource) bool
+		ObserveLiveSoftware(string, string, []offlinecache.ObservedResource) bool
 	}
 	obs := svc.(liveObserver)
 	srcA := srv.URL + "/art"
@@ -327,7 +327,7 @@ func TestObserveLiveSoftware_RefreshesOnDependencyChangeAndHonorsClearAndPromoti
 		{URL: srcA, Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "text/html"}},
 		{URL: srv.URL + "/v2.js", Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "application/javascript"}},
 	}
-	assert.True(t, obs.ObserveLiveSoftware(srcA, v1Obs))
+	assert.True(t, obs.ObserveLiveSoftware(srcA, srcA, v1Obs))
 	require.Eventually(t, func() bool {
 		rec, err := store.LoadItem(offlinecache.SourceKey(srcA))
 		if err != nil {
@@ -337,7 +337,7 @@ func TestObserveLiveSoftware_RefreshesOnDependencyChangeAndHonorsClearAndPromoti
 		return ok
 	}, 5*time.Second, 20*time.Millisecond)
 
-	assert.True(t, obs.ObserveLiveSoftware(srcA, v2Obs))
+	assert.True(t, obs.ObserveLiveSoftware(srcA, srcA, v2Obs))
 	require.Eventually(t, func() bool {
 		rec, err := store.LoadItem(offlinecache.SourceKey(srcA))
 		if err != nil {
@@ -349,7 +349,7 @@ func TestObserveLiveSoftware_RefreshesOnDependencyChangeAndHonorsClearAndPromoti
 
 	// F5: explicit ClearItem suppresses repopulation for that source.
 	require.NoError(t, svc.ClearItem(srcA))
-	assert.True(t, obs.ObserveLiveSoftware(srcA, v2Obs))
+	assert.True(t, obs.ObserveLiveSoftware(srcA, srcA, v2Obs))
 	time.Sleep(150 * time.Millisecond)
 	assert.False(t, svc.HasReplayableItem(srcA), "cleared item must not be repopulated by live observation")
 
@@ -360,10 +360,10 @@ func TestObserveLiveSoftware_RefreshesOnDependencyChangeAndHonorsClearAndPromoti
 		_, _ = w.Write([]byte("<!doctype html>fresh"))
 	})
 	freshA := srv.URL + "/art-fresh"
-	assert.True(t, obs.ObserveLiveSoftware(freshA, []offlinecache.ObservedResource{
+	assert.True(t, obs.ObserveLiveSoftware(freshA, freshA, []offlinecache.ObservedResource{
 		{URL: freshA, Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "text/html"}},
 	}))
-	assert.True(t, obs.ObserveLiveSoftware(srcB, []offlinecache.ObservedResource{
+	assert.True(t, obs.ObserveLiveSoftware(srcB, srcB, []offlinecache.ObservedResource{
 		{URL: srcB, Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "text/html"}},
 	}))
 	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: freshA}))
@@ -434,7 +434,7 @@ func TestObserveLiveSoftware_PreservesWorkingFallbackWhenRefreshFails(t *testing
 	defer svc.Stop()
 
 	type liveObserver interface {
-		ObserveLiveSoftware(string, []offlinecache.ObservedResource) bool
+		ObserveLiveSoftware(string, string, []offlinecache.ObservedResource) bool
 	}
 	obs := svc.(liveObserver)
 	src := srv.URL + "/art"
@@ -443,7 +443,7 @@ func TestObserveLiveSoftware_PreservesWorkingFallbackWhenRefreshFails(t *testing
 		{URL: srv.URL + "/sketch.js", Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "application/javascript"}},
 	}
 
-	assert.True(t, obs.ObserveLiveSoftware(src, observed))
+	assert.True(t, obs.ObserveLiveSoftware(src, src, observed))
 	require.Eventually(t, func() bool {
 		return svc.HasReplayableItem(src)
 	}, 5*time.Second, 20*time.Millisecond)
@@ -451,7 +451,7 @@ func TestObserveLiveSoftware_PreservesWorkingFallbackWhenRefreshFails(t *testing
 	// Advance past the 24h refresh window and fail /sketch.js with 503.
 	clk.Advance(25 * time.Hour)
 	scriptFail.Store(true)
-	assert.True(t, obs.ObserveLiveSoftware(src, observed))
+	assert.True(t, obs.ObserveLiveSoftware(src, src, observed))
 	time.Sleep(200 * time.Millisecond)
 
 	// The previously complete fallback must remain intact and replayable.
@@ -462,4 +462,137 @@ func TestObserveLiveSoftware_PreservesWorkingFallbackWhenRefreshFails(t *testing
 	scriptRes, ok := rec.ResourceByURL(srv.URL + "/sketch.js")
 	require.True(t, ok)
 	assert.NotEmpty(t, scriptRes.SHA256)
+}
+
+func TestCaptureObserved_FragmentAndNormalizedEntryReplayReady(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/index.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<!doctype html><script src=\"/sketch.js\"></script>"))
+	})
+	mux.HandleFunc("/sketch.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = w.Write([]byte("console.log('ok');"))
+	})
+	mux.HandleFunc("/cid/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<!doctype html>ipfs"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := offlinecache.NewStore(t.TempDir(), wrapper.NewOS(), wrapper.NewJSON(), zap.NewNop())
+	httpClient := wrapper.NewHTTPClient()
+	cap := offlinecache.NewCapturer(
+		nil, nil, httpClient, httpClient, publicResolver{}, store,
+		wrapper.NewJSON(), wrapper.NewIO(), wrapper.NewClock(), 0, zap.NewNop(),
+	)
+	replay := offlinecache.NewNativePlaybackCache(store)
+	ctx := context.Background()
+
+	// Case 1: source URL carries a #fragment that Chromium strips from HTTP requests.
+	fragSource := srv.URL + "/index.html#edition=1"
+	fragEntry := srv.URL + "/index.html"
+	fragRec, err := cap.(offlinecache.ObservedCapturer).CaptureObserved(ctx, dp1playlist.PlaylistItem{Source: fragSource}, fragEntry, []offlinecache.ObservedResource{
+		{URL: fragEntry, Method: "GET", Status: 200, MimeType: "text/html"},
+		{URL: srv.URL + "/sketch.js", Method: "GET", Status: 200, MimeType: "application/javascript"},
+	})
+	require.NoError(t, err)
+	assert.True(t, fragRec.Coverage.Complete)
+	assert.Equal(t, fragEntry, fragRec.Entry)
+	count, err := replay.SyncPlaylist(ctx, []string{fragSource})
+	require.NoError(t, err)
+	assert.Equal(t, 1, count, "fragment source should be replayable via normalized Entry")
+
+	// Case 2: source URL is a bare path normalized to trailing slash without an observed 3xx.
+	bareSource := srv.URL + "/cid?fxhash=abc"
+	slashEntry := srv.URL + "/cid/?fxhash=abc"
+	cidRec, err := cap.(offlinecache.ObservedCapturer).CaptureObserved(ctx, dp1playlist.PlaylistItem{Source: bareSource}, slashEntry, []offlinecache.ObservedResource{
+		{URL: slashEntry, Method: "GET", Status: 200, MimeType: "text/html"},
+	})
+	require.NoError(t, err)
+	assert.True(t, cidRec.Coverage.Complete)
+	assert.Equal(t, slashEntry, cidRec.Entry)
+	alias, ok := cidRec.ResourceByURL(bareSource)
+	require.True(t, ok, "normalized source should retain a redirect alias to the observed entry")
+	assert.Equal(t, http.StatusFound, alias.Status)
+	assert.Equal(t, slashEntry, alias.RedirectTo)
+	assert.Equal(t, 2, alias.BrowserPolicyVersion)
+	count, err = replay.SyncPlaylist(ctx, []string{bareSource})
+	require.NoError(t, err)
+	assert.Equal(t, 1, count, "normalized bare-path source should be replayable")
+}
+
+func TestObserveLiveSoftware_DoesNotDowngradeCompletedExplicitKeep(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/art", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>art"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	clk := &controllableClock{Clock: wrapper.NewClock(), now: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)}
+	store := offlinecache.NewStore(t.TempDir(), wrapper.NewOS(), wrapper.NewJSON(), zap.NewNop())
+	httpClient := wrapper.NewHTTPClient()
+	cap := offlinecache.NewCapturer(
+		nil, nil, httpClient, httpClient, publicResolver{}, store,
+		wrapper.NewJSON(), wrapper.NewIO(), clk, 0, zap.NewNop(),
+	)
+
+	var allowAdmit atomic.Bool
+	allowAdmit.Store(false)
+	gate := &toggleAdmission{allow: &allowAdmit}
+	svc := offlinecache.NewService(
+		store, &fixedClassifier{class: offlinecache.ClassSoftware}, cap, nil, wrapper.NewJSON(), 0, 0, nil,
+		offlinecache.AdmissionOptions{Controller: gate, Clock: clk, RetryInterval: 10 * time.Millisecond}, zap.NewNop(),
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, svc.Start(ctx))
+	defer svc.Stop()
+
+	type liveObserver interface {
+		ObserveLiveSoftware(string, string, []offlinecache.ObservedResource) bool
+	}
+	src := srv.URL + "/art"
+	obs := []offlinecache.ObservedResource{
+		{URL: src, Method: "GET", Status: 200, Headers: map[string]string{"Content-Type": "text/html"}},
+	}
+
+	// Queue an automatic live observation while admission is held.
+	assert.True(t, svc.(liveObserver).ObserveLiveSoftware(src, src, obs))
+
+	// Persist an explicit Keep record before the automatic job runs (simulating a
+	// completed explicit Keep racing with an already-queued automatic observation).
+	keepRec := &offlinecache.ItemRecord{
+		Automatic:       false,
+		OfflineFallback: false,
+		Item:            dp1playlist.PlaylistItem{Source: src},
+		Entry:           src,
+		Resources: []offlinecache.Resource{{
+			URL:                  src,
+			Status:               http.StatusOK,
+			ContentType:          "text/html",
+			BrowserPolicyVersion: 2,
+			HeaderFields:         []offlinecache.HeaderField{{Name: "Content-Type", Value: "text/html"}},
+		}},
+		Coverage:   offlinecache.Coverage{Complete: true},
+		CapturedAt: clk.Now().UTC(),
+	}
+	require.NoError(t, store.SaveItem(keepRec))
+
+	// Release admission so the queued automatic job executes.
+	allowAdmit.Store(true)
+	time.Sleep(150 * time.Millisecond)
+
+	got, err := store.LoadItem(offlinecache.SourceKey(src))
+	require.NoError(t, err)
+	assert.False(t, got.Automatic, "queued automatic observation must not downgrade explicit Keep")
+	assert.False(t, got.OfflineFallback, "queued automatic observation must not mark explicit Keep as offlineFallback")
+
+	st, err := svc.Status(offlinecache.StatusRequest{Sources: []string{src}})
+	require.NoError(t, err)
+	require.Len(t, st.Items, 1)
+	assert.Equal(t, offlinecache.StateReady, st.Items[0].State)
 }

@@ -645,6 +645,9 @@ void PublicBrowser::message(const Json& m) {
         last_observed_at_ = std::chrono::steady_clock::now();
       }
     }
+    if (session == session_ && p.value("type", "") == "Document" && !main_document_request_.empty() &&
+        p.value("requestId", "") == main_document_request_ && !p.value("canceled", false))
+      fail("Artwork navigation failed: " + p.value("errorText", "network error"));
   } else if (method == "Network.responseReceived") {
     const auto& response = p.value("response", Json::object());
     if (!offline_ && !capture_ && !bundled_ && !decoration_ && !live_observed_emitted_) {
@@ -674,6 +677,12 @@ void PublicBrowser::message(const Json& m) {
     if (status >= 400) {
       fail("Artwork HTTP " + std::to_string(status));
       return;
+    }
+    if (main_document && status >= 200 && status < 400) {
+      std::string url = response.value("url", "");
+      if (auto hash = url.find('#'); hash != std::string::npos) url = url.substr(0, hash);
+      if (!hinted_request_.empty() && url == hinted_request_) url = unhinted_request_;
+      if (!url.empty()) observed_entry_ = std::move(url);
     }
     if (!initial_source) return;
     initial_response_seen_ = true;
@@ -711,11 +720,7 @@ void PublicBrowser::message(const Json& m) {
       check_sketch_startup_ = true;
       check_sketch_startup();
     }
-  } else if (method == "Network.loadingFailed" && session == session_ &&
-             p.value("type", "") == "Document" && !main_document_request_.empty() &&
-             p.value("requestId", "") == main_document_request_ && !p.value("canceled", false))
-    fail("Artwork navigation failed: " + p.value("errorText", "network error"));
-  else if (method == "Target.targetCrashed" || method == "Inspector.targetCrashed")
+  } else if (method == "Target.targetCrashed" || method == "Inspector.targetCrashed")
     fail("Public Chromium renderer crashed");
 
 }
@@ -829,8 +834,16 @@ void PublicBrowser::poll() {
         if (!observed_in_flight_.empty()) observed_incomplete_ = true;
         live_observed_emitted_ = true;
         observed_in_flight_.clear();
+        std::string observed_entry = observed_entry_;
+        if (observed_entry.empty()) {
+          observed_entry = navigation_url_;
+          if (auto hash = observed_entry.find('#'); hash != std::string::npos)
+            observed_entry = observed_entry.substr(0, hash);
+          if (!hinted_request_.empty() && observed_entry == hinted_request_)
+            observed_entry = unhinted_request_;
+        }
         playback_.live_observed(id, occurrence_.item.at("source").get<std::string>(),
-                                observed_resources_, observed_incomplete_);
+                                observed_resources_, observed_incomplete_, observed_entry);
       }
     }
     require(probe != CefHealthProbe::Action::write_timeout, "browser_backpressure",
