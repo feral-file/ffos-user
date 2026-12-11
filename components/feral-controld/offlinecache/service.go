@@ -802,6 +802,12 @@ func (q *jobQueue) removeItems(keys map[string]bool) []captureJob {
 		kept = append(kept, j)
 	}
 	q.items = kept
+	if len(removed) > 0 {
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
+	}
 	return removed
 }
 
@@ -1195,6 +1201,9 @@ func (s *service) run(ctx context.Context) {
 			s.pruneExpiredAutomatic()
 			s.enforceDiskLimit("", "")
 			nextStorageCheck = s.clock.Now().Add(time.Minute)
+		}
+		if s.liveBatchActive && (ctx.Err() != nil || s.pendingLiveSoftwareCount() == 0) {
+			s.finishLiveBatch()
 		}
 		j, ok := s.dequeueAdmitted()
 		// A thermally deferred software job must not starve admissible media.

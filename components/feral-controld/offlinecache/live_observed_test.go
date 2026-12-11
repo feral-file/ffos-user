@@ -873,3 +873,81 @@ func TestLiveSoftwareObserver_FencesSubsequentItemsWhenPreemptedDuringHTTPDownlo
 	assert.Len(t, stub.calls, 2, "C must be aborted immediately once B hits the preemption fence")
 	stub.mu.Unlock()
 }
+
+func TestLiveSoftwareObserver_FinishesBatchWhenLastDeferredItemCleared(t *testing.T) {
+	aFetchStarted := make(chan struct{})
+	aFetchRelease := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a.html", func(w http.ResponseWriter, r *http.Request) {
+		close(aFetchStarted)
+		<-aFetchRelease
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>a"))
+	})
+	mux.HandleFunc("/b.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>b"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := offlinecache.NewStore(t.TempDir(), wrapper.NewOS(), wrapper.NewJSON(), zap.NewNop())
+	httpClient := wrapper.NewHTTPClient()
+	cap := offlinecache.NewCapturer(
+		nil, nil, httpClient, httpClient, publicResolver{}, store,
+		wrapper.NewJSON(), wrapper.NewIO(), wrapper.NewClock(), 0, zap.NewNop(),
+	)
+	var allowAdmit atomic.Bool
+	allowAdmit.Store(true)
+	svc := offlinecache.NewService(
+		store, &fixedClassifier{class: offlinecache.ClassSoftware}, cap, nil, wrapper.NewJSON(), 0, 0, nil,
+		offlinecache.AdmissionOptions{Controller: &toggleAdmission{allow: &allowAdmit}, RetryInterval: time.Hour}, zap.NewNop(),
+	)
+	type liveConfigurable interface {
+		SetLiveSoftwareObserver(offlinecache.LiveSoftwareObserver)
+		SetDisallowHeadless(bool)
+	}
+	stub := &stubLiveSoftwareObserver{
+		handler: func(_ context.Context, item dp1playlist.PlaylistItem, _, _ int) (string, []offlinecache.ObservedResource, error) {
+			return item.Source, []offlinecache.ObservedResource{
+				{URL: item.Source, Method: "GET", Status: 200, MimeType: "text/html"},
+			}, nil
+		},
+	}
+	svc.(liveConfigurable).SetLiveSoftwareObserver(stub)
+	svc.(liveConfigurable).SetDisallowHeadless(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, svc.Start(ctx))
+	defer svc.Stop()
+
+	srcA := srv.URL + "/a.html"
+	srcB := srv.URL + "/b.html"
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: srcA}))
+	<-aFetchStarted
+	// Queue B while A is capturing, then deny admission so B sits deferred after A finishes.
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: srcB}))
+	allowAdmit.Store(false)
+	close(aFetchRelease)
+
+	require.Eventually(t, func() bool {
+		st, err := svc.Status(offlinecache.StatusRequest{Sources: []string{srcA, srcB}})
+		if err != nil || len(st.Items) != 2 {
+			return false
+		}
+		bySource := make(map[string]offlinecache.ItemState, 2)
+		for _, item := range st.Items {
+			bySource[item.Source] = item.State
+		}
+		return bySource[srcA] == offlinecache.StateReady && bySource[srcB] == offlinecache.StateQueued
+	}, 5*time.Second, 20*time.Millisecond)
+
+	// Clearing the last deferred queued item must wake the worker and call FinishBatch immediately.
+	require.NoError(t, svc.ClearItem(srcB))
+	require.Eventually(t, func() bool {
+		stub.mu.Lock()
+		defer stub.mu.Unlock()
+		return stub.finish == 1
+	}, 5*time.Second, 20*time.Millisecond)
+}
