@@ -238,6 +238,29 @@ int main(){
    check(!pb.offline_capture_active() && pb.overlay().is_null() &&
          pb.desired() && pb.desired()->item.at("source") == "https://example.org/a.html",
          "Unchanged wake command preempting capture restores owner artwork instead of leaving capture selected");
+
+   // F6: capture preserves owner autoplay_hold (both held and explicitly released) across stop and lease expiry.
+   pb.command("artworkPermissions.set", {{"autoplay", false}});
+   check(pb.desired() && pb.desired()->autoplay_hold && pb.media_paused(),
+         "autoplay:false holds owner occurrence before capture");
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f6a.html"}}}, {"current", 1}, {"total", 2}});
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f6b.html"}}}, {"current", 2}, {"total", 2}});
+   pb.command("offlineCapture.set", {{"stop", true}});
+   check(!pb.offline_capture_active() && pb.desired() && pb.desired()->autoplay_hold && pb.media_paused(),
+         "Stopping offlineCapture restores unreleased owner autoplay hold");
+   // Lease expiry also restores unreleased hold.
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f6c.html"}}}, {"current", 1}, {"total", 1}});
+   pb.tick(700000, ff::wall_ms());
+   check(!pb.offline_capture_active() && pb.desired() && pb.desired()->autoplay_hold && pb.media_paused(),
+         "Capture lease expiry restores unreleased owner autoplay hold");
+   // Explicitly releasing the hold before capture must stay released after capture stops.
+   pb.command("playback.pause", {{"paused", false}});
+   check(pb.desired() && !pb.desired()->autoplay_hold && !pb.media_paused(),
+         "playback.pause releases owner autoplay hold");
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f6d.html"}}}, {"current", 1}, {"total", 1}});
+   pb.command("offlineCapture.set", {{"stop", true}});
+   check(!pb.offline_capture_active() && pb.desired() && !pb.desired()->autoplay_hold && !pb.media_paused(),
+         "Stopping offlineCapture preserves explicitly released owner autoplay hold");
    std::filesystem::remove_all(dir2);
   }
   std::filesystem::remove_all(directory);std::cout<<"Native setup panel, QR, ownership, title card fade and loading cover tests passed\n";return 0;

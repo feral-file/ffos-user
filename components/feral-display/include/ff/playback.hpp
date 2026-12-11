@@ -155,6 +155,7 @@ class Playback {
   bool offline_capture_active_ = false;
   Json offline_capture_overlay_ = nullptr;
   std::optional<int64_t> offline_capture_started_at_;
+  std::optional<bool> offline_capture_saved_autoplay_hold_;
   // feral-file#3635: an automatic offline Wi-Fi join QR displays for one minute
   // from the first passive softap_qr of the offline episode, then clears over a
   // ready work and stays cleared across SoftAP recheck blinks until online or
@@ -222,6 +223,7 @@ class Playback {
   void load_documents(const Json& state);
   int prepare_replace(Json& next,const Json& params);
   void clear_recovery();
+  void finish_offline_capture(bool restore_selection);
   void persist(Json next);
   void select(bool recovering = false, bool skipping_failure = false);
   bool showing(int index) const;

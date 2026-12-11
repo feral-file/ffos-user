@@ -391,6 +391,20 @@ void Playback::defer_input_release(bool defer) {
 void Playback::clear_recovery() {
   recovery_attempt_=0;recovery_at_=0;recovery_error_.clear();recovery_occurrence_.clear();
 }
+void Playback::finish_offline_capture(bool restore_selection) {
+  const auto saved_hold = offline_capture_saved_autoplay_hold_;
+  offline_capture_active_ = false;
+  offline_capture_overlay_ = nullptr;
+  offline_capture_started_at_.reset();
+  offline_capture_saved_autoplay_hold_.reset();
+  live_observed_ = nullptr;
+  if (restore_selection) {
+    select(true);
+    if (selected_ && saved_hold.has_value()) {
+      selected_->autoplay_hold = *saved_hold;
+    }
+  }
+}
 void Playback::select(bool recovering,bool skipping_failure) {
   if(!recovering && !skipping_failure)exhausted_items_.clear();
   if(!recovering){clear_recovery();presentation_failure_=nullptr;}
@@ -728,10 +742,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
       service_failure_ = service;
       if (thermal_changed) {
         if (thermal_hold_ && offline_capture_active_) {
-          offline_capture_active_ = false;
-          offline_capture_overlay_ = nullptr;
-          offline_capture_started_at_.reset();
-          live_observed_ = nullptr;
+          finish_offline_capture(false);
         }
         select();
       }
@@ -752,6 +763,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     const bool durable = store_.save_global_policy(next);
     global_policy_ = std::move(next);
     if (changed) {
+      if (offline_capture_active_) finish_offline_capture(false);
       presented_.reset();
       select();
     }
@@ -869,11 +881,8 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     // only retries failed/incomplete replay; healthy works keep their state.
     bool incomplete_offline=!media_status_.is_null()&&media_status_.value("offline",false)&&(media_status_.value("cacheMisses",uint64_t{0})>0||media_status_.value("unsupportedWorkerTargets",uint64_t{0})>0);
     if (offline_capture_active_ && went_offline) {
-      offline_capture_active_ = false;
-      offline_capture_overlay_ = nullptr;
-      offline_capture_started_at_.reset();
       clear_recovery();
-      select(true);
+      finish_offline_capture(true);
     } else if(selected_&&(sources_changed||went_offline||((!was_online||was_assumed)&&online_&&(selected_->stage=="failed"||incomplete_offline)))){clear_recovery();select(true);}
     ++revision_;return {{"outcome","applied"}};
   }
@@ -915,11 +924,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
       require(!p.contains("item") && !p.contains("current") && !p.contains("total") && !p.contains("afterOccurrence"),
               "invalid_params", "offlineCapture.set stop takes no item fields");
       if (offline_capture_active_) {
-        offline_capture_active_ = false;
-        offline_capture_overlay_ = nullptr;
-        offline_capture_started_at_.reset();
-        live_observed_ = nullptr;
-        select(true);
+        finish_offline_capture(true);
       }
       return {{"outcome", "applied"}, {"generation", generation_}, {"revision", revision_}};
     }
@@ -951,6 +956,10 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     };
     auto document = build_document(std::move(synthetic));
     validate_playlist_document(document->json, false, document->text.size());
+    if (!offline_capture_active_) {
+      offline_capture_saved_autoplay_hold_ =
+          selected_ ? std::optional<bool>(selected_->autoplay_hold) : std::nullopt;
+    }
     release_input();
     clear_recovery();
     eos_pending_ = false;
@@ -1028,17 +1037,13 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
       method == "playback.stop" || method == "playback.cancel" || method == "playback.sleep" ||
       method == "playback.pause" || method == "playback.mode";
   const bool was_offline_capture = offline_capture_active_ && preempts_offline_capture;
-  auto clear_offline_capture = [&] {
-    offline_capture_active_ = false;
-    offline_capture_overlay_ = nullptr;
-    offline_capture_started_at_.reset();
-  };
+  const auto saved_offline_capture_hold =
+      was_offline_capture ? offline_capture_saved_autoplay_hold_ : std::nullopt;
   if (method == "playback.replace") {
     const auto action=prepare_replace(next,p);
     if(!action){
       if (was_offline_capture) {
-        clear_offline_capture();
-        select(true);
+        finish_offline_capture(true);
       }
       return {{"outcome","applied"},{"generation",generation_},{"revision",revision_},{"occurrence",selected_?Json(selected_->id):Json(nullptr)}};
     }
@@ -1051,7 +1056,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     require(index >= 0 && index < static_cast<int>(doc(next["playlist"])["items"].size()), "invalid_params", "Index out of bounds");
     if (waiting_for_refresh_activation() && index != next["index"]) {
       require(apply_pending_update(index), "invalid_params", "Selected work is outside the eligible cohort");
-      if (was_offline_capture) clear_offline_capture();
+      if (was_offline_capture) finish_offline_capture(false);
       return {{"outcome",selected_ ? "accepted" : "applied"},{"generation",generation_},{"revision",revision_},
               {"occurrence",selected_ ? Json(selected_->id) : Json(nullptr)}};
     }
@@ -1109,7 +1114,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     if(method=="schedule.set")next["scheduleOutcome"]=nullptr;
   } else throw Error("unknown_method", "Method is not supported by this runtime");
   const bool was_paused = state_["paused"].get<bool>();
-  if (was_offline_capture) clear_offline_capture();
+  if (was_offline_capture) finish_offline_capture(false);
   persist(std::move(next));
   if(method=="policy.set"&&presented_){
     // The outgoing occurrence can belong to a different playlist/context
@@ -1119,10 +1124,6 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     if(!allowed(presented_->item,presented_policy) ||
        (presented_->cast_id == cast_id_ && held_slot_blocked(presented_->playlist(), presented_->index, state_))){release_input();presented_.reset();}
   }
-  if (method == "playback.pause") {
-    if (selected_) selected_->autoplay_hold = false;
-    if (presented_) presented_->autoplay_hold = false;
-  }
   if (method == "settings.set") {
     if (selected_) refresh_display(*selected_);
     if (presented_) refresh_display(*presented_);
@@ -1130,6 +1131,13 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
   if (generation) { ++generation_; cast_id_=uuid(); }
   if (reselection && method == "playback.replace" && adopt_presented()) reselection = false;
   if (reselection) select();
+  if (method == "playback.pause") {
+    if (selected_) selected_->autoplay_hold = false;
+    if (presented_) presented_->autoplay_hold = false;
+  } else if (was_offline_capture && selected_ && saved_offline_capture_hold.has_value() &&
+             (method == "playback.sleep" || method == "playback.mode")) {
+    selected_->autoplay_hold = *saved_offline_capture_hold;
+  }
   if (state_["paused"] == true && !was_paused) pause_at_ = now_;
   if (state_["paused"] == false && was_paused) {
     const auto paused_time = now_ - pause_at_;
@@ -1427,11 +1435,7 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
   now_ = monotonic_ms;
   if (offline_capture_active_ && offline_capture_started_at_ &&
       now_ - *offline_capture_started_at_ >= offline_capture_lease_ms) {
-    offline_capture_active_ = false;
-    offline_capture_overlay_ = nullptr;
-    offline_capture_started_at_.reset();
-    live_observed_ = nullptr;
-    select(true);
+    finish_offline_capture(true);
   }
   if (passive_softap_started_at_ && !passive_softap_cleared_ &&
       now_ - *passive_softap_started_at_ >= passive_softap_display_ms) {

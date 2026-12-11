@@ -64,19 +64,8 @@ func (l *livePlayerCapturer) ObserveSoftwareItem(
 	itemCtx, cancel := context.WithTimeout(ctx, l.timeout)
 	defer cancel()
 
-	itemPayload := map[string]any{"source": item.Source}
-	if item.ID != "" {
-		itemPayload["id"] = item.ID
-	}
-	if item.Title != "" {
-		itemPayload["title"] = item.Title
-	}
-	if item.Display != nil {
-		itemPayload["display"] = item.Display
-	}
-
 	params := map[string]any{
-		"item":    itemPayload,
+		"item":    item,
 		"current": current,
 		"total":   total,
 	}
