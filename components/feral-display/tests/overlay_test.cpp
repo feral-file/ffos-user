@@ -201,6 +201,43 @@ int main(){
    check(!pb.offline_capture_active() && pb.overlay().is_null() &&
          pb.desired() && pb.desired()->item.at("source") == "https://example.org/a.html",
          "Owner playback command preempts active offlineCapture");
+
+   // F1: thermal hold clears offlineCapture state so playback resumes cleanly after cooling.
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-th.html"}}}, {"current", 1}, {"total", 1}});
+   pb.command("health.set", {{"thermal", true}});
+   check(!pb.offline_capture_active() && pb.overlay().is_null() && !pb.desired(),
+         "Thermal hold clears offlineCapture state and overlay");
+   pb.command("health.set", {{"thermal", false}});
+   check(!pb.offline_capture_active() && pb.overlay().is_null() &&
+         pb.desired() && pb.desired()->item.at("source") == "https://example.org/a.html",
+         "Clearing thermal hold restores owner artwork without stale download overlay");
+
+   // F2: host-enforced capture lease expires in tick() if controld crashes or restarts.
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-lease.html"}}}, {"current", 1}, {"total", 1}});
+   check(pb.offline_capture_active(), "Capture active before lease expiry");
+   pb.tick(400000, ff::wall_ms());
+   check(!pb.offline_capture_active() && pb.overlay().is_null() &&
+         pb.desired() && pb.desired()->item.at("source") == "https://example.org/a.html",
+         "Host capture lease expires and restores owner playback");
+
+   // F3: afterOccurrence fences subsequent batch items after an owner preemption.
+   auto cap_f3 = pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f3a.html"}}}, {"current", 1}, {"total", 2}});
+   pb.command("playback.select", {{"index", 0}});
+   bool fenced = false;
+   try {
+     pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f3b.html"}}}, {"current", 2}, {"total", 2}, {"afterOccurrence", cap_f3["occurrence"]}});
+   } catch (const ff::Error& e) {
+     fenced = (e.code == "capture_preempted");
+   }
+   check(fenced && !pb.offline_capture_active() && pb.desired() && pb.desired()->item.at("source") == "https://example.org/a.html",
+         "afterOccurrence rejects subsequent batch item after owner preemption");
+
+   // F4: unchanged playback.sleep {sleeping:false} on an awake device still restores owner artwork.
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f4.html"}}}, {"current", 1}, {"total", 1}});
+   pb.command("playback.sleep", {{"sleeping", false}});
+   check(!pb.offline_capture_active() && pb.overlay().is_null() &&
+         pb.desired() && pb.desired()->item.at("source") == "https://example.org/a.html",
+         "Unchanged wake command preempting capture restores owner artwork instead of leaving capture selected");
    std::filesystem::remove_all(dir2);
   }
   std::filesystem::remove_all(directory);std::cout<<"Native setup panel, QR, ownership, title card fade and loading cover tests passed\n";return 0;

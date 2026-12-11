@@ -788,3 +788,88 @@ func TestLiveSoftwareObserver_PreemptionAbortsRemainingQueuedSoftwareJobs(t *tes
 	assert.Len(t, stub.calls, 1, "preempted batch must not invoke liveObserver for remaining queued software jobs")
 	stub.mu.Unlock()
 }
+
+func TestLiveSoftwareObserver_FencesSubsequentItemsWhenPreemptedDuringHTTPDownload(t *testing.T) {
+	aFetchStarted := make(chan struct{})
+	aFetchRelease := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a.html", func(w http.ResponseWriter, r *http.Request) {
+		close(aFetchStarted)
+		<-aFetchRelease
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>a"))
+	})
+	mux.HandleFunc("/b.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>b"))
+	})
+	mux.HandleFunc("/c.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>c"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := offlinecache.NewStore(t.TempDir(), wrapper.NewOS(), wrapper.NewJSON(), zap.NewNop())
+	httpClient := wrapper.NewHTTPClient()
+	cap := offlinecache.NewCapturer(
+		nil, nil, httpClient, httpClient, publicResolver{}, store,
+		wrapper.NewJSON(), wrapper.NewIO(), wrapper.NewClock(), 0, zap.NewNop(),
+	)
+	svc := offlinecache.NewService(
+		store, &fixedClassifier{class: offlinecache.ClassSoftware}, cap, nil, wrapper.NewJSON(), 0, 0, nil,
+		offlinecache.AdmissionOptions{}, zap.NewNop(),
+	)
+	type liveConfigurable interface {
+		SetLiveSoftwareObserver(offlinecache.LiveSoftwareObserver)
+		SetDisallowHeadless(bool)
+	}
+	var preempted atomic.Bool
+	stub := &stubLiveSoftwareObserver{
+		handler: func(_ context.Context, item dp1playlist.PlaylistItem, current, _ int) (string, []offlinecache.ObservedResource, error) {
+			if current > 1 && preempted.Load() {
+				// Matches host afterOccurrence fence returning capture_preempted.
+				return "", nil, offlinecache.ErrLiveCapturePreempted
+			}
+			return item.Source, []offlinecache.ObservedResource{
+				{URL: item.Source, Method: "GET", Status: 200, MimeType: "text/html"},
+			}, nil
+		},
+	}
+	svc.(liveConfigurable).SetLiveSoftwareObserver(stub)
+	svc.(liveConfigurable).SetDisallowHeadless(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, svc.Start(ctx))
+	defer svc.Stop()
+
+	srcA := srv.URL + "/a.html"
+	srcB := srv.URL + "/b.html"
+	srcC := srv.URL + "/c.html"
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: srcA}))
+	<-aFetchStarted
+	// Queue B and C while A's HTTP transfer is in flight, then owner preempts.
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: srcB}))
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: srcC}))
+	preempted.Store(true)
+	close(aFetchRelease)
+
+	require.Eventually(t, func() bool {
+		st, err := svc.Status(offlinecache.StatusRequest{Sources: []string{srcA, srcB, srcC}})
+		if err != nil || len(st.Items) != 3 {
+			return false
+		}
+		bySource := make(map[string]offlinecache.ItemState, len(st.Items))
+		for _, item := range st.Items {
+			bySource[item.Source] = item.State
+		}
+		return bySource[srcA] == offlinecache.StateReady &&
+			bySource[srcB] == offlinecache.StateFailed &&
+			bySource[srcC] == offlinecache.StateFailed
+	}, 5*time.Second, 20*time.Millisecond)
+
+	stub.mu.Lock()
+	assert.Len(t, stub.calls, 2, "C must be aborted immediately once B hits the preemption fence")
+	stub.mu.Unlock()
+}

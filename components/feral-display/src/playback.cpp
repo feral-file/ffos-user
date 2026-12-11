@@ -726,7 +726,15 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
       const bool thermal_changed = thermal != thermal_hold_;
       thermal_hold_ = thermal;
       service_failure_ = service;
-      if (thermal_changed) select();
+      if (thermal_changed) {
+        if (thermal_hold_ && offline_capture_active_) {
+          offline_capture_active_ = false;
+          offline_capture_overlay_ = nullptr;
+          offline_capture_started_at_.reset();
+          live_observed_ = nullptr;
+        }
+        select();
+      }
       ++revision_;
     }
     return {{"outcome","applied"},{"generation",generation_},{"revision",revision_}};
@@ -863,6 +871,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     if (offline_capture_active_ && went_offline) {
       offline_capture_active_ = false;
       offline_capture_overlay_ = nullptr;
+      offline_capture_started_at_.reset();
       clear_recovery();
       select(true);
     } else if(selected_&&(sources_changed||went_offline||((!was_online||was_assumed)&&online_&&(selected_->stage=="failed"||incomplete_offline)))){clear_recovery();select(true);}
@@ -901,13 +910,14 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     ++revision_; return {{"outcome", "applied"}};
   }
   if (method == "offlineCapture.set") {
-    fields(p, {"stop", "item", "current", "total"});
+    fields(p, {"stop", "item", "current", "total", "afterOccurrence"});
     if (p.value("stop", false)) {
-      require(!p.contains("item") && !p.contains("current") && !p.contains("total"),
+      require(!p.contains("item") && !p.contains("current") && !p.contains("total") && !p.contains("afterOccurrence"),
               "invalid_params", "offlineCapture.set stop takes no item fields");
       if (offline_capture_active_) {
         offline_capture_active_ = false;
         offline_capture_overlay_ = nullptr;
+        offline_capture_started_at_.reset();
         live_observed_ = nullptr;
         select(true);
       }
@@ -915,6 +925,11 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     }
     require(!thermal_hold_, "thermal_hold", "Cannot run offline capture during thermal hold");
     require(online_ || !connectivity_known_, "offline", "Cannot capture software artwork while offline");
+    if (p.contains("afterOccurrence")) {
+      const auto prev = string_field(p, "afterOccurrence", 64);
+      require(offline_capture_active_ && selected_ && selected_->id == prev,
+              "capture_preempted", "Offline capture batch was preempted");
+    }
     require(p.contains("item") && p["item"].is_object(), "invalid_params", "offlineCapture.set requires item");
     require(p.contains("current") && p["current"].is_number_integer() && p["current"].get<int64_t>() >= 1 &&
                 p["current"].get<int64_t>() <= static_cast<int64_t>(max_playlist_items),
@@ -945,6 +960,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     media_status_ = nullptr;
     engine_status_ = packaged_engine_;
     offline_capture_active_ = true;
+    offline_capture_started_at_ = now_;
     offline_capture_overlay_ = {
         {"owner", "offline_cache"},
         {"state", "downloading"},
@@ -1012,15 +1028,18 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
       method == "playback.stop" || method == "playback.cancel" || method == "playback.sleep" ||
       method == "playback.pause" || method == "playback.mode";
   const bool was_offline_capture = offline_capture_active_ && preempts_offline_capture;
-  if (was_offline_capture) {
+  auto clear_offline_capture = [&] {
     offline_capture_active_ = false;
     offline_capture_overlay_ = nullptr;
-    reselection = true;
-  }
+    offline_capture_started_at_.reset();
+  };
   if (method == "playback.replace") {
     const auto action=prepare_replace(next,p);
     if(!action){
-      if (was_offline_capture) select(true);
+      if (was_offline_capture) {
+        clear_offline_capture();
+        select(true);
+      }
       return {{"outcome","applied"},{"generation",generation_},{"revision",revision_},{"occurrence",selected_?Json(selected_->id):Json(nullptr)}};
     }
     generation=true;reselection=was_offline_capture||action==2;
@@ -1032,6 +1051,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     require(index >= 0 && index < static_cast<int>(doc(next["playlist"])["items"].size()), "invalid_params", "Index out of bounds");
     if (waiting_for_refresh_activation() && index != next["index"]) {
       require(apply_pending_update(index), "invalid_params", "Selected work is outside the eligible cohort");
+      if (was_offline_capture) clear_offline_capture();
       return {{"outcome",selected_ ? "accepted" : "applied"},{"generation",generation_},{"revision",revision_},
               {"occurrence",selected_ ? Json(selected_->id) : Json(nullptr)}};
     }
@@ -1039,13 +1059,13 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
             "content_blocked", "Selected work is blocked");
     // Jumping to the work already on screen starts its slot again and leaves
     // the renderer alone, as the 3.1.0 timeline did.
-    const bool on_screen = state_["stopped"] == false && showing(index) && selected_->cast_id == cast_id_;
-    next["index"] = index; next["stopped"] = false; reselection = !on_screen;
+    const bool on_screen = !was_offline_capture && state_["stopped"] == false && showing(index) && selected_->cast_id == cast_id_;
+    next["index"] = index; next["stopped"] = false; reselection = was_offline_capture || !on_screen;
     if (on_screen) offline_slot_started_at_ = pause_at_ = now_;
   } else if (method == "playback.refresh") { fields(p, {}); require(selected_.has_value(), "no_artwork", "No active artwork to refresh"); reselection = true; }
   else if (method == "playback.stop" || method == "playback.cancel") { fields(p, {}); next["stopped"] = true; next["cohortPlan"]=nullptr; next["schedule"]=nullptr; next["pendingUpdate"]=nullptr; next["updateOutcome"]=nullptr; reselection = generation = true; }
-  else if (method == "playback.sleep") { fields(p, {"sleeping"}); next["sleeping"] = boolean(p, "sleeping"); reselection = next["sleeping"] != state_["sleeping"]; }
-  else if (method == "playback.pause") { fields(p, {"paused"}); next["paused"] = boolean(p, "paused"); }
+  else if (method == "playback.sleep") { fields(p, {"sleeping"}); next["sleeping"] = boolean(p, "sleeping"); reselection = was_offline_capture || next["sleeping"] != state_["sleeping"]; }
+  else if (method == "playback.pause") { fields(p, {"paused"}); next["paused"] = boolean(p, "paused"); reselection = was_offline_capture; }
   else if (method == "playback.mode") {
     fields(p, {"loop", "shuffle"});
     if (p.contains("loop")) { require(p["loop"] == "none" || p["loop"] == "playlist" || p["loop"] == "one", "invalid_params", "Invalid loop mode"); next["loop"] = p["loop"]; }
@@ -1064,6 +1084,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
       }
       next["order"]=order;
     }
+    reselection = was_offline_capture;
   } else if (method == "settings.set") { validate_settings(p); next["settings"].update(p); }
   else if (method == "policy.set") {
     fields(p, {"version", "showMatureContent", "strictPersonal", "blockUnratedCurated"});
@@ -1088,6 +1109,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     if(method=="schedule.set")next["scheduleOutcome"]=nullptr;
   } else throw Error("unknown_method", "Method is not supported by this runtime");
   const bool was_paused = state_["paused"].get<bool>();
+  if (was_offline_capture) clear_offline_capture();
   persist(std::move(next));
   if(method=="policy.set"&&presented_){
     // The outgoing occurrence can belong to a different playlist/context
@@ -1399,9 +1421,18 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
   if (!clock_started_) {
     selected_at_ = presented_at_ = pause_at_ = started_at_ = monotonic_ms;
     if (passive_softap_started_at_) passive_softap_started_at_ = monotonic_ms;
+    if (offline_capture_started_at_) offline_capture_started_at_ = monotonic_ms;
     clock_started_ = true;
   }
   now_ = monotonic_ms;
+  if (offline_capture_active_ && offline_capture_started_at_ &&
+      now_ - *offline_capture_started_at_ >= offline_capture_lease_ms) {
+    offline_capture_active_ = false;
+    offline_capture_overlay_ = nullptr;
+    offline_capture_started_at_.reset();
+    live_observed_ = nullptr;
+    select(true);
+  }
   if (passive_softap_started_at_ && !passive_softap_cleared_ &&
       now_ - *passive_softap_started_at_ >= passive_softap_display_ms) {
     passive_softap_cleared_ = true;

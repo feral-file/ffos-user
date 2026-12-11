@@ -567,7 +567,13 @@ func (app *app) run(ctx context.Context, conf *config.Config) error {
 			}()
 		}
 		if app.nativePlayer != nil && app.setLiveSoftwareObserver != nil {
-			app.setLiveSoftwareObserver(newLivePlayerCapturer(app.nativePlayer, app.Logger))
+			liveCapturer := newLivePlayerCapturer(app.nativePlayer, app.Logger)
+			// Clear any orphaned offline capture left behind if controld
+			// crashed or restarted mid-batch (feral-file#3658).
+			clearCtx, clearCancel := context.WithTimeout(ctx, 2*time.Second)
+			liveCapturer.FinishBatch(clearCtx)
+			clearCancel()
+			app.setLiveSoftwareObserver(liveCapturer)
 		}
 		if err := app.OfflineCacheService.Start(ctx); err != nil {
 			app.Logger.Error("Failed to start offline cache service", zap.Error(err))

@@ -149,9 +149,12 @@ class Playback {
   std::optional<Occurrence> selected_, presented_;
   Json overlay_ = nullptr;
   // feral-file#3658: ephemeral real-player offline capture state (never
-  // persisted to SQLite). Preempted immediately by any owner playback command.
+  // persisted to SQLite). Preempted immediately by any owner playback command
+  // and bounded by a host-enforced lease if controld crashes or restarts.
+  static constexpr int64_t offline_capture_lease_ms = 180000;
   bool offline_capture_active_ = false;
   Json offline_capture_overlay_ = nullptr;
+  std::optional<int64_t> offline_capture_started_at_;
   // feral-file#3635: an automatic offline Wi-Fi join QR displays for one minute
   // from the first passive softap_qr of the offline episode, then clears over a
   // ready work and stays cleared across SoftAP recheck blinks until online or

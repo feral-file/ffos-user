@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -23,6 +24,9 @@ type livePlayerCapturer struct {
 	player  *playerlink.Client
 	timeout time.Duration
 	logger  *zap.Logger
+
+	mu             sync.Mutex
+	lastOccurrence string
 }
 
 func newLivePlayerCapturer(player *playerlink.Client, logger *zap.Logger) *livePlayerCapturer {
@@ -71,17 +75,39 @@ func (l *livePlayerCapturer) ObserveSoftwareItem(
 		itemPayload["display"] = item.Display
 	}
 
-	var startRes offlineCaptureResult
-	if err := l.player.Call(itemCtx, "offlineCapture.set", map[string]any{
+	params := map[string]any{
 		"item":    itemPayload,
 		"current": current,
 		"total":   total,
-	}, &startRes, nil); err != nil {
+	}
+	l.mu.Lock()
+	prevOcc := l.lastOccurrence
+	if current == 1 {
+		l.lastOccurrence = ""
+		prevOcc = ""
+	}
+	l.mu.Unlock()
+	if current > 1 && prevOcc != "" {
+		params["afterOccurrence"] = prevOcc
+	}
+
+	var startRes offlineCaptureResult
+	if err := l.player.Call(itemCtx, "offlineCapture.set", params, &startRes, nil); err != nil {
+		var remoteErr *playerlink.RemoteError
+		if errors.As(err, &remoteErr) && remoteErr.Code == "capture_preempted" {
+			l.mu.Lock()
+			l.lastOccurrence = ""
+			l.mu.Unlock()
+			return "", nil, offlinecache.ErrLiveCapturePreempted
+		}
 		return "", nil, fmt.Errorf("offline cache: start live player capture: %w", err)
 	}
 	if startRes.Occurrence == "" {
 		return "", nil, fmt.Errorf("offline cache: live player capture returned empty occurrence")
 	}
+	l.mu.Lock()
+	l.lastOccurrence = startRes.Occurrence
+	l.mu.Unlock()
 
 	watchCtx, watchCancel := context.WithCancel(itemCtx)
 	defer watchCancel()
@@ -127,6 +153,10 @@ func (l *livePlayerCapturer) ObserveSoftwareItem(
 			finish(lo.Entry, out, nil)
 			return
 		}
+		if snap.Protection != nil && snap.Protection.Thermal {
+			finish("", nil, fmt.Errorf("offline cache: thermal hold interrupted capture"))
+			return
+		}
 		if snap.ConnectivityKnown && !snap.Online {
 			finish("", nil, fmt.Errorf("offline cache: device went offline during capture"))
 			return
@@ -144,6 +174,11 @@ func (l *livePlayerCapturer) ObserveSoftwareItem(
 	mu.Lock()
 	defer mu.Unlock()
 	if done {
+		if errors.Is(capErr, offlinecache.ErrLiveCapturePreempted) {
+			l.mu.Lock()
+			l.lastOccurrence = ""
+			l.mu.Unlock()
+		}
 		return entry, resources, capErr
 	}
 	if ctx.Err() != nil {
@@ -162,6 +197,9 @@ func (l *livePlayerCapturer) FinishBatch(ctx context.Context) {
 	if l == nil || l.player == nil {
 		return
 	}
+	l.mu.Lock()
+	l.lastOccurrence = ""
+	l.mu.Unlock()
 	if err := l.player.Call(ctx, "offlineCapture.set", map[string]any{"stop": true}, nil, nil); err != nil {
 		l.logger.Debug("offline cache: stop live player capture returned error", zap.Error(err))
 	}

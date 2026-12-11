@@ -2850,8 +2850,7 @@ func (s *service) captureForClass(ctx context.Context, j captureJob) (*ItemRecor
 			entry, observed, err := s.liveObserver.ObserveSoftwareItem(ctx, j.item, s.liveBatchDone, total)
 			if err != nil {
 				if errors.Is(err, ErrLiveCapturePreempted) {
-					s.liveBatchActive = false
-					s.liveBatchDone = 0
+					s.finishLiveBatch()
 					s.abortQueuedLiveSoftware(ctx, ErrLiveCapturePreempted)
 				}
 				return nil, err
