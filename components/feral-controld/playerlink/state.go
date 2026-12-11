@@ -72,6 +72,7 @@ type Snapshot struct {
 	// differs from document order only while shuffled.
 	Order               []int                `json:"order,omitempty"`
 	Online              bool                 `json:"online"`
+	ConnectivityKnown   bool                 `json:"connectivityKnown"`
 	Settings            Settings             `json:"settings"`
 	Overlay             *Overlay             `json:"overlay"`
 	Media               json.RawMessage      `json:"media"`

@@ -100,6 +100,7 @@ class Playback {
   bool offline_playback_degraded() const;
   bool thermal_hold() const { return thermal_hold_; }
   bool service_failure() const { return service_failure_; }
+  bool offline_capture_active() const { return offline_capture_active_; }
   Json overlay() const;
   // Whether the bundled setup artwork may fill an otherwise empty screen. It
   // follows the stored setup request, not overlay(): narration that paints no
@@ -147,6 +148,10 @@ class Playback {
   uint64_t generation_ = 1, revision_ = 1;
   std::optional<Occurrence> selected_, presented_;
   Json overlay_ = nullptr;
+  // feral-file#3658: ephemeral real-player offline capture state (never
+  // persisted to SQLite). Preempted immediately by any owner playback command.
+  bool offline_capture_active_ = false;
+  Json offline_capture_overlay_ = nullptr;
   // feral-file#3635: an automatic offline Wi-Fi join QR displays for one minute
   // from the first passive softap_qr of the offline episode, then clears over a
   // ready work and stays cleared across SoftAP recheck blinks until online or

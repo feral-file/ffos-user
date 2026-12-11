@@ -288,9 +288,10 @@ extern "C" int ff_host(int argc, char** argv) {
           !clients.contains(desired->id) && !media.contains(desired->id)) {
         try {
           artwork_cache.stop_warming();
-          auto cache_mode = resolve_source(*desired);
-          const auto render_item = resolution.capture ? resolution.capture->render_item(desired->item) : desired->item;
-          if (cache_mode && *cache_mode != "liveDocument" && ff::native_media(render_item))
+          const bool live_capture = playback.offline_capture_active();
+          auto cache_mode = live_capture ? std::optional<std::string>("") : resolve_source(*desired);
+          const auto render_item = (!live_capture && resolution.capture) ? resolution.capture->render_item(desired->item) : desired->item;
+          if (cache_mode && *cache_mode != "liveDocument" && !live_capture && ff::native_media(render_item))
             media.emplace(desired->id,
                           std::make_unique<ff::MediaClient>(playback, presentation, *desired,
                                                             worker, bundle_root, *cache_mode, &artwork_cache, resolution.capture));

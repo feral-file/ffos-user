@@ -173,6 +173,34 @@ int main(){
    pb.command("overlay.set", setup("softap_qr", {{"ssid", "FF1-new"}, {"client_attached", true}}));
    pb.tick(200000, ff::wall_ms());
    check(!pb.overlay().is_null(), "Attached phone setup QR never auto-clears");
+
+   // feral-file#3658: offline_cache downloading overlay and ephemeral offlineCapture.set lifecycle.
+   auto dl_panel = ff::overlay_panel({{"owner","offline_cache"},{"state","downloading"},{"fields",{{"current",2},{"total",5}}}});
+   check(!dl_panel.empty() && dl_panel.before_qr.size() == 3 &&
+         dl_panel.before_qr[0].markup == "Downloading for offline display" &&
+         dl_panel.before_qr[1].markup == "2 of 5",
+         "Offline download overlay renders title and counter");
+   pb.command("overlay.set", setup("hidden"));
+   pb.command("connectivity.set", {{"online", true}});
+   auto cap_res = pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap.html"}}}, {"current", 1}, {"total", 3}});
+   check(pb.offline_capture_active() && pb.desired() && pb.desired()->item.at("source") == "https://example.org/cap.html" &&
+         !pb.overlay().is_null() && pb.overlay()["owner"] == "offline_cache" && pb.overlay()["fields"]["current"] == 1,
+         "offlineCapture.set selects capture item ephemerally under downloading overlay");
+   pb.live_observed(cap_res["occurrence"].get<std::string>(), "https://example.org/cap.html",
+                    ff::Json::array({{{"url","https://example.org/cap.html"},{"method","GET"},{"status",200}}}),
+                    false, "https://example.org/cap.html");
+   check(pb.snapshot()["liveObserved"]["occurrence"] == cap_res["occurrence"],
+         "liveObserved publishes for offlineCapture occurrence");
+   pb.command("offlineCapture.set", {{"stop", true}});
+   check(!pb.offline_capture_active() && pb.overlay().is_null() &&
+         pb.desired() && pb.desired()->item.at("source") == "https://example.org/a.html",
+         "offlineCapture.set stop restores owner playlist without mutating SQLite state");
+   // Owner playback command preempts active offlineCapture immediately.
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap2.html"}}}, {"current", 2}, {"total", 3}});
+   pb.command("playback.select", {{"index", 0}});
+   check(!pb.offline_capture_active() && pb.overlay().is_null() &&
+         pb.desired() && pb.desired()->item.at("source") == "https://example.org/a.html",
+         "Owner playback command preempts active offlineCapture");
    std::filesystem::remove_all(dir2);
   }
   std::filesystem::remove_all(directory);std::cout<<"Native setup panel, QR, ownership, title card fade and loading cover tests passed\n";return 0;
