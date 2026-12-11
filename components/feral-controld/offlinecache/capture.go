@@ -3,6 +3,7 @@ package offlinecache
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	go_http "net/http"
 	go_url "net/url"
@@ -121,6 +122,19 @@ type Capturer interface {
 // launching a second headless browser (feral-file#3635).
 type ObservedCapturer interface {
 	CaptureObserved(ctx context.Context, item dp1playlist.PlaylistItem, entry string, observed []ObservedResource) (*ItemRecord, error)
+}
+
+// ErrLiveCapturePreempted is returned when an owner playback command or an
+// offline transition preempts an in-progress real-player offline capture batch.
+var ErrLiveCapturePreempted = errors.New("offline cache: live capture preempted")
+
+// LiveSoftwareObserver drives the real feral-display player under a
+// "Downloading for offline display" overlay to observe an uncached software
+// artwork's HTTP dependencies without launching a second headless browser
+// (feral-file#3658).
+type LiveSoftwareObserver interface {
+	ObserveSoftwareItem(ctx context.Context, item dp1playlist.PlaylistItem, current, total int) (entry string, observed []ObservedResource, err error)
+	FinishBatch(ctx context.Context)
 }
 
 type capturer struct {

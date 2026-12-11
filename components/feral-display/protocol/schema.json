@@ -58,6 +58,7 @@
             "health.set",
             "connectivity.set",
             "overlay.set",
+            "offlineCapture.set",
             "input.dispatch",
             "schedule.set",
             "boot.set"
@@ -799,7 +800,8 @@
                   "enum": [
                     "setup",
                     "pairing",
-                    "recovery"
+                    "recovery",
+                    "offline_cache"
                   ]
                 },
                 "state": {
@@ -898,6 +900,52 @@
                       }
                     }
                   }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "owner": {
+                        "const": "offline_cache"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "state": {
+                        "enum": [
+                          "downloading",
+                          "hidden"
+                        ]
+                      },
+                      "fields": {
+                        "type": "object",
+                        "properties": {
+                          "title": {
+                            "type": "string",
+                            "maxLength": 2048,
+                            "description": "Wire limit is 2048 UTF-8 bytes, additionally enforced by peers."
+                          },
+                          "reason": {
+                            "type": "string",
+                            "maxLength": 2048,
+                            "description": "Wire limit is 2048 UTF-8 bytes, additionally enforced by peers."
+                          },
+                          "current": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 10000
+                          },
+                          "total": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 10000
+                          }
+                        },
+                        "required": [],
+                        "additionalProperties": false
+                      }
+                    }
+                  }
                 }
               ]
             }
@@ -905,6 +953,60 @@
           "required": [
             "params"
           ]
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "offlineCapture.set"
+            },
+            "params": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "stop": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "stop"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "item": {
+                      "$ref": "#/$defs/item"
+                    },
+                    "current": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 10000
+                    },
+                    "total": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 10000
+                    },
+                    "afterOccurrence": {
+                      "type": "string",
+                      "maxLength": 64,
+                      "description": "Wire limit is 64 UTF-8 bytes, additionally enforced by peers.",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "item",
+                    "current",
+                    "total"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "required": []
         },
         {
           "properties": {

@@ -596,3 +596,358 @@ func TestObserveLiveSoftware_DoesNotDowngradeCompletedExplicitKeep(t *testing.T)
 	require.Len(t, st.Items, 1)
 	assert.Equal(t, offlinecache.StateReady, st.Items[0].State)
 }
+
+type stubLiveSoftwareObserver struct {
+	mu      sync.Mutex
+	calls   []liveObserverCall
+	finish  int
+	handler func(ctx context.Context, item dp1playlist.PlaylistItem, current, total int) (string, []offlinecache.ObservedResource, error)
+}
+
+type liveObserverCall struct {
+	source  string
+	current int
+	total   int
+}
+
+func (s *stubLiveSoftwareObserver) ObserveSoftwareItem(ctx context.Context, item dp1playlist.PlaylistItem, current, total int) (string, []offlinecache.ObservedResource, error) {
+	s.mu.Lock()
+	s.calls = append(s.calls, liveObserverCall{source: item.Source, current: current, total: total})
+	fn := s.handler
+	s.mu.Unlock()
+	return fn(ctx, item, current, total)
+}
+
+func (s *stubLiveSoftwareObserver) FinishBatch(context.Context) {
+	s.mu.Lock()
+	s.finish++
+	s.mu.Unlock()
+}
+
+type softwareDeniedAdmission struct{}
+
+func (softwareDeniedAdmission) Admit(c offlinecache.MediaClass) offlinecache.AdmissionDecision {
+	if c == offlinecache.ClassSoftware {
+		return offlinecache.AdmissionDecision{Allowed: false, Reason: "software_thermal_block"}
+	}
+	return offlinecache.AdmissionDecision{Allowed: true}
+}
+
+func TestLiveSoftwareObserver_PromotesExistingFallbackAndCyclesUncachedBatch(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>a"))
+	})
+	mux.HandleFunc("/b.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>b"))
+	})
+	mux.HandleFunc("/c.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>c"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := offlinecache.NewStore(t.TempDir(), wrapper.NewOS(), wrapper.NewJSON(), zap.NewNop())
+	httpClient := wrapper.NewHTTPClient()
+	// Nil downloader proves no headless SwiftShader browser is ever launched.
+	cap := offlinecache.NewCapturer(
+		nil, nil, httpClient, httpClient, publicResolver{}, store,
+		wrapper.NewJSON(), wrapper.NewIO(), wrapper.NewClock(), 0, zap.NewNop(),
+	)
+	// Admission denies ClassSoftware (simulating old 75C SwiftShader gate) but allows ClassMedia.
+	svc := offlinecache.NewService(
+		store, &fixedClassifier{class: offlinecache.ClassSoftware}, cap, nil, wrapper.NewJSON(), 0, 0, nil,
+		offlinecache.AdmissionOptions{Controller: softwareDeniedAdmission{}, RetryInterval: 10 * time.Millisecond}, zap.NewNop(),
+	)
+	type liveConfigurable interface {
+		ObserveLiveSoftware(string, string, []offlinecache.ObservedResource) bool
+		SetLiveSoftwareObserver(offlinecache.LiveSoftwareObserver)
+		SetDisallowHeadless(bool)
+	}
+	cfg := svc.(liveConfigurable)
+	stub := &stubLiveSoftwareObserver{
+		handler: func(_ context.Context, item dp1playlist.PlaylistItem, _, _ int) (string, []offlinecache.ObservedResource, error) {
+			return item.Source, []offlinecache.ObservedResource{
+				{URL: item.Source, Method: "GET", Status: 200, MimeType: "text/html"},
+			}, nil
+		},
+	}
+	cfg.SetLiveSoftwareObserver(stub)
+	cfg.SetDisallowHeadless(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, svc.Start(ctx))
+	defer svc.Stop()
+
+	srcA := srv.URL + "/a.html"
+	srcB := srv.URL + "/b.html"
+	srcC := srv.URL + "/c.html"
+
+	// 1) Pre-populate A as a complete automatic OfflineFallback, then Keep A -> promotes in place with 0 liveObserver calls.
+	assert.True(t, cfg.ObserveLiveSoftware(srcA, srcA, []offlinecache.ObservedResource{
+		{URL: srcA, Method: "GET", Status: 200, MimeType: "text/html"},
+	}))
+	require.Eventually(t, func() bool {
+		return svc.HasReplayableItem(srcA)
+	}, 5*time.Second, 20*time.Millisecond)
+
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: srcA}))
+	require.Eventually(t, func() bool {
+		rec, err := store.LoadItem(offlinecache.SourceKey(srcA))
+		return err == nil && !rec.Automatic && !rec.OfflineFallback
+	}, 5*time.Second, 20*time.Millisecond)
+	stub.mu.Lock()
+	assert.Empty(t, stub.calls, "promoting an already-complete live fallback must not interrupt display")
+	stub.mu.Unlock()
+
+	// 2) Keep uncached B and C -> cycles through liveObserver (even with softwareDeniedAdmission) and calls FinishBatch.
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: srcB}))
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: srcC}))
+	require.Eventually(t, func() bool {
+		recB, errB := store.LoadItem(offlinecache.SourceKey(srcB))
+		recC, errC := store.LoadItem(offlinecache.SourceKey(srcC))
+		return errB == nil && !recB.Automatic && errC == nil && !recC.Automatic
+	}, 5*time.Second, 20*time.Millisecond)
+	require.Eventually(t, func() bool {
+		stub.mu.Lock()
+		defer stub.mu.Unlock()
+		return stub.finish >= 1
+	}, 5*time.Second, 20*time.Millisecond)
+
+	stub.mu.Lock()
+	require.Len(t, stub.calls, 2)
+	assert.Equal(t, srcB, stub.calls[0].source)
+	assert.Equal(t, srcC, stub.calls[1].source)
+	stub.mu.Unlock()
+}
+
+func TestLiveSoftwareObserver_PreemptionAbortsRemainingQueuedSoftwareJobs(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/p1.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>p1"))
+	})
+	mux.HandleFunc("/p2.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>p2"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := offlinecache.NewStore(t.TempDir(), wrapper.NewOS(), wrapper.NewJSON(), zap.NewNop())
+	httpClient := wrapper.NewHTTPClient()
+	cap := offlinecache.NewCapturer(
+		nil, nil, httpClient, httpClient, publicResolver{}, store,
+		wrapper.NewJSON(), wrapper.NewIO(), wrapper.NewClock(), 0, zap.NewNop(),
+	)
+	svc := offlinecache.NewService(
+		store, &fixedClassifier{class: offlinecache.ClassSoftware}, cap, nil, wrapper.NewJSON(), 0, 0, nil,
+		offlinecache.AdmissionOptions{}, zap.NewNop(),
+	)
+	type liveConfigurable interface {
+		SetLiveSoftwareObserver(offlinecache.LiveSoftwareObserver)
+		SetDisallowHeadless(bool)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	stub := &stubLiveSoftwareObserver{
+		handler: func(_ context.Context, _ dp1playlist.PlaylistItem, _, _ int) (string, []offlinecache.ObservedResource, error) {
+			close(started)
+			<-release
+			return "", nil, offlinecache.ErrLiveCapturePreempted
+		},
+	}
+	svc.(liveConfigurable).SetLiveSoftwareObserver(stub)
+	svc.(liveConfigurable).SetDisallowHeadless(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, svc.Start(ctx))
+	defer svc.Stop()
+
+	src1 := srv.URL + "/p1.html"
+	src2 := srv.URL + "/p2.html"
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: src1}))
+	<-started
+	// Queue p2 while p1 is running, then preempt p1.
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: src2}))
+	close(release)
+
+	require.Eventually(t, func() bool {
+		st, err := svc.Status(offlinecache.StatusRequest{Sources: []string{src1, src2}})
+		return err == nil && len(st.Items) == 2 &&
+			st.Items[0].State == offlinecache.StateFailed &&
+			st.Items[1].State == offlinecache.StateFailed
+	}, 5*time.Second, 20*time.Millisecond)
+
+	stub.mu.Lock()
+	assert.Len(t, stub.calls, 1, "preempted batch must not invoke liveObserver for remaining queued software jobs")
+	stub.mu.Unlock()
+}
+
+func TestLiveSoftwareObserver_FencesSubsequentItemsWhenPreemptedDuringHTTPDownload(t *testing.T) {
+	aFetchStarted := make(chan struct{})
+	aFetchRelease := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a.html", func(w http.ResponseWriter, r *http.Request) {
+		close(aFetchStarted)
+		<-aFetchRelease
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>a"))
+	})
+	mux.HandleFunc("/b.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>b"))
+	})
+	mux.HandleFunc("/c.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>c"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := offlinecache.NewStore(t.TempDir(), wrapper.NewOS(), wrapper.NewJSON(), zap.NewNop())
+	httpClient := wrapper.NewHTTPClient()
+	cap := offlinecache.NewCapturer(
+		nil, nil, httpClient, httpClient, publicResolver{}, store,
+		wrapper.NewJSON(), wrapper.NewIO(), wrapper.NewClock(), 0, zap.NewNop(),
+	)
+	svc := offlinecache.NewService(
+		store, &fixedClassifier{class: offlinecache.ClassSoftware}, cap, nil, wrapper.NewJSON(), 0, 0, nil,
+		offlinecache.AdmissionOptions{}, zap.NewNop(),
+	)
+	type liveConfigurable interface {
+		SetLiveSoftwareObserver(offlinecache.LiveSoftwareObserver)
+		SetDisallowHeadless(bool)
+	}
+	var preempted atomic.Bool
+	stub := &stubLiveSoftwareObserver{
+		handler: func(_ context.Context, item dp1playlist.PlaylistItem, current, _ int) (string, []offlinecache.ObservedResource, error) {
+			if current > 1 && preempted.Load() {
+				// Matches host afterOccurrence fence returning capture_preempted.
+				return "", nil, offlinecache.ErrLiveCapturePreempted
+			}
+			return item.Source, []offlinecache.ObservedResource{
+				{URL: item.Source, Method: "GET", Status: 200, MimeType: "text/html"},
+			}, nil
+		},
+	}
+	svc.(liveConfigurable).SetLiveSoftwareObserver(stub)
+	svc.(liveConfigurable).SetDisallowHeadless(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, svc.Start(ctx))
+	defer svc.Stop()
+
+	srcA := srv.URL + "/a.html"
+	srcB := srv.URL + "/b.html"
+	srcC := srv.URL + "/c.html"
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: srcA}))
+	<-aFetchStarted
+	// Queue B and C while A's HTTP transfer is in flight, then owner preempts.
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: srcB}))
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: srcC}))
+	preempted.Store(true)
+	close(aFetchRelease)
+
+	require.Eventually(t, func() bool {
+		st, err := svc.Status(offlinecache.StatusRequest{Sources: []string{srcA, srcB, srcC}})
+		if err != nil || len(st.Items) != 3 {
+			return false
+		}
+		bySource := make(map[string]offlinecache.ItemState, len(st.Items))
+		for _, item := range st.Items {
+			bySource[item.Source] = item.State
+		}
+		return bySource[srcA] == offlinecache.StateReady &&
+			bySource[srcB] == offlinecache.StateFailed &&
+			bySource[srcC] == offlinecache.StateFailed
+	}, 5*time.Second, 20*time.Millisecond)
+
+	stub.mu.Lock()
+	assert.Len(t, stub.calls, 2, "C must be aborted immediately once B hits the preemption fence")
+	stub.mu.Unlock()
+}
+
+func TestLiveSoftwareObserver_FinishesBatchWhenLastDeferredItemCleared(t *testing.T) {
+	aFetchStarted := make(chan struct{})
+	aFetchRelease := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a.html", func(w http.ResponseWriter, r *http.Request) {
+		close(aFetchStarted)
+		<-aFetchRelease
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>a"))
+	})
+	mux.HandleFunc("/b.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html>b"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store := offlinecache.NewStore(t.TempDir(), wrapper.NewOS(), wrapper.NewJSON(), zap.NewNop())
+	httpClient := wrapper.NewHTTPClient()
+	cap := offlinecache.NewCapturer(
+		nil, nil, httpClient, httpClient, publicResolver{}, store,
+		wrapper.NewJSON(), wrapper.NewIO(), wrapper.NewClock(), 0, zap.NewNop(),
+	)
+	var allowAdmit atomic.Bool
+	allowAdmit.Store(true)
+	svc := offlinecache.NewService(
+		store, &fixedClassifier{class: offlinecache.ClassSoftware}, cap, nil, wrapper.NewJSON(), 0, 0, nil,
+		offlinecache.AdmissionOptions{Controller: &toggleAdmission{allow: &allowAdmit}, RetryInterval: time.Hour}, zap.NewNop(),
+	)
+	type liveConfigurable interface {
+		SetLiveSoftwareObserver(offlinecache.LiveSoftwareObserver)
+		SetDisallowHeadless(bool)
+	}
+	stub := &stubLiveSoftwareObserver{
+		handler: func(_ context.Context, item dp1playlist.PlaylistItem, _, _ int) (string, []offlinecache.ObservedResource, error) {
+			return item.Source, []offlinecache.ObservedResource{
+				{URL: item.Source, Method: "GET", Status: 200, MimeType: "text/html"},
+			}, nil
+		},
+	}
+	svc.(liveConfigurable).SetLiveSoftwareObserver(stub)
+	svc.(liveConfigurable).SetDisallowHeadless(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, svc.Start(ctx))
+	defer svc.Stop()
+
+	srcA := srv.URL + "/a.html"
+	srcB := srv.URL + "/b.html"
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: srcA}))
+	<-aFetchStarted
+	// Queue B while A is capturing, then deny admission so B sits deferred after A finishes.
+	require.NoError(t, svc.DownloadItem(ctx, dp1playlist.PlaylistItem{Source: srcB}))
+	allowAdmit.Store(false)
+	close(aFetchRelease)
+
+	require.Eventually(t, func() bool {
+		st, err := svc.Status(offlinecache.StatusRequest{Sources: []string{srcA, srcB}})
+		if err != nil || len(st.Items) != 2 {
+			return false
+		}
+		bySource := make(map[string]offlinecache.ItemState, 2)
+		for _, item := range st.Items {
+			bySource[item.Source] = item.State
+		}
+		return bySource[srcA] == offlinecache.StateReady && bySource[srcB] == offlinecache.StateQueued
+	}, 5*time.Second, 20*time.Millisecond)
+
+	// Clearing the last deferred queued item must wake the worker and call FinishBatch immediately.
+	require.NoError(t, svc.ClearItem(srcB))
+	require.Eventually(t, func() bool {
+		stub.mu.Lock()
+		defer stub.mu.Unlock()
+		return stub.finish == 1
+	}, 5*time.Second, 20*time.Millisecond)
+}

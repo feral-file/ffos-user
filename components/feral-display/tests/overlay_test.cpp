@@ -173,6 +173,107 @@ int main(){
    pb.command("overlay.set", setup("softap_qr", {{"ssid", "FF1-new"}, {"client_attached", true}}));
    pb.tick(200000, ff::wall_ms());
    check(!pb.overlay().is_null(), "Attached phone setup QR never auto-clears");
+
+   // feral-file#3658: offline_cache downloading overlay and ephemeral offlineCapture.set lifecycle.
+   auto dl_panel = ff::overlay_panel({{"owner","offline_cache"},{"state","downloading"},{"fields",{{"current",2},{"total",5}}}});
+   check(!dl_panel.empty() && dl_panel.before_qr.size() == 3 &&
+         dl_panel.before_qr[0].markup == "Downloading for offline display" &&
+         dl_panel.before_qr[1].markup == "2 of 5",
+         "Offline download overlay renders title and counter");
+   pb.command("overlay.set", setup("hidden"));
+   pb.command("connectivity.set", {{"online", true}});
+   auto cap_res = pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap.html"}}}, {"current", 1}, {"total", 3}});
+   check(pb.offline_capture_active() && pb.desired() && pb.desired()->item.at("source") == "https://example.org/cap.html" &&
+         !pb.overlay().is_null() && pb.overlay()["owner"] == "offline_cache" && pb.overlay()["fields"]["current"] == 1,
+         "offlineCapture.set selects capture item ephemerally under downloading overlay");
+   pb.live_observed(cap_res["occurrence"].get<std::string>(), "https://example.org/cap.html",
+                    ff::Json::array({{{"url","https://example.org/cap.html"},{"method","GET"},{"status",200}}}),
+                    false, "https://example.org/cap.html");
+   check(pb.snapshot()["liveObserved"]["occurrence"] == cap_res["occurrence"],
+         "liveObserved publishes for offlineCapture occurrence");
+   pb.command("offlineCapture.set", {{"stop", true}});
+   check(!pb.offline_capture_active() && pb.overlay().is_null() &&
+         pb.desired() && pb.desired()->item.at("source") == "https://example.org/a.html",
+         "offlineCapture.set stop restores owner playlist without mutating SQLite state");
+   // Owner playback command preempts active offlineCapture immediately.
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap2.html"}}}, {"current", 2}, {"total", 3}});
+   pb.command("playback.select", {{"index", 0}});
+   check(!pb.offline_capture_active() && pb.overlay().is_null() &&
+         pb.desired() && pb.desired()->item.at("source") == "https://example.org/a.html",
+         "Owner playback command preempts active offlineCapture");
+
+   // F1: thermal hold clears offlineCapture state so playback resumes cleanly after cooling.
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-th.html"}}}, {"current", 1}, {"total", 1}});
+   pb.command("health.set", {{"thermal", true}});
+   check(!pb.offline_capture_active() && pb.overlay().is_null() && !pb.desired(),
+         "Thermal hold clears offlineCapture state and overlay");
+   pb.command("health.set", {{"thermal", false}});
+   check(!pb.offline_capture_active() && pb.overlay().is_null() &&
+         pb.desired() && pb.desired()->item.at("source") == "https://example.org/a.html",
+         "Clearing thermal hold restores owner artwork without stale download overlay");
+
+   // F2: host-enforced capture lease expires in tick() if controld crashes or restarts.
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-lease.html"}}}, {"current", 1}, {"total", 1}});
+   check(pb.offline_capture_active(), "Capture active before lease expiry");
+   pb.tick(400000, ff::wall_ms());
+   check(!pb.offline_capture_active() && pb.overlay().is_null() &&
+         pb.desired() && pb.desired()->item.at("source") == "https://example.org/a.html",
+         "Host capture lease expires and restores owner playback");
+
+   // F3: afterOccurrence fences subsequent batch items after an owner preemption.
+   auto cap_f3 = pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f3a.html"}}}, {"current", 1}, {"total", 2}});
+   pb.command("playback.select", {{"index", 0}});
+   bool fenced = false;
+   try {
+     pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f3b.html"}}}, {"current", 2}, {"total", 2}, {"afterOccurrence", cap_f3["occurrence"]}});
+   } catch (const ff::Error& e) {
+     fenced = (e.code == "capture_preempted");
+   }
+   check(fenced && !pb.offline_capture_active() && pb.desired() && pb.desired()->item.at("source") == "https://example.org/a.html",
+         "afterOccurrence rejects subsequent batch item after owner preemption");
+
+   // F4: unchanged playback.sleep {sleeping:false} on an awake device still restores owner artwork.
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f4.html"}}}, {"current", 1}, {"total", 1}});
+   pb.command("playback.sleep", {{"sleeping", false}});
+   check(!pb.offline_capture_active() && pb.overlay().is_null() &&
+         pb.desired() && pb.desired()->item.at("source") == "https://example.org/a.html",
+         "Unchanged wake command preempting capture restores owner artwork instead of leaving capture selected");
+
+   // F6: capture preserves owner autoplay_hold (both held and explicitly released) across stop and lease expiry.
+   pb.command("artworkPermissions.set", {{"autoplay", false}});
+   check(pb.desired() && pb.desired()->autoplay_hold && pb.media_paused(),
+         "autoplay:false holds owner occurrence before capture");
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f6a.html"}}}, {"current", 1}, {"total", 2}});
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f6b.html"}}}, {"current", 2}, {"total", 2}});
+   pb.command("offlineCapture.set", {{"stop", true}});
+   check(!pb.offline_capture_active() && pb.desired() && pb.desired()->autoplay_hold && pb.media_paused(),
+         "Stopping offlineCapture restores unreleased owner autoplay hold");
+   // Lease expiry also restores unreleased hold.
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f6c.html"}}}, {"current", 1}, {"total", 1}});
+   pb.tick(700000, ff::wall_ms());
+   check(!pb.offline_capture_active() && pb.desired() && pb.desired()->autoplay_hold && pb.media_paused(),
+         "Capture lease expiry restores unreleased owner autoplay hold");
+   // Explicitly releasing the hold before capture must stay released after capture stops.
+   pb.command("playback.pause", {{"paused", false}});
+   check(pb.desired() && !pb.desired()->autoplay_hold && !pb.media_paused(),
+         "playback.pause releases owner autoplay hold");
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f6d.html"}}}, {"current", 1}, {"total", 1}});
+   pb.command("offlineCapture.set", {{"stop", true}});
+   check(!pb.offline_capture_active() && pb.desired() && !pb.desired()->autoplay_hold && !pb.media_paused(),
+         "Stopping offlineCapture preserves explicitly released owner autoplay hold");
+
+   // F8: invisible setup narration yields to the download overlay while visible setup panels keep priority.
+   pb.command("overlay.set", {{"owner", "setup"}, {"state", "connecting"}});
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f8.html"}}}, {"current", 1}, {"total", 1}});
+   check(pb.overlay().is_object() && pb.overlay()["owner"] == "offline_cache" && pb.overlay()["state"] == "downloading" &&
+             !pb.setup_active(),
+         "Invisible setup narration yields to active offlineCapture download overlay");
+   pb.command("overlay.set", {{"owner", "setup"}, {"state", "softap_qr"}, {"fields", {{"ssid", "FF1-TEST"}, {"password", "12345678"}}}});
+   check(pb.overlay().is_object() && pb.overlay()["owner"] == "setup" && pb.overlay()["state"] == "softap_qr" &&
+             pb.setup_active(),
+         "Visible setup panel keeps priority over offlineCapture download overlay");
+   pb.command("overlay.set", {{"owner", "setup"}, {"state", "hidden"}});
+   pb.command("offlineCapture.set", {{"stop", true}});
    std::filesystem::remove_all(dir2);
   }
   std::filesystem::remove_all(directory);std::cout<<"Native setup panel, QR, ownership, title card fade and loading cover tests passed\n";return 0;

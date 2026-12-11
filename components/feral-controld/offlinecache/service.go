@@ -802,6 +802,12 @@ func (q *jobQueue) removeItems(keys map[string]bool) []captureJob {
 		kept = append(kept, j)
 	}
 	q.items = kept
+	if len(removed) > 0 {
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
+	}
 	return removed
 }
 
@@ -836,6 +842,10 @@ type service struct {
 	classifier             Classifier
 	capturer               Capturer
 	mediaCapturer          MediaCapturer
+	liveObserver           LiveSoftwareObserver
+	disallowHeadless       bool
+	liveBatchDone          int
+	liveBatchActive        bool
 	json                   wrapper.JSON
 	logger                 *zap.Logger
 
@@ -1168,6 +1178,7 @@ func (s *service) Stop() {
 
 func (s *service) run(ctx context.Context) {
 	defer close(s.doneCh)
+	defer s.finishLiveBatch()
 	// The ticker only matters while the queue holds nothing the admission
 	// gate will currently admit: pressure clearing produces no queue.wake,
 	// so without a periodic re-check those deferred jobs would wait for
@@ -1190,6 +1201,9 @@ func (s *service) run(ctx context.Context) {
 			s.pruneExpiredAutomatic()
 			s.enforceDiskLimit("", "")
 			nextStorageCheck = s.clock.Now().Add(time.Minute)
+		}
+		if s.liveBatchActive && (ctx.Err() != nil || s.pendingLiveSoftwareCount() == 0) {
+			s.finishLiveBatch()
 		}
 		j, ok := s.dequeueAdmitted()
 		// A thermally deferred software job must not starve admissible media.
@@ -1234,6 +1248,9 @@ func (s *service) run(ctx context.Context) {
 			}
 		}
 		s.process(ctx, j)
+		if s.liveBatchActive && (ctx.Err() != nil || s.pendingLiveSoftwareCount() == 0) {
+			s.finishLiveBatch()
+		}
 	}
 }
 
@@ -1327,6 +1344,13 @@ func (s *service) dequeueAdmitted() (captureJob, bool) {
 	}
 
 	if s.admission == nil {
+		if s.liveBatchActive {
+			if idx, _, found := s.queue.firstMatch(isLiveSoftwareJob); found {
+				popped, _ := s.queue.popAt(idx)
+				s.state[popped.sourceKey] = StateDownloading
+				return popped, true
+			}
+		}
 		popped, _ := s.queue.pop()
 		s.state[popped.sourceKey] = StateDownloading
 		return popped, true
@@ -1335,7 +1359,15 @@ func (s *service) dequeueAdmitted() (captureJob, bool) {
 	// One Admit call per distinct class per scan, memoized: the gate's
 	// verdict is a pure function of class within a single critical
 	// section, and a long queue of one class must not turn one dequeue
-	// into N gate evaluations.
+	// into N gate evaluations. When liveObserver handles ClassSoftware on
+	// the real player, no second headless SwiftShader browser is launched,
+	// so ClassSoftware uses the lightweight non-browser admission bucket.
+	admitClass := func(j captureJob) MediaClass {
+		if j.class == ClassSoftware && (s.liveObserver != nil || s.disallowHeadless) {
+			return ClassMedia
+		}
+		return j.class
+	}
 	decisions := make(map[MediaClass]AdmissionDecision, 2)
 	decide := func(c MediaClass) AdmissionDecision {
 		if d, seen := decisions[c]; seen {
@@ -1346,12 +1378,22 @@ func (s *service) dequeueAdmitted() (captureJob, bool) {
 		return d
 	}
 
+	if s.liveBatchActive {
+		if idx, _, found := s.queue.firstMatch(func(j captureJob) bool {
+			return isLiveSoftwareJob(j) && decide(admitClass(j)).Allowed
+		}); found {
+			popped, _ := s.queue.popAt(idx)
+			s.state[popped.sourceKey] = StateDownloading
+			return popped, true
+		}
+	}
+
 	if idx, _, found := s.queue.firstMatch(func(j captureJob) bool {
-		return decide(j.class).Allowed
+		return decide(admitClass(j)).Allowed
 	}); found {
 		popped, _ := s.queue.popAt(idx)
 		s.state[popped.sourceKey] = StateDownloading
-		bucket, name := bucketForClass(popped.class)
+		bucket, name := bucketForClass(admitClass(popped))
 		if s.deferLogged[bucket] {
 			delete(s.deferLogged, bucket)
 			s.logger.Info("offline cache: admitting download after deferral",
@@ -2790,9 +2832,124 @@ func (s *service) captureForClass(ctx context.Context, j captureJob) (*ItemRecor
 		return obs.CaptureObserved(ctx, j.item, j.observedEntry, j.observed)
 	}
 	if j.class == ClassSoftware {
+		// Fast path: an explicit Keep for a work already completely captured
+		// from live display promotes in place with zero screen interruption.
+		if (j.automatic == nil || !j.automatic.Load()) && (s.liveObserver != nil || s.disallowHeadless) {
+			if prev, loadErr := s.store.LoadItem(j.sourceKey); loadErr == nil &&
+				prev.Automatic && prev.OfflineFallback && prev.Coverage.Complete && allResourcesBrowserPolicyReady(prev.Resources) {
+				prev.Automatic = false
+				prev.OfflineFallback = false
+				for i := range prev.Resources {
+					prev.Resources[i].FreshUntil = time.Time{}
+				}
+				if saveErr := s.store.SaveItem(prev); saveErr != nil {
+					return nil, saveErr
+				}
+				return prev, nil
+			}
+		}
+		if s.liveObserver != nil {
+			obs, ok := s.capturer.(ObservedCapturer)
+			if !ok {
+				return nil, fmt.Errorf("offline cache: capturer does not support live-observed capture")
+			}
+			s.liveBatchDone++
+			total := s.liveBatchDone + s.pendingLiveSoftwareCount()
+			s.liveBatchActive = true
+			entry, observed, err := s.liveObserver.ObserveSoftwareItem(ctx, j.item, s.liveBatchDone, total)
+			if err != nil {
+				if errors.Is(err, ErrLiveCapturePreempted) {
+					s.finishLiveBatch()
+					s.abortQueuedLiveSoftware(ctx, ErrLiveCapturePreempted)
+				}
+				return nil, err
+			}
+			return obs.CaptureObserved(ctx, j.item, entry, observed)
+		}
+		if s.disallowHeadless {
+			return nil, fmt.Errorf("offline cache: live player observer unavailable for software capture")
+		}
 		return s.capturer.Capture(ctx, j.item, s.captureWindowMs)
 	}
 	return s.mediaCapturer.Capture(ctx, j.item)
+}
+
+func isLiveSoftwareJob(j captureJob) bool {
+	return j.class == ClassSoftware && len(j.observed) == 0 && (j.automatic == nil || !j.automatic.Load())
+}
+
+// SetLiveSoftwareObserver configures the real-player software observer used
+// for explicit Keep captures instead of headless SwiftShader Chromium. Must
+// be called before Start.
+func (s *service) SetLiveSoftwareObserver(obs LiveSoftwareObserver) {
+	s.liveObserver = obs
+}
+
+// SetDisallowHeadless disables the legacy headless-Chromium capture fallback.
+// Production Bootstrap always enables this so offline caching uses only the
+// real feral-display player (feral-file#3658).
+func (s *service) SetDisallowHeadless(disallow bool) {
+	s.disallowHeadless = disallow
+}
+
+func (s *service) pendingLiveSoftwareCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	count := 0
+	s.queue.forEach(func(j captureJob) bool {
+		if isLiveSoftwareJob(j) {
+			count++
+		}
+		return true
+	})
+	return count
+}
+
+func (s *service) abortQueuedLiveSoftware(ctx context.Context, reason error) {
+	s.mu.Lock()
+	var keys map[string]bool
+	s.queue.forEach(func(j captureJob) bool {
+		if isLiveSoftwareJob(j) {
+			if keys == nil {
+				keys = make(map[string]bool)
+			}
+			keys[j.sourceKey] = true
+		}
+		return true
+	})
+	if len(keys) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	removed := s.queue.removeItems(keys)
+	for _, j := range removed {
+		s.state[j.sourceKey] = StateFailed
+	}
+	s.mu.Unlock()
+	cov := Coverage{Reason: reason.Error()}
+	for _, j := range removed {
+		if j.queuedNotified != nil {
+			select {
+			case <-j.queuedNotified:
+			case <-ctx.Done():
+			}
+		}
+		s.notifyObserver(j.item.Source, StateFailed, cov)
+	}
+}
+
+func (s *service) finishLiveBatch() {
+	if !s.liveBatchActive {
+		return
+	}
+	s.liveBatchActive = false
+	s.liveBatchDone = 0
+	if s.liveObserver == nil {
+		return
+	}
+	finishCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.liveObserver.FinishBatch(finishCtx)
 }
 
 func (s *service) recordLiveObservedOutcome(key string, complete bool) {

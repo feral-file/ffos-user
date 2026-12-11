@@ -360,11 +360,12 @@ func defaultHeadlessLimits() HeadlessLimits {
 type Runtime struct {
 	// ObservePlayback must be wired before Start. It only retains a bounded
 	// snapshot; the service worker performs all background work.
-	ObservePlayback     func([]dp1playlist.PlaylistItem, int, bool)
-	ObserveLiveSoftware func(string, string, []ObservedResource) bool
-	SetCacheChanged     func(func())
-	Service             Service
-	KioskReplay         KioskReplay
+	ObservePlayback         func([]dp1playlist.PlaylistItem, int, bool)
+	ObserveLiveSoftware     func(string, string, []ObservedResource) bool
+	SetLiveSoftwareObserver func(LiveSoftwareObserver)
+	SetCacheChanged         func(func())
+	Service                 Service
+	KioskReplay             KioskReplay
 	// Store is the cache's store, for the onchfs materializer (the second
 	// producer of records; see Core).
 	Store Store
@@ -543,6 +544,9 @@ func Bootstrap(
 	svc := NewService(store, classifier, capturer, mediaCapturer, jsonWrapper, opts.CaptureWindowMs, opts.MaxDiskBytes, notifier, admissionOpts, logger)
 	worker := svc.(*service)
 	worker.storage = storage
+	// Production offline caching never spawns a second headless SwiftShader
+	// Chromium; software works use feral-display's live browser (feral-file#3658).
+	worker.disallowHeadless = true
 	var observePlayback func([]dp1playlist.PlaylistItem, int, bool)
 	var observeLiveSoftware func(string, string, []ObservedResource) bool
 	if opts.AutomaticPlayback {
@@ -551,8 +555,10 @@ func Bootstrap(
 		observeLiveSoftware = worker.ObserveLiveSoftware
 	}
 	return Runtime{
-		ObservePlayback: observePlayback, ObserveLiveSoftware: observeLiveSoftware, SetCacheChanged: func(fn func()) { worker.onCacheChanged = fn },
-		Service: svc, KioskReplay: core.KioskReplay, ScopeLost: core.ScopeLost, Store: store,
+		ObservePlayback: observePlayback, ObserveLiveSoftware: observeLiveSoftware,
+		SetLiveSoftwareObserver: worker.SetLiveSoftwareObserver,
+		SetCacheChanged:         func(fn func()) { worker.onCacheChanged = fn },
+		Service:                 svc, KioskReplay: core.KioskReplay, ScopeLost: core.ScopeLost, Store: store,
 		StaticServer: core.StaticServer, Notifier: notifier, SysMetricsSink: sysMetricsSink,
 		NewMediaHealthRenderer: func(routing MediaHealthRouting) mediahealth.Renderer {
 			return NewMediaHealthRenderer(capturer, routing)

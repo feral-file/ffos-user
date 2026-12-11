@@ -34,6 +34,11 @@ type PlaylistRef struct {
 	Bytes     int    `json:"bytes"`
 }
 
+type ProtectionStatus struct {
+	Thermal        bool `json:"thermal"`
+	ServiceFailure bool `json:"serviceFailure"`
+}
+
 type Snapshot struct {
 	// LiveObserved carries the network URLs a live online web artwork fetched,
 	// published once after load settles so controld can cache it offline without
@@ -72,6 +77,8 @@ type Snapshot struct {
 	// differs from document order only while shuffled.
 	Order               []int                `json:"order,omitempty"`
 	Online              bool                 `json:"online"`
+	ConnectivityKnown   bool                 `json:"connectivityKnown"`
+	Protection          *ProtectionStatus    `json:"protection,omitempty"`
 	Settings            Settings             `json:"settings"`
 	Overlay             *Overlay             `json:"overlay"`
 	Media               json.RawMessage      `json:"media"`

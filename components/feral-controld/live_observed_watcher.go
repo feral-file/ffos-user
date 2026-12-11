@@ -31,6 +31,12 @@ func watchLiveObservedSoftware(
 			if lo == nil || lo.Occurrence == "" || lo.Occurrence == lastOccurrence || lo.Source == "" {
 				return
 			}
+			// Explicit Keep downloads drive feral-display under the offline_cache
+			// overlay and consume their own liveObserved directly.
+			if delivery.Snapshot.Overlay != nil && delivery.Snapshot.Overlay.Owner == "offline_cache" {
+				lastOccurrence = lo.Occurrence
+				return
+			}
 			// Never promote an incomplete live observation (pending request at
 			// hard deadline, failed dependency, or payload cap overflow) into a
 			// complete offline fallback.

@@ -120,6 +120,7 @@ type app struct {
 	OfflineCacheService      offlinecache.Service
 	OfflineCacheStaticServer offlinecache.StaticServer
 	observeLiveSoftware      func(string, string, []offlinecache.ObservedResource) bool
+	setLiveSoftwareObserver  func(offlinecache.LiveSoftwareObserver)
 	// OfflineCacheNotifier's shutdown (its background WS-delivery worker,
 	// stopped via CloseWithin — see run's defer) is driven directly here
 	// rather than through OfflineCacheService: Service only holds it via
@@ -564,6 +565,15 @@ func (app *app) run(ctx context.Context, conf *config.Config) error {
 						zap.Duration("budget", offlinecache.ShutdownCloseBudget))
 				}
 			}()
+		}
+		if app.nativePlayer != nil && app.setLiveSoftwareObserver != nil {
+			liveCapturer := newLivePlayerCapturer(app.nativePlayer, app.Logger)
+			// Clear any orphaned offline capture left behind if controld
+			// crashed or restarted mid-batch (feral-file#3658).
+			clearCtx, clearCancel := context.WithTimeout(ctx, 2*time.Second)
+			liveCapturer.FinishBatch(clearCtx)
+			clearCancel()
+			app.setLiveSoftwareObserver(liveCapturer)
 		}
 		if err := app.OfflineCacheService.Start(ctx); err != nil {
 			app.Logger.Error("Failed to start offline cache service", zap.Error(err))
@@ -1149,6 +1159,7 @@ func initializeApp(
 	var offlineCacheAdmission offlinecache.AdmissionController
 	var offlineCacheStore offlinecache.Store
 	var observeLiveSoftware func(string, string, []offlinecache.ObservedResource) bool
+	var setLiveSoftwareObserver func(offlinecache.LiveSoftwareObserver)
 	onchfsConfig := config.Get().OnchfsTuning(logger)
 	web3Config := config.Get().Web3Tuning(logger)
 	if offlineCacheConfig != nil && offlineCacheConfig.Enabled {
@@ -1168,6 +1179,7 @@ func initializeApp(
 		offlineCacheAdmission = ocRuntime.Admission
 		offlineCacheStore = ocRuntime.Store
 		observeLiveSoftware = ocRuntime.ObserveLiveSoftware
+		setLiveSoftwareObserver = ocRuntime.SetLiveSoftwareObserver
 		if ocRuntime.ObservePlayback != nil {
 			playbackObservers = append(playbackObservers, func(st *status.PlayerStatus) {
 				if st == nil || (st.Command != string(commands.CMD_DISPLAY_PLAYLIST) && st.Command != string(commands.CMD_DISPLAY_DEFAULT_PLAYLIST)) || st.Items == nil || st.Index == nil {
@@ -1995,6 +2007,7 @@ func initializeApp(
 		OfflineCacheService:      offlineCache,
 		OfflineCacheStaticServer: offlineCacheStaticServer,
 		observeLiveSoftware:      observeLiveSoftware,
+		setLiveSoftwareObserver:  setLiveSoftwareObserver,
 		OfflineCacheNotifier:     offlineCacheNotifier,
 		Hub:                      hub,
 		LinkChecker:              linkChecker,
