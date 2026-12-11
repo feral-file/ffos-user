@@ -1160,7 +1160,8 @@ bool Playback::offline_playback_degraded() const {
 bool Playback::setup_active() const {
   if (!overlay_.is_object() || overlay_.value("owner", "") != "setup") return false;
   // A saved work that is loading gets the loading cover, not the artwork.
-  return !overlay().is_null() || !selected_;
+  const auto active = overlay();
+  return (active.is_object() && active.value("owner", "") == "setup") || !selected_;
 }
 Json Playback::overlay() const {
   // A reconnect advisory can yield before presentation. Waiting for presented()
@@ -1169,15 +1170,18 @@ Json Playback::overlay() const {
   // join_failed, setup_error) must not hold the wall either: with no panel
   // to explain it, a held work would look frozen. The request stays stored
   // so a later hide by its owner still matches.
-  if (overlay_.is_object() && overlay_panel(overlay_).empty()) return nullptr;
+  if (overlay_.is_object() && overlay_panel(overlay_).empty()) {
+    return offline_capture_active_ ? offline_capture_overlay_ : Json(nullptr);
+  }
   // feral-file#3635: on an offline unit with a ready saved work, the automatic
   // Wi-Fi join QR shows for one minute after the episode's first raise, then
   // clears and stays cleared across SoftAP recheck blinks.
   if (overlay_.is_object() && overlay_.value("owner", "") == "setup" &&
       overlay_.contains("fields") && overlay_["fields"].value("passive",false) && connectivity_known_ && !online_ &&
       passive_softap_cleared_ &&
-      (presented_ || (selected_ && selected_->frame_available && selected_->stage != "failed")))
-    return nullptr;
+      (presented_ || (selected_ && selected_->frame_available && selected_->stage != "failed"))) {
+    return offline_capture_active_ ? offline_capture_overlay_ : Json(nullptr);
+  }
   if (!overlay_.is_null()) return overlay_;
   if (offline_capture_active_) return offline_capture_overlay_;
   return nullptr;

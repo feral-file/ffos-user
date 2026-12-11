@@ -261,6 +261,19 @@ int main(){
    pb.command("offlineCapture.set", {{"stop", true}});
    check(!pb.offline_capture_active() && pb.desired() && !pb.desired()->autoplay_hold && !pb.media_paused(),
          "Stopping offlineCapture preserves explicitly released owner autoplay hold");
+
+   // F8: invisible setup narration yields to the download overlay while visible setup panels keep priority.
+   pb.command("overlay.set", {{"owner", "setup"}, {"state", "connecting"}});
+   pb.command("offlineCapture.set", {{"item", {{"source", "https://example.org/cap-f8.html"}}}, {"current", 1}, {"total", 1}});
+   check(pb.overlay().is_object() && pb.overlay()["owner"] == "offline_cache" && pb.overlay()["state"] == "downloading" &&
+             !pb.setup_active(),
+         "Invisible setup narration yields to active offlineCapture download overlay");
+   pb.command("overlay.set", {{"owner", "setup"}, {"state", "softap_qr"}, {"fields", {{"ssid", "FF1-TEST"}, {"password", "12345678"}}}});
+   check(pb.overlay().is_object() && pb.overlay()["owner"] == "setup" && pb.overlay()["state"] == "softap_qr" &&
+             pb.setup_active(),
+         "Visible setup panel keeps priority over offlineCapture download overlay");
+   pb.command("overlay.set", {{"owner", "setup"}, {"state", "hidden"}});
+   pb.command("offlineCapture.set", {{"stop", true}});
    std::filesystem::remove_all(dir2);
   }
   std::filesystem::remove_all(directory);std::cout<<"Native setup panel, QR, ownership, title card fade and loading cover tests passed\n";return 0;
