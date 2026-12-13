@@ -23,6 +23,59 @@ Once the update is available on its release channel, follow the
 [post-release device health check](docs/post-release-health-check.md) and record
 the results in the private issue tracker.
 
+## Next release (version to be chosen) — full-image Staging build request
+
+After `develop` is promoted to `staging` in BOTH repositories, the release
+operator dispatches `feral-file/ffos` workflow `build-image-to-cf.yml` on
+`staging`. No agent dispatches it.
+
+| Input | Value |
+| --- | --- |
+| version | to be chosen by the release operator (3.2.2 is on `release`; the development qualification images used 3.2.4 and 3.2.5) |
+| environment | Staging |
+| ffos_user_ref | staging (the SHA after promotion, recorded here once known) |
+| pacman_snapshot | 2026/07/13 |
+| dev_iso | false |
+| update_min_version | true |
+| update_required_version | false |
+| update_recovery_version | false |
+
+- **Why full-image.** The diff against `release` (3.2.2) touches both rails:
+  `components/**` (feral-controld, feral-display, feral-watchdog,
+  feral-sys-monitord) and `users/feralfile/**` (`ff1-burnin.sh` and
+  `migrate-legacy-playback.py`, both moved from system Chromium to
+  `feral-display --cef`; the factory test's measured items, `ff1-thermal.py`
+  and its load pages). `ffos` changes too (ffos #202, #203, #205) and must
+  be promoted in the same step: its image drops the `chromium` package, and its
+  image-build guard refuses a Chromium-free image built from an `ffos-user`
+  ref without the matching CEF callers.
+- **Contents.** Every browser task on the bundled CEF and no system Chromium
+  (#570, ffos #202), on the in-house CEF 158 SDK (#580); live HTML/JS works
+  saved offline from the real player, and Keep cycling through the player with
+  an overlay (#583, #585, #587); the offline Wi-Fi join QR shown for one minute
+  then cleared (#582); the automatic-update device setting
+  (#584, ffos #205) and the explicit signed OTA image URL (ffos #203); series
+  and `displayAt` selection before expansion (#559); DP-1 v1.2.0
+  `contract.chainId` (#579); LAN-open input to the work on screen (#575); the
+  DIMM thermal hold and hwmon temperatures (#578); first play and WebGL video
+  across seeks (#581); the factory test's stress test and artwork load,
+  measured, as menu items 10 and 11 (#577).
+- **Update flags.** `update_min_version: true` matches the earlier Staging
+  builds. The Production request keeps all three `false`.
+- **Before promoting to `release`.** Bench the Staging image:
+  - a 3.2.2 → this-version OTA, and confirm `chromium` is gone and
+    `controld.json` names `/usr/bin/feral-display`;
+  - a 3.0.1 or 3.1.x → this-version OTA with a cast saved: the legacy playback
+    import now reads the old profile with CEF 158 instead of Chromium, and no
+    bench has run that path yet. Expect "Legacy playback migration: active" in
+    the `btrfs-subvolume-manager` journal and the cast resuming;
+  - Keep on a live HTML/JS work that this device has already played, then play
+    it with the WAN unplugged;
+  - automatic updates switched off, then the nightly timer: no update runs,
+    and "Update now" still updates;
+  - a heavy WebGL work in a Toko for an hour, watching for the DIMM thermal
+    hold ("Cooling down") cycling.
+
 ## 3.2.2 — full-image Staging build request
 
 After `develop` is promoted to `staging`, the release operator dispatches

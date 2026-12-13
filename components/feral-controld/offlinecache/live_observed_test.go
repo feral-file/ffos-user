@@ -951,3 +951,54 @@ func TestLiveSoftwareObserver_FinishesBatchWhenLastDeferredItemCleared(t *testin
 		return stub.finish == 1
 	}, 5*time.Second, 20*time.Millisecond)
 }
+
+// A work the live player has played before is revalidated from its
+// persistent CEF disk cache, so CDP reports its resources as 304. Those must
+// capture as the 200 bodies the page received, while a resource whose
+// unconditional refetch fails still leaves the record incomplete.
+func TestCaptureObserved_RevalidatedNotModifiedCapturesAsComplete(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/index.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<!doctype html><script src=\"/sketch.js\"></script>"))
+	})
+	mux.HandleFunc("/sketch.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = w.Write([]byte("console.log('art');"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	newCapturer := func() offlinecache.Capturer {
+		store := offlinecache.NewStore(t.TempDir(), wrapper.NewOS(), wrapper.NewJSON(), zap.NewNop())
+		httpClient := wrapper.NewHTTPClient()
+		return offlinecache.NewCapturer(nil, nil, httpClient, httpClient, publicResolver{}, store,
+			wrapper.NewJSON(), wrapper.NewIO(), wrapper.NewClock(), 0, zap.NewNop())
+	}
+	item := dp1playlist.PlaylistItem{Source: srv.URL + "/index.html"}
+
+	t.Run("revalidated resources are complete", func(t *testing.T) {
+		cap := newCapturer().(offlinecache.ObservedCapturer)
+		rec, err := cap.CaptureObserved(context.Background(), item, item.Source, []offlinecache.ObservedResource{
+			{URL: srv.URL + "/index.html", Method: "GET", Status: 304, MimeType: "text/html"},
+			{URL: srv.URL + "/sketch.js", Method: "GET", Status: 304, MimeType: "application/javascript"},
+		})
+		require.NoError(t, err)
+		assert.True(t, rec.Coverage.Complete, rec.Coverage.Reason)
+		require.Len(t, rec.Resources, 2)
+		for _, r := range rec.Resources {
+			assert.Equal(t, http.StatusOK, r.Status)
+			assert.NotEmpty(t, r.SHA256)
+		}
+	})
+
+	t.Run("a 304 whose refetch fails stays incomplete", func(t *testing.T) {
+		cap := newCapturer().(offlinecache.ObservedCapturer)
+		rec, err := cap.CaptureObserved(context.Background(), item, item.Source, []offlinecache.ObservedResource{
+			{URL: srv.URL + "/index.html", Method: "GET", Status: 304, MimeType: "text/html"},
+			{URL: srv.URL + "/gone.js", Method: "GET", Status: 304, MimeType: "application/javascript"},
+		})
+		require.NoError(t, err)
+		assert.False(t, rec.Coverage.Complete)
+	})
+}
