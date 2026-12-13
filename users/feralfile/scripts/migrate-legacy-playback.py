@@ -90,7 +90,9 @@ def read_profile(source, directory):
             "--ozone-platform=headless", "--ffos-persistent-profile",
             "--disable-gpu", "--disable-background-networking", "--no-proxy-server",
             f"--user-data-dir={directory}", "--ffos-start-url=http://127.0.0.1:8080/read",
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Keep the engine's stderr: a failed read sends the device back to its
+        # old root on every OTA attempt, and that error is the only clue why.
+        ], stdout=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + 45
             while server.export is None and process.poll() is None and time.monotonic() < deadline:

@@ -550,8 +550,18 @@ func (c *capturer) CaptureObserved(ctx context.Context, item dp1playlist.Playlis
 		if method != go_http.MethodGet && method != go_http.MethodHead && method != go_http.MethodOptions {
 			continue
 		}
+		status := obs.Status
+		if status == go_http.StatusNotModified && obs.RedirectTo == "" && method != go_http.MethodOptions {
+			// The live player shares the work's persistent CEF disk cache, so a
+			// work played before reports its revalidated resources as 304. The
+			// page received the cached 200 body, and the refetch below is an
+			// unconditional GET whose own non-2xx status still fails the
+			// resource, so record it as the 200 it was. Left as 304, every
+			// recently played work would capture as incomplete forever.
+			status = go_http.StatusOK
+		}
 		rawHeaders := obs.Headers
-		isRedirect := obs.Status >= go_http.StatusMultipleChoices && obs.Status < go_http.StatusBadRequest && obs.RedirectTo != ""
+		isRedirect := status >= go_http.StatusMultipleChoices && status < go_http.StatusBadRequest && obs.RedirectTo != ""
 		if rawHeaders == nil && method != go_http.MethodOptions && !isRedirect {
 			// GET/HEAD 2xx resources are refetched over HTTP below, where
 			// fetchAndStoreBody replaces HeaderFields and BrowserPolicyVersion
@@ -570,7 +580,7 @@ func (c *capturer) CaptureObserved(ctx context.Context, item dp1playlist.Playlis
 		}
 		tracker.recordResource(observedResponse{
 			URL:                obs.URL,
-			Status:             obs.Status,
+			Status:             status,
 			ContentType:        headerValue(rawHeaders, "Content-Type"),
 			SniffedContentType: obs.MimeType,
 			RedirectTo:         obs.RedirectTo,
@@ -860,9 +870,11 @@ func (c *capturer) resolveResources(ctx, phaseCtx context.Context, tracker *capt
 			// and the redirect itself was only ever observed, never
 			// re-issued, so method safety does not apply here.
 		case !res.pendingWorkerScript && (res.Status < go_http.StatusOK || res.Status >= go_http.StatusMultipleChoices):
-			// A non-2xx, non-redirect response (4xx/5xx, or a 304 the
-			// page's own request observed via HTTP cache revalidation)
-			// has no faithful replay short of storing the exact error
+			// A non-2xx, non-redirect response (4xx/5xx, or a 304 this
+			// capture's own headless browser observed via HTTP cache
+			// revalidation; CaptureObserved instead records the live
+			// player's revalidated 304s as the 200s they served) has no
+			// faithful replay short of storing the exact error
 			// body/status the live origin returned at capture time, and
 			// fetchAndStoreBody's unconditional re-GET cannot reproduce
 			// a conditional-request 304. Marking it incomplete here (an
