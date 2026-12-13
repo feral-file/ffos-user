@@ -1,0 +1,176 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>FF1 thermal load</title>
+<style>
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; }
+video { position: fixed; right: 0; bottom: 0; width: 25vw; }
+</style>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+// The load of the factory test's thermal measurement (menu item 10, the stress test, and the cooldown of item 11; the
+// sampler is scripts/ff1-thermal.py). A fixed amount of work: nothing here
+// depends on the panel's size, on the window or on chance, so two units do
+// the same work and their rates compare. Any change to this file or to
+// burnin.js PHASE_PARAMS changes what the records mean: raise
+// burnin.js LOAD_VERSIONS with it.
+//
+// The query is the load (burnin.js thermalSrc builds it from PHASE_PARAMS):
+//   c=<compute passes a frame>  res=<side of the compute target, px>
+//   m=<memory passes a frame>   mres=<side of the memory target, px>  taps=<rounds of 4 fetches>
+//   cpu=<workers>  video=<url>  run=<the run>  phase=<the phase this page reports for>
+// Every second it posts what it has done since it loaded (frames, worker
+// loops, decoded video frames, whether the GPU context was lost) to
+// /thermal/report. The sampler takes the differences, and is the judge of a
+// load that stopped: this page draws and counts, nothing else.
+const q = new URLSearchParams(location.search), num = (k, d) => Number(q.get(k) ?? d);
+const C = num('c', 0), RES = num('res', 1344), ITER = 8;
+const M = num('m', 0), MRES = num('mres', 544), TAPS = num('taps', 6);
+const CPU = num('cpu', 0), VIDEO = q.get('video'), RUN = q.get('run') || '', PHASE = q.get('phase') || '';
+const TILES = 4;      // RES and MRES are multiples of it
+const canvas = document.getElementById('c');
+// The canvas is only where the result is shown. The work is done in targets
+// of a fixed size: the window may not have its final size yet when this
+// runs, and the load must not follow it.
+const fit = () => { canvas.width = innerWidth; canvas.height = innerHeight; };
+fit(); addEventListener('resize', fit);
+const gl = canvas.getContext('webgl2', { antialias: false, powerPreference: 'high-performance' });
+// A lost context draws nothing while requestAnimationFrame goes on counting:
+// the page's frame count alone would say all is well on an idle unit.
+let lost = !gl;
+canvas.addEventListener('webglcontextlost', () => { lost = true; });
+
+const VS = `#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p,0.,1.); }`;
+const NOISE = `float h(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }`;
+// Compute: domain-warped noise. Arithmetic only, so the GPU's share of the
+// SoC's power goes to its shader cores.
+const FS_COMPUTE = `#version 300 es
+precision highp float; uniform vec2 r; uniform float t; uniform float seed; out vec4 o; ${NOISE}
+float n(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
+  return mix(mix(h(i),h(i+vec2(1,0)),f.x), mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x), f.y); }
+float fbm(vec2 p){ float a=.5, s=0.; for(int k=0;k<${ITER};k++){ s+=a*n(p); p=p*2.03+vec2(1.7,9.2); a*=.5; } return s; }
+void main(){ vec2 u = (gl_FragCoord.xy*2.-r)/min(r.x,r.y)*1.5 + seed;
+  vec2 w = vec2(fbm(u+t*.11), fbm(u+vec2(5.2,1.3)-t*.07));
+  vec2 w2 = vec2(fbm(u+3.*w+vec2(1.7,9.2)+t*.05), fbm(u+3.*w+vec2(8.3,2.8)));
+  float f = fbm(u+3.*w2);
+  vec3 col = mix(vec3(.05,.1,.35), vec3(.95,.55,.15), f);
+  col = mix(col, vec3(.9,.95,1.), dot(w2,w2)*.45); col = mix(col, vec3(.1,.6,.5), w.x*w.x*.5);
+  o = vec4(col, 1./float(${Math.max(C, 1)})); }`;
+// Memory: fetches at scattered places in four 64 MB textures, far larger
+// than any cache, so each one is a trip to the DIMM (the GPU of this SoC has
+// no memory of its own). This is what heats the DIMM with the CPU idle.
+const FS_MEMORY = `#version 300 es
+precision highp float; uniform sampler2D m0,m1,m2,m3; uniform vec2 r; uniform float t; out vec4 o; ${NOISE}
+void main(){ vec2 u = gl_FragCoord.xy/r; vec3 s = vec3(0.);
+  for(int k=0;k<${TAPS};k++){ vec2 a = fract(vec2(h(u+float(k)*.37+t), h(u.yx-float(k)*.91-t)));
+    s += texture(m0,a).rgb + texture(m1,a.yx).rgb + texture(m2,1.-a).rgb + texture(m3,fract(a*7.3)).rgb; }
+  o = vec4(s/float(${TAPS * 4}), 1.); }`;
+
+function program(fs) {
+  const sh = (type, src) => {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'p'); gl.linkProgram(p);
+  return p;
+}
+function target(side) {
+  const fb = gl.createFramebuffer(), tx = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, tx); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, side, side);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tx, 0);
+  return fb;
+}
+// One draw of a slow shader over a whole target can outlast the kernel's GPU
+// job timeout; amdgpu then resets the GPU and the context is lost (seen on
+// the bench: docs/evidence/factory-aging-thermal-20261209). Tiles, each
+// flushed, keep every job short.
+function tiled(side) {
+  const T = side / TILES;
+  gl.viewport(0, 0, side, side); gl.enable(gl.SCISSOR_TEST);
+  for (let ty = 0; ty < TILES; ty++) for (let tx = 0; tx < TILES; tx++) {
+    gl.scissor(tx * T, ty * T, T, T); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.flush();
+  }
+  gl.disable(gl.SCISSOR_TEST);
+}
+
+let pc = null, fbC = null, pm = null, fbM = null;
+try {
+  if (!lost && (C > 0 || M > 0)) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  }
+  if (!lost && C > 0) { pc = program(FS_COMPUTE); fbC = target(RES); }
+  if (!lost && M > 0) {
+    pm = program(FS_MEMORY); fbM = target(MRES); gl.useProgram(pm);
+    for (let k = 0; k < 4; k++) {
+      gl.uniform1i(gl.getUniformLocation(pm, 'm' + k), k);
+      // The same bytes on every unit: a fixed generator, not Math.random.
+      const S = 4096, d = new Uint8Array(S * S * 4); let x = 12345 + k;
+      for (let j = 0; j < d.length; j += 4) { x = (x * 1664525 + 1013904223) >>> 0; d[j] = x >>> 24; d[j + 1] = x >>> 16; d[j + 2] = x >>> 8; d[j + 3] = 255; }
+      gl.activeTexture(gl.TEXTURE0 + k); gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, S, S, 0, gl.RGBA, gl.UNSIGNED_BYTE, d);
+      for (const [n, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.REPEAT], [gl.TEXTURE_WRAP_T, gl.REPEAT]]) gl.texParameteri(gl.TEXTURE_2D, n, v);
+    }
+  }
+} catch (e) {
+  lost = true;   // a shader that did not compile: no load, and the sampler is told so
+}
+
+// CPU: workers in a tight loop of arithmetic. Their loops a second are the
+// record's measure of the cores: a core held back does fewer.
+let loops = 0;
+const workerUrl = URL.createObjectURL(new Blob([`let x=1.1, n=0;
+function burn(){ const e=performance.now()+200; while(performance.now()<e){ for(let k=0;k<20000;k++){ x=Math.sqrt(x*x+k)%7.3+1; } n++; } setTimeout(burn,0); }
+burn(); setInterval(()=>{ postMessage(n); n=0; },1000);`], { type: 'text/javascript' }));
+for (let k = 0; k < CPU; k++) { const w = new Worker(workerUrl); w.onmessage = e => { loops += e.data; }; }
+
+let video = null;
+if (VIDEO) {
+  video = document.createElement('video');
+  video.src = VIDEO; video.muted = true; video.loop = true; video.autoplay = true;
+  document.body.appendChild(video);
+}
+
+let frames = 0;
+function frame(ms) {
+  if (!lost) {
+    const t = ms / 1000;
+    if (pc) {
+      gl.useProgram(pc); gl.bindFramebuffer(gl.FRAMEBUFFER, fbC); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.uniform2f(gl.getUniformLocation(pc, 'r'), RES, RES); gl.uniform1f(gl.getUniformLocation(pc, 't'), t);
+      for (let k = 0; k < C; k++) { gl.uniform1f(gl.getUniformLocation(pc, 'seed'), k * 0.013); tiled(RES); }
+      gl.disable(gl.BLEND);
+    }
+    if (pm) {
+      gl.useProgram(pm); gl.bindFramebuffer(gl.FRAMEBUFFER, fbM);
+      gl.uniform2f(gl.getUniformLocation(pm, 'r'), MRES, MRES);
+      for (let k = 0; k < M; k++) { gl.uniform1f(gl.getUniformLocation(pm, 't'), t + k * 0.1); tiled(MRES); }
+    }
+    // To the screen: the compute image, and the memory image in a corner (or
+    // alone), so each layer is seen to run.
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    if (pc) { gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbC); gl.blitFramebuffer(0, 0, RES, RES, 0, 0, canvas.width, canvas.height, gl.COLOR_BUFFER_BIT, gl.LINEAR); }
+    if (pm) {
+      const s = pc ? Math.round(canvas.height / 4) : Math.min(canvas.width, canvas.height);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbM); gl.blitFramebuffer(0, 0, MRES, MRES, 0, 0, s, s, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    }
+  }
+  frames++;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// On a timer, not on a frame: a page that draws nothing must still say so.
+setInterval(() => {
+  let clip = 0;
+  try { if (video) clip = video.getVideoPlaybackQuality().totalVideoFrames; } catch (e) { /* no count */ }
+  fetch('/thermal/report', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ run: RUN, phase: PHASE, frames, loops, clip, lost }) }).catch(() => {});
+}, 1000);
+</script>
