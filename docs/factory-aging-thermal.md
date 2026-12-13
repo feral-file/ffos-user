@@ -1,6 +1,6 @@
 # Factory test: the thermal measurements
 
-Two items of the factory test menu (`docs/plans/factory-test-menu.md`) are
+Two items of the factory test menu are
 measured runs: 10, the stress test, and 11, the artwork load. This page says
 what they do and what the other repositories rely on. The reference
 measurements behind the stress test are in

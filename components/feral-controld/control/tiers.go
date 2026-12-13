@@ -66,6 +66,7 @@ var commandTiers = map[string]Tier{
 	// as setContentPolicy (feral-file/ffos-user#425): it changes what plays
 	// on the device, not merely what a controller is shown.
 	string(commands.CMD_SET_SERIES_PLAYBACK):  TierOwner,
+	string(commands.CMD_SET_AUTO_UPDATE):      TierOwner,
 	string(commands.CMD_ANALYTICS_TOGGLE):     TierOwner,
 	string(commands.CMD_BETA_FEATURES_TOGGLE): TierOwner,
 	// shutdown is the one power command nobody on the LAN can undo: the
@@ -129,6 +130,7 @@ var commandTiers = map[string]Tier{
 	string(commands.CMD_RUN_NETWORK_DIAGNOSTICS): TierController,
 	string(commands.CMD_GET_CONTENT_POLICY):      TierController,
 	string(commands.CMD_GET_SERIES_PLAYBACK):     TierController,
+	string(commands.CMD_GET_AUTO_UPDATE):         TierController,
 	// Input to the work on screen (Interact). The native input lane hands
 	// each event to the player's input.dispatch for the presented work only,
 	// never to the OS. Anyone on the LAN may already load any page with

@@ -19,6 +19,7 @@ import (
 	"github.com/gorilla/websocket"
 	"go.uber.org/zap"
 
+	"github.com/feral-file/ffos-user/components/feral-controld/autoupdate"
 	"github.com/feral-file/ffos-user/components/feral-controld/commandrouter"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/config"
@@ -118,6 +119,8 @@ type app struct {
 	ReplayInternet           *internetVerdict
 	OfflineCacheService      offlinecache.Service
 	OfflineCacheStaticServer offlinecache.StaticServer
+	observeLiveSoftware      func(string, string, []offlinecache.ObservedResource) bool
+	setLiveSoftwareObserver  func(offlinecache.LiveSoftwareObserver)
 	// OfflineCacheNotifier's shutdown (its background WS-delivery worker,
 	// stopped via CloseWithin — see run's defer) is driven directly here
 	// rather than through OfflineCacheService: Service only holds it via
@@ -563,10 +566,30 @@ func (app *app) run(ctx context.Context, conf *config.Config) error {
 				}
 			}()
 		}
+		if app.nativePlayer != nil && app.setLiveSoftwareObserver != nil {
+			liveCapturer := newLivePlayerCapturer(app.nativePlayer, app.Logger)
+			// Clear any orphaned offline capture left behind if controld
+			// crashed or restarted mid-batch (feral-file#3658).
+			clearCtx, clearCancel := context.WithTimeout(ctx, 2*time.Second)
+			liveCapturer.FinishBatch(clearCtx)
+			clearCancel()
+			app.setLiveSoftwareObserver(liveCapturer)
+		}
 		if err := app.OfflineCacheService.Start(ctx); err != nil {
 			app.Logger.Error("Failed to start offline cache service", zap.Error(err))
 		} else {
 			defer app.OfflineCacheService.Stop()
+			// Start after OfflineCacheService.Start so an already-settled work
+			// held by feral-display across a controld restart is never dropped
+			// before the cache worker is accepting observations.
+			if app.nativePlayer != nil && app.observeLiveSoftware != nil {
+				liveCtx, liveCancel := context.WithCancel(ctx)
+				var liveWG sync.WaitGroup
+				liveWG.Go(func() {
+					watchLiveObservedSoftware(liveCtx, app.nativePlayer, app.observeLiveSoftware, app.Logger)
+				})
+				defer func() { liveCancel(); liveWG.Wait() }()
+			}
 		}
 	}
 	if app.OfflineCacheStaticServer != nil {
@@ -1135,6 +1158,8 @@ func initializeApp(
 	var offlineCacheRendererFactory func(offlinecache.MediaHealthRouting) mediahealth.Renderer
 	var offlineCacheAdmission offlinecache.AdmissionController
 	var offlineCacheStore offlinecache.Store
+	var observeLiveSoftware func(string, string, []offlinecache.ObservedResource) bool
+	var setLiveSoftwareObserver func(offlinecache.LiveSoftwareObserver)
 	onchfsConfig := config.Get().OnchfsTuning(logger)
 	web3Config := config.Get().Web3Tuning(logger)
 	if offlineCacheConfig != nil && offlineCacheConfig.Enabled {
@@ -1153,6 +1178,8 @@ func initializeApp(
 		offlineCacheRendererFactory = ocRuntime.NewMediaHealthRenderer
 		offlineCacheAdmission = ocRuntime.Admission
 		offlineCacheStore = ocRuntime.Store
+		observeLiveSoftware = ocRuntime.ObserveLiveSoftware
+		setLiveSoftwareObserver = ocRuntime.SetLiveSoftwareObserver
 		if ocRuntime.ObservePlayback != nil {
 			playbackObservers = append(playbackObservers, func(st *status.PlayerStatus) {
 				if st == nil || (st.Command != string(commands.CMD_DISPLAY_PLAYLIST) && st.Command != string(commands.CMD_DISPLAY_DEFAULT_PLAYLIST)) || st.Items == nil || st.Index == nil {
@@ -1346,6 +1373,22 @@ func initializeApp(
 		poller.SetSeriesPlaybackSource(seriesPlaybackSource)
 	} else {
 		logger.Warn("Command handler does not support series playback status wiring")
+	}
+	// Automatic updates setting (feral-file#3657): persisted at
+	// /home/feralfile/.state/auto-update so ffos timers and controld share one
+	// source of truth, and reported passively on deviceSettings.autoUpdate.
+	autoUpdateStore, autoUpdateErr := autoupdate.Open(constants.AUTO_UPDATE_FILE)
+	if autoUpdateErr != nil {
+		logger.Error("auto-update setting store unreadable; defaulting to enabled until a durable update succeeds",
+			zap.Error(autoUpdateErr))
+		autoUpdateStore = autoupdate.Fallback(constants.AUTO_UPDATE_FILE)
+	}
+	commandrouter.SetAutoUpdate(rawCmdHandler, autoUpdateStore, logger)
+	devicectl.SetAutoUpdateEnabled(executor, autoUpdateStore.Snapshot)
+	if autoUpdateSource, ok := commandrouter.AutoUpdateSource(rawCmdHandler); ok {
+		status.SetAutoUpdateSource(poller, autoUpdateSource)
+	} else {
+		logger.Warn("Command handler does not support auto-update status wiring")
 	}
 	// Kiosk replay restores its remembered scope on attach only while the
 	// device is known to have no internet (feral-file/feral-file#3635); it
@@ -1963,6 +2006,8 @@ func initializeApp(
 		GatewayPolicy:            uaPolicy,
 		OfflineCacheService:      offlineCache,
 		OfflineCacheStaticServer: offlineCacheStaticServer,
+		observeLiveSoftware:      observeLiveSoftware,
+		setLiveSoftwareObserver:  setLiveSoftwareObserver,
 		OfflineCacheNotifier:     offlineCacheNotifier,
 		Hub:                      hub,
 		LinkChecker:              linkChecker,

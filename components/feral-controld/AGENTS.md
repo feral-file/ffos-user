@@ -19,10 +19,11 @@ dangling links — do not "fix" them by deleting the section numbers.
 - To read a cited section: `git show ca6a204:docs/network-recovery-ux.md`
   (likewise `git show ca6a204:docs/app-triggered-wifi-setup.md`).
 - The DURABLE rules — the ones a change must still satisfy — live in
-  `docs/setup-flow.md` (session-policy table, episode, trigger rules),
-  `docs/api-design.md`, and `docs/controld-inbound-controller-messages.md`.
-  When those disagree with a `§`-citation, the durable docs win and the
-  citation is stale rationale.
+  `docs/api-design.md`, `docs/ff1-control-v1.md`, and
+  `docs/controld-inbound-controller-messages.md`, plus the live code and tests.
+  When those disagree with a historical `§`-citation, the live code and durable
+  contracts win and the citation is stale rationale (view prior narrative docs
+  in git history if ever needed).
 
 ## Purpose
 
@@ -54,8 +55,7 @@ trust and device intent. Do not start the former CDP session, CDP health/OOM
 recovery or kiosk Fetch interception loops. They remain fixture/rollback code,
 not a fallback. Old CDP-specific incident notes below describe the legacy
 architecture and isolated capture only; do not restore product dependencies.
-Offline replay/onchfs bridging remains an explicit acceptance gap. Current
-contracts/evidence are in docs/native-player-migration.md and ../feral-display/docs/CUTOVER.md.
+Offline replay/onchfs bridging remains an explicit acceptance gap.
 
 ## Architecture
 

@@ -12,6 +12,7 @@ import (
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 	"go.uber.org/zap"
 
+	"github.com/feral-file/ffos-user/components/feral-controld/autoupdate"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/contentpolicy"
 	"github.com/feral-file/ffos-user/components/feral-controld/control"
@@ -114,6 +115,7 @@ type handler struct {
 	// every display request resolve as if no device override were set (follow the
 	// document). See seriesplayback.go.
 	seriesPlayback *seriesplayback.Store
+	autoUpdate     *autoupdate.Store
 	// lastSeriesCast is the most recently displayed playlist's resolved series
 	// groups, kept so setSeriesPlayback can re-narrow and re-display without a
 	// catalog round trip. See seriesplayback.go.
@@ -442,6 +444,7 @@ var servedDuringFactoryReset = map[commands.Type]bool{
 	commands.CMD_DDC_PANEL_STATUS:         true,
 	commands.CMD_GET_CONTENT_POLICY:       true,
 	commands.CMD_GET_SERIES_PLAYBACK:      true,
+	commands.CMD_GET_AUTO_UPDATE:          true,
 	commands.CMD_GET_MEDIA_HEALTH:         true, // reads the store and the player's item list; writes nothing
 }
 
@@ -718,6 +721,10 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 
 	if commandType == commands.CMD_GET_SERIES_PLAYBACK || commandType == commands.CMD_SET_SERIES_PLAYBACK {
 		return h.handleSeriesPlayback(ctx, command)
+	}
+
+	if commandType == commands.CMD_GET_AUTO_UPDATE || commandType == commands.CMD_SET_AUTO_UPDATE {
+		return h.handleAutoUpdate(command)
 	}
 
 	if commandType.DeviceCtlCommand() {

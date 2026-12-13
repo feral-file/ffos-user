@@ -281,6 +281,11 @@ const (
 	CMD_GET_SERIES_PLAYBACK Type = "getSeriesPlayback"
 	CMD_SET_SERIES_PLAYBACK Type = "setSeriesPlayback"
 
+	// Automatic updates device setting (feral-file#3657): controld-owned,
+	// persisted to /home/feralfile/.state/auto-update for ffos timers.
+	CMD_GET_AUTO_UPDATE Type = "getAutoUpdate"
+	CMD_SET_AUTO_UPDATE Type = "setAutoUpdate"
+
 	// Media health (feral-file/ffos-user#392): controld-owned, never forwarded
 	// to window.handleCDPRequest. getMediaHealth returns one verdict per item
 	// of the playlist on screen, read from the device's observation store.

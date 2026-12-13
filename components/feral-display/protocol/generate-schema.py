@@ -78,13 +78,19 @@ methods={
     'display.rejected':obj(),
     'health.set':{**obj({'thermal':boolean,'serviceFailure':boolean}),'minProperties':1},
     'connectivity.set':obj({'online':boolean,'sources':obj({'bundleRoot':text(4096),'gateway':text(4096),'userAgent':text(1024),'gatewayHosts':{'type':'array','maxItems':1024,'items':text(253)}},('bundleRoot',))},('online',)),
-    'overlay.set':obj({'owner':enum('setup','pairing','recovery'),'state':identifier,'fields':{'type':'object','additionalProperties':True}},('owner','state')),
+    'overlay.set':obj({'owner':enum('setup','pairing','recovery','offline_cache'),'state':identifier,'fields':{'type':'object','additionalProperties':True}},('owner','state')),
+    'offlineCapture.set':{'oneOf':[obj({'stop':{'const':True}},('stop',)),obj({'item':ref('item'),'current':{'type':'integer','minimum':1,'maximum':max_items},'total':{'type':'integer','minimum':1,'maximum':max_items},'afterOccurrence':identifier},('item','current','total'))]},
     'input.dispatch':{'oneOf':inputs},
 }
 setup_fields=obj({**{k:text(2048) for k in ('reason','ssid','password','portal_url','url','device_name','version')},'client_attached':boolean,'passive':boolean,'progress':{'type':'number'}})
 setup_fields['properties']['password']=text(128)
-methods['overlay.set']['allOf']=[{'if':{'properties':{'owner':{'const':'setup'}}},'then':{'properties':{
- 'state':enum('softap_qr','joining','join_failed','updating','claim_qr','ready','hidden','scanning','finalizing','factory_reset','connecting','setup_error'),'fields':setup_fields}}}]
+offline_cache_fields=obj({'title':text(2048),'reason':text(2048),'current':{'type':'integer','minimum':1,'maximum':max_items},'total':{'type':'integer','minimum':1,'maximum':max_items}})
+methods['overlay.set']['allOf']=[
+    {'if':{'properties':{'owner':{'const':'setup'}}},'then':{'properties':{
+     'state':enum('softap_qr','joining','join_failed','updating','claim_qr','ready','hidden','scanning','finalizing','factory_reset','connecting','setup_error'),'fields':setup_fields}}},
+    {'if':{'properties':{'owner':{'const':'offline_cache'}}},'then':{'properties':{
+     'state':enum('downloading','hidden'),'fields':offline_cache_fields}}},
+]
 
 for name in ('schedule.set','boot.set'):
     properties={'playlist':ref('playlist'),'context':context,'atMs':{'type':'integer','minimum':1},'clear':boolean,'index':number(0,max_items,True),'playlistUrl':text(16384),'activationTimes':{'type':'array','maxItems':max_items,'items':nullable({'type':'integer'})}}
@@ -113,6 +119,7 @@ snapshot=obj({'instance':identifier,'generation':uint,'revision':uint,'host':enu
     'playlistRef':nullable(ref('playlistRef')),'presentedPlaylistRef':nullable(ref('playlistRef')),
     'stopped':boolean,'sleeping':boolean,'paused':boolean,'mediaPaused':boolean,'loop':enum('none','playlist','one'),'shuffle':boolean,'order':{'type':'array','maxItems':max_items,'items':{'type':'integer','minimum':0}},
     'artworkPermissions':ref('artworkPermissions'),'online':boolean,'context':context,'settings':ref('settings'),'overlay':nullable({'type':'object'}),'media':nullable({'type':'object'}),
+    'liveObserved':nullable(obj({'occurrence':identifier,'source':text(),'entry':text(),'incomplete':{'type':'boolean'},'resources':{'type':'array','maxItems':512,'items':obj({'url':text(),'method':enum('GET','HEAD','OPTIONS'),'status':number(200,399,True),'redirectTo':text(),'mimeType':text(),'headers':{'type':'object','additionalProperties':text()}},('url','method','status'))}},('occurrence','source','resources'))),
     'schedule':nullable({'type':'object'}),'scheduleOutcome':nullable(ref('scheduleOutcome')),'recovery':ref('recovery'),
     'pendingUpdate':nullable(obj({'id':identifier,'itemCount':number(0,max_items,True)},('id','itemCount'))),
     'updateOutcome':nullable(obj({'id':identifier,'outcome':enum('deferred','applied','failed'),'contentBlocked':boolean},('id','outcome','contentBlocked'))),
