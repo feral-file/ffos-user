@@ -42,9 +42,10 @@ operator dispatches `feral-file/ffos` workflow `build-image-to-cf.yml` on
 
 - **Why full-image.** The diff against `release` (3.2.2) touches both rails:
   `components/**` (feral-controld, feral-display, feral-watchdog,
-  feral-sys-monitord) and `users/feralfile/**` (`ff1-burnin.sh`,
+  feral-sys-monitord) and `users/feralfile/**` (`ff1-burnin.sh` and
   `migrate-legacy-playback.py`, both moved from system Chromium to
-  `feral-display --cef`). `ffos` changes too (ffos #202, #203, #205) and must
+  `feral-display --cef`; the factory test's measured items, `ff1-thermal.py`
+  and its load pages). `ffos` changes too (ffos #202, #203, #205) and must
   be promoted in the same step: its image drops the `chromium` package, and its
   image-build guard refuses a Chromium-free image built from an `ffos-user`
   ref without the matching CEF callers.
@@ -57,7 +58,8 @@ operator dispatches `feral-file/ffos` workflow `build-image-to-cf.yml` on
   and `displayAt` selection before expansion (#559); DP-1 v1.2.0
   `contract.chainId` (#579); LAN-open input to the work on screen (#575); the
   DIMM thermal hold and hwmon temperatures (#578); first play and WebGL video
-  across seeks (#581).
+  across seeks (#581); the factory test's stress test and artwork load,
+  measured, as menu items 10 and 11 (#577).
 - **Update flags.** `update_min_version: true` matches the earlier Staging
   builds. The Production request keeps all three `false`.
 - **Before promoting to `release`.** Bench the Staging image:
