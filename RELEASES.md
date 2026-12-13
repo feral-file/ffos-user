@@ -31,7 +31,7 @@ operator dispatches `feral-file/ffos` workflow `build-image-to-cf.yml` on
 
 | Input | Value |
 | --- | --- |
-| version | to be chosen by the release operator (3.2.2 is on `release`; the development qualification images used 3.2.4 and 3.2.5) |
+| version | to be chosen by the release operator, above 3.2.4 (`release` is tag `v3.2.4` in both repositories; a development image already used 3.2.5) |
 | environment | Staging |
 | ffos_user_ref | staging (the SHA after promotion, recorded here once known) |
 | pacman_snapshot | 2026/07/13 |
@@ -40,7 +40,7 @@ operator dispatches `feral-file/ffos` workflow `build-image-to-cf.yml` on
 | update_required_version | false |
 | update_recovery_version | false |
 
-- **Why full-image.** The diff against `release` (3.2.2) touches both rails:
+- **Why full-image.** The diff against `release` (`v3.2.4`) touches both rails:
   `components/**` (feral-controld, feral-display, feral-watchdog,
   feral-sys-monitord) and `users/feralfile/**` (`ff1-burnin.sh` and
   `migrate-legacy-playback.py`, both moved from system Chromium to
@@ -63,7 +63,7 @@ operator dispatches `feral-file/ffos` workflow `build-image-to-cf.yml` on
 - **Update flags.** `update_min_version: true` matches the earlier Staging
   builds. The Production request keeps all three `false`.
 - **Before promoting to `release`.** Bench the Staging image:
-  - a 3.2.2 → this-version OTA, and confirm `chromium` is gone and
+  - a 3.2.4 → this-version OTA, and confirm `chromium` is gone and
     `controld.json` names `/usr/bin/feral-display`;
   - a 3.0.1 or 3.1.x → this-version OTA with a cast saved: the legacy playback
     import now reads the old profile with CEF 158 instead of Chromium, and no
