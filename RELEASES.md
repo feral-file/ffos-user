@@ -63,7 +63,7 @@ operator dispatches `feral-file/ffos` workflow `build-image-to-cf.yml` on
   controld and the factory check, because VCP 0x8D is a different function on
   the Toko board: `ddcPanelControl` `mute` now fails as an unknown action
   (ff-cli `panel --mute` too), `ddcPanelStatus` and the factory record no
-  longer carry `mute`, and units no longer get 8D written to 2 (#591).
+  longer carry `mute`, and units no longer get 8D written to 2 (#591); gamepads for web works through the Gamepad API, joystick nodes only (#594).
 - **Update flags.** `update_min_version: true` matches the earlier Staging
   builds. The Production request keeps all three `false`.
 - **Before promoting to `release`.** Bench the Staging image:
@@ -79,6 +79,8 @@ operator dispatches `feral-file/ffos` workflow `build-image-to-cf.yml` on
     and "Update now" still updates;
   - a heavy WebGL work in a Toko for an hour, watching for the DIMM thermal
     hold ("Cooling down") cycling.
+  - a Bluetooth gamepad connected before a live web work starts:
+    `navigator.getGamepads()` lists it and its axes move (#594).
 
 ## 3.2.2 — full-image Staging build request
 
