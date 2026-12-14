@@ -785,8 +785,8 @@ func TestRecastedPlaylistRefreshesFromTheRetainedDynamicSource(t *testing.T) {
 		Items: []dp1playlist.PlaylistItem{{ID: "item-series", Source: "https://cdn.example.test/item-series.mp4"}},
 	}}
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(gomock.Any(), gomock.Any(), false).
-		DoAndReturn(func(_ context.Context, playlist dp1.Playlist, _ bool) (*dp1.Playlist, error) {
+		HydrateDynamicPlaylist(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, playlist dp1.Playlist) (*dp1.Playlist, error) {
 			if !playlist.HasDynamicContent() {
 				t.Fatal("ProcessDynamicPlaylist must receive the retained ORIGINAL dynamic document, which still carries its dynamicQuery")
 			}

@@ -100,6 +100,7 @@ class Playback {
   bool offline_playback_degraded() const;
   bool thermal_hold() const { return thermal_hold_; }
   bool service_failure() const { return service_failure_; }
+  bool offline_capture_active() const { return offline_capture_active_; }
   Json overlay() const;
   // Whether the bundled setup artwork may fill an otherwise empty screen. It
   // follows the stored setup request, not overlay(): narration that paints no
@@ -127,6 +128,11 @@ class Playback {
     if (selected_ && selected_->id == occurrence) { engine_status_ = info; ++revision_; }
   }
   void media_status(const std::string& occurrence, const Json& status);
+  // Live-observed network resources from an online web artwork load, reported
+  // once after the work settles so controld can cache it offline without
+  // spawning a second headless browser.
+  void live_observed(const std::string& occurrence, const std::string& source, Json resources,
+                     bool incomplete = false, const std::string& entry = {});
   void release_input();
   void defer_input_release(bool defer);
  private:
@@ -142,6 +148,21 @@ class Playback {
   uint64_t generation_ = 1, revision_ = 1;
   std::optional<Occurrence> selected_, presented_;
   Json overlay_ = nullptr;
+  // feral-file#3658: ephemeral real-player offline capture state (never
+  // persisted to SQLite). Preempted immediately by any owner playback command
+  // and bounded by a host-enforced lease if controld crashes or restarts.
+  static constexpr int64_t offline_capture_lease_ms = 180000;
+  bool offline_capture_active_ = false;
+  Json offline_capture_overlay_ = nullptr;
+  std::optional<int64_t> offline_capture_started_at_;
+  std::optional<bool> offline_capture_saved_autoplay_hold_;
+  // feral-file#3635: an automatic offline Wi-Fi join QR displays for one minute
+  // from the first passive softap_qr of the offline episode, then clears over a
+  // ready work and stays cleared across SoftAP recheck blinks until online or
+  // an explicit setup request.
+  static constexpr int64_t passive_softap_display_ms = 60000;
+  std::optional<int64_t> passive_softap_started_at_;
+  bool passive_softap_cleared_ = false;
   bool online_ = false, connectivity_known_ = false;
   // Set while online is only assumed because controld never reported.
   bool connectivity_assumed_ = false;
@@ -163,6 +184,7 @@ class Playback {
   InputRelease input_release_ = InputRelease::immediate;
   std::function<void(const std::string&, double)> seek_;
   Json media_status_ = nullptr;
+  Json live_observed_ = nullptr;
   Json engine_status_ = nullptr, packaged_engine_ = nullptr;
   Json runtime_notice_ = nullptr;
   Json presentation_failure_ = nullptr;
@@ -201,6 +223,7 @@ class Playback {
   void load_documents(const Json& state);
   int prepare_replace(Json& next,const Json& params);
   void clear_recovery();
+  void finish_offline_capture(bool restore_selection);
   void persist(Json next);
   void select(bool recovering = false, bool skipping_failure = false);
   bool showing(int index) const;

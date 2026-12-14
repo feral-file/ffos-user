@@ -19,10 +19,11 @@ dangling links — do not "fix" them by deleting the section numbers.
 - To read a cited section: `git show ca6a204:docs/network-recovery-ux.md`
   (likewise `git show ca6a204:docs/app-triggered-wifi-setup.md`).
 - The DURABLE rules — the ones a change must still satisfy — live in
-  `docs/setup-flow.md` (session-policy table, episode, trigger rules),
-  `docs/api-design.md`, and `docs/controld-inbound-controller-messages.md`.
-  When those disagree with a `§`-citation, the durable docs win and the
-  citation is stale rationale.
+  `docs/api-design.md`, `docs/ff1-control-v1.md`, and
+  `docs/controld-inbound-controller-messages.md`, plus the live code and tests.
+  When those disagree with a historical `§`-citation, the live code and durable
+  contracts win and the citation is stale rationale (view prior narrative docs
+  in git history if ever needed).
 
 ## Purpose
 
@@ -54,8 +55,7 @@ trust and device intent. Do not start the former CDP session, CDP health/OOM
 recovery or kiosk Fetch interception loops. They remain fixture/rollback code,
 not a fallback. Old CDP-specific incident notes below describe the legacy
 architecture and isolated capture only; do not restore product dependencies.
-Offline replay/onchfs bridging remains an explicit acceptance gap. Current
-contracts/evidence are in docs/native-player-migration.md and ../feral-display/docs/CUTOVER.md.
+Offline replay/onchfs bridging remains an explicit acceptance gap.
 
 ## Architecture
 
@@ -74,7 +74,7 @@ contracts/evidence are in docs/native-player-migration.md and ../feral-display/d
   `window.handleCDPRequest`) because they queue background work and report
   async progress rather than talking to Chromium directly.
 - `devicectl` input gestures use a dedicated ordered `playerlink` connection. The native host owns pointer position and geometry; no CDP cursor injection or cached browser dimensions remain. Whole gestures are validated before dispatch and bounded to five seconds; cancellation/failure closes the connection to release held state. Ship this daemon only with the matching native host and session files.
-- `devicectl` (executor) implements all device-control commands: connect, showPairingQRCode, keyboard/mouse events, screen rotation, shutdown, reboot, analytics toggle, beta features toggle, device status, update, factory reset, upload logs, volume, SSH access, and panel control over DDC/CI (`ddcPanelControl` / `ddcPanelStatus` for brightness, contrast, volume, mute, and power via `ddcutil` with a simple retry/recovery path).
+- `devicectl` (executor) implements all device-control commands: connect, showPairingQRCode, keyboard/mouse events, screen rotation, shutdown, reboot, analytics toggle, beta features toggle, device status, update, factory reset, upload logs, volume, SSH access, and panel control over DDC/CI (`ddcPanelControl` / `ddcPanelStatus` for brightness, contrast, volume, and power via `ddcutil` with a simple retry/recovery path; no mute, because VCP 0x8D is a different function on the Toko board).
   - `showPairingQRCode`, `factoryReset`, `updateToLatestVersion`, and `uploadLogs` are handled **in-process** (they formerly emitted D-Bus signals to `feral-setupd`): `showPairingQRCode` runs the pre-claim OTA gate and paints/hides the claim QR via `setupui`; `factoryReset` clears the persisted claim (relayer topic and `ConnectedDevice`), latches `resetStaged` (closes the command surface down to read-only reporting and suppresses the auto-claim flow until the reboot), and starts `set-factory-boot.service`; `updateToLatestVersion` drives `otagate`, fire-and-forget like `uploadLogs` below — it ACKs immediately and runs the gate detached (which may or may not reach an update ladder), because a successful ladder reboots the device and would kill any reply in flight; `uploadLogs` zips and uploads logs via presigned POST + S3 PUT (with an optional `supportBundleID` / `support_bundle_id`).
   - Executor manages three sentinel state files: `/home/feralfile/.state/analytics-toggle-off` (presence = analytics disabled), `/home/feralfile/.state/beta-features-toggle-on` (presence = beta features enabled), `/home/feralfile/.state/saved-volume` (persisted volume level). It also owns the device-name JSON record (`devicename`), written via tmp+rename; it does not live in `controld.state`, which is claim state.
 - `dbus` owns the D-Bus client and defines the inbound `com.feralfile.sysmonitord` constants controld consumes. Since the setupd merge, controld exports no D-Bus RPCs of its own and emits none of the former setupd-targeted signals.

@@ -391,6 +391,20 @@ void Playback::defer_input_release(bool defer) {
 void Playback::clear_recovery() {
   recovery_attempt_=0;recovery_at_=0;recovery_error_.clear();recovery_occurrence_.clear();
 }
+void Playback::finish_offline_capture(bool restore_selection) {
+  const auto saved_hold = offline_capture_saved_autoplay_hold_;
+  offline_capture_active_ = false;
+  offline_capture_overlay_ = nullptr;
+  offline_capture_started_at_.reset();
+  offline_capture_saved_autoplay_hold_.reset();
+  live_observed_ = nullptr;
+  if (restore_selection) {
+    select(true);
+    if (selected_ && saved_hold.has_value()) {
+      selected_->autoplay_hold = *saved_hold;
+    }
+  }
+}
 void Playback::select(bool recovering,bool skipping_failure) {
   if(!recovering && !skipping_failure)exhausted_items_.clear();
   if(!recovering){clear_recovery();presentation_failure_=nullptr;}
@@ -400,6 +414,7 @@ void Playback::select(bool recovering,bool skipping_failure) {
   eos_pending_ = false;
   const bool previous_autoplay_hold = selected_ && selected_->autoplay_hold;
   selected_.reset();
+  live_observed_ = nullptr;
   media_status_ = nullptr;
   engine_status_ = packaged_engine_;
   ++revision_;
@@ -725,7 +740,12 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
       const bool thermal_changed = thermal != thermal_hold_;
       thermal_hold_ = thermal;
       service_failure_ = service;
-      if (thermal_changed) select();
+      if (thermal_changed) {
+        if (thermal_hold_ && offline_capture_active_) {
+          finish_offline_capture(false);
+        }
+        select();
+      }
       ++revision_;
     }
     return {{"outcome","applied"},{"generation",generation_},{"revision",revision_}};
@@ -743,6 +763,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     const bool durable = store_.save_global_policy(next);
     global_policy_ = std::move(next);
     if (changed) {
+      if (offline_capture_active_) finish_offline_capture(false);
       presented_.reset();
       select();
     }
@@ -847,6 +868,10 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     // routing; retry it now that the real report has supplied the sources.
     const bool was_assumed=connectivity_assumed_;
     bool was_online=online_;online_=online;connectivity_known_=true;connectivity_assumed_=false;
+    if (online_) {
+      passive_softap_started_at_.reset();
+      passive_softap_cleared_ = false;
+    }
     const bool went_offline = was_online && !online_;
     if (went_offline && selected_ && presented_ && selected_->id == presented_->id &&
         !offline_slot_started_at_)
@@ -855,7 +880,10 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     // presentation until the isolated replacement has a frame. An online edge
     // only retries failed/incomplete replay; healthy works keep their state.
     bool incomplete_offline=!media_status_.is_null()&&media_status_.value("offline",false)&&(media_status_.value("cacheMisses",uint64_t{0})>0||media_status_.value("unsupportedWorkerTargets",uint64_t{0})>0);
-    if(selected_&&(sources_changed||went_offline||((!was_online||was_assumed)&&online_&&(selected_->stage=="failed"||incomplete_offline)))){clear_recovery();select(true);}
+    if (offline_capture_active_ && went_offline) {
+      clear_recovery();
+      finish_offline_capture(true);
+    } else if(selected_&&(sources_changed||went_offline||((!was_online||was_assumed)&&online_&&(selected_->stage=="failed"||incomplete_offline)))){clear_recovery();select(true);}
     ++revision_;return {{"outcome","applied"}};
   }
   if (method == "display.rejected") {
@@ -871,8 +899,88 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     // Legacy ready is a non-visible setup state, not a success title panel.
     if(state=="hidden" || (owner=="setup" && state=="ready")) {
       if(!overlay_.is_null() && overlay_["owner"]==owner)overlay_=nullptr;
-    } else { overlay_=p; if (!overlay().is_null()) release_input(); }
+    } else {
+      if (owner == "setup" && state == "softap_qr") {
+        const bool passive = p.contains("fields") && p["fields"].value("passive", false);
+        if (passive) {
+          // Anchor the 1-minute display window on the first passive join QR of
+          // this offline episode; subsequent SoftAP recheck blinks inherit it.
+          if (!passive_softap_started_at_) passive_softap_started_at_ = now_;
+        } else {
+          // Explicit setup (user-requested, attached phone, retry after failure)
+          // owns the screen immediately and starts fresh for any later episode.
+          passive_softap_started_at_.reset();
+          passive_softap_cleared_ = false;
+        }
+      }
+      overlay_=p;
+      if (!overlay().is_null()) release_input();
+    }
     ++revision_; return {{"outcome", "applied"}};
+  }
+  if (method == "offlineCapture.set") {
+    fields(p, {"stop", "item", "current", "total", "afterOccurrence"});
+    if (p.value("stop", false)) {
+      require(!p.contains("item") && !p.contains("current") && !p.contains("total") && !p.contains("afterOccurrence"),
+              "invalid_params", "offlineCapture.set stop takes no item fields");
+      if (offline_capture_active_) {
+        finish_offline_capture(true);
+      }
+      return {{"outcome", "applied"}, {"generation", generation_}, {"revision", revision_}};
+    }
+    require(!thermal_hold_, "thermal_hold", "Cannot run offline capture during thermal hold");
+    require(online_ || !connectivity_known_, "offline", "Cannot capture software artwork while offline");
+    if (p.contains("afterOccurrence")) {
+      const auto prev = string_field(p, "afterOccurrence", 64);
+      require(offline_capture_active_ && selected_ && selected_->id == prev,
+              "capture_preempted", "Offline capture batch was preempted");
+    }
+    require(p.contains("item") && p["item"].is_object(), "invalid_params", "offlineCapture.set requires item");
+    require(p.contains("current") && p["current"].is_number_integer() && p["current"].get<int64_t>() >= 1 &&
+                p["current"].get<int64_t>() <= static_cast<int64_t>(max_playlist_items),
+            "invalid_params", "Invalid offlineCapture current");
+    require(p.contains("total") && p["total"].is_number_integer() &&
+                p["total"].get<int64_t>() >= p["current"].get<int64_t>() &&
+                p["total"].get<int64_t>() <= static_cast<int64_t>(max_playlist_items),
+            "invalid_params", "Invalid offlineCapture total");
+    const auto& item = p["item"];
+    const auto src = item.value("source", "");
+    require(src.starts_with("http://") || src.starts_with("https://"),
+            "invalid_params", "offlineCapture.set requires an HTTP(S) item source");
+    Json synthetic = {
+        {"dpVersion", "1.0.0"},
+        {"id", "offline-capture"},
+        {"slug", "offline-capture"},
+        {"title", "Offline capture"},
+        {"items", Json::array({item})},
+    };
+    auto document = build_document(std::move(synthetic));
+    validate_playlist_document(document->json, false, document->text.size());
+    if (!offline_capture_active_) {
+      offline_capture_saved_autoplay_hold_ =
+          selected_ ? std::optional<bool>(selected_->autoplay_hold) : std::nullopt;
+    }
+    release_input();
+    clear_recovery();
+    eos_pending_ = false;
+    presentation_failure_ = nullptr;
+    presented_.reset();
+    live_observed_ = nullptr;
+    media_status_ = nullptr;
+    engine_status_ = packaged_engine_;
+    offline_capture_active_ = true;
+    offline_capture_started_at_ = now_;
+    offline_capture_overlay_ = {
+        {"owner", "offline_cache"},
+        {"state", "downloading"},
+        {"fields", {{"current", p["current"]}, {"total", p["total"]}}},
+    };
+    const auto& validated_item = document->json["items"][0];
+    selected_ = Occurrence{uuid(), validated_item, resolve_display(state_["settings"], Json::object(), validated_item),
+                           0, generation_, "loading", "", false, Json::object(), "personal", "", "", document, "", ""};
+    selected_at_ = progress_at_ = now_;
+    ++revision_;
+    return {{"outcome", "accepted"}, {"occurrence", selected_->id}, {"generation", generation_}, {"revision", revision_}};
   }
   if (method == "input.dispatch") {
     require(p.contains("occurrence") && presented_ && p["occurrence"] == presented_->id, "stale_occurrence", "Input target is not currently presented");
@@ -924,10 +1032,22 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
   }
   auto next = state_;
   bool reselection = false, generation = false;
+  const bool preempts_offline_capture =
+      method == "playback.replace" || method == "playback.select" || method == "playback.refresh" ||
+      method == "playback.stop" || method == "playback.cancel" || method == "playback.sleep" ||
+      method == "playback.pause" || method == "playback.mode";
+  const bool was_offline_capture = offline_capture_active_ && preempts_offline_capture;
+  const auto saved_offline_capture_hold =
+      was_offline_capture ? offline_capture_saved_autoplay_hold_ : std::nullopt;
   if (method == "playback.replace") {
     const auto action=prepare_replace(next,p);
-    if(!action)return {{"outcome","applied"},{"generation",generation_},{"revision",revision_},{"occurrence",selected_?Json(selected_->id):Json(nullptr)}};
-    generation=true;reselection=action==2;
+    if(!action){
+      if (was_offline_capture) {
+        finish_offline_capture(true);
+      }
+      return {{"outcome","applied"},{"generation",generation_},{"revision",revision_},{"occurrence",selected_?Json(selected_->id):Json(nullptr)}};
+    }
+    generation=true;reselection=was_offline_capture||action==2;
   }
   else if (method == "playback.select") {
     fields(p, {"index"}); require(!next["playlist"].is_null() && p.contains("index") && p["index"].is_number_integer(), "invalid_params", "Missing playlist or index");
@@ -936,6 +1056,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     require(index >= 0 && index < static_cast<int>(doc(next["playlist"])["items"].size()), "invalid_params", "Index out of bounds");
     if (waiting_for_refresh_activation() && index != next["index"]) {
       require(apply_pending_update(index), "invalid_params", "Selected work is outside the eligible cohort");
+      if (was_offline_capture) finish_offline_capture(false);
       return {{"outcome",selected_ ? "accepted" : "applied"},{"generation",generation_},{"revision",revision_},
               {"occurrence",selected_ ? Json(selected_->id) : Json(nullptr)}};
     }
@@ -943,13 +1064,13 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
             "content_blocked", "Selected work is blocked");
     // Jumping to the work already on screen starts its slot again and leaves
     // the renderer alone, as the 3.1.0 timeline did.
-    const bool on_screen = state_["stopped"] == false && showing(index) && selected_->cast_id == cast_id_;
-    next["index"] = index; next["stopped"] = false; reselection = !on_screen;
+    const bool on_screen = !was_offline_capture && state_["stopped"] == false && showing(index) && selected_->cast_id == cast_id_;
+    next["index"] = index; next["stopped"] = false; reselection = was_offline_capture || !on_screen;
     if (on_screen) offline_slot_started_at_ = pause_at_ = now_;
   } else if (method == "playback.refresh") { fields(p, {}); require(selected_.has_value(), "no_artwork", "No active artwork to refresh"); reselection = true; }
   else if (method == "playback.stop" || method == "playback.cancel") { fields(p, {}); next["stopped"] = true; next["cohortPlan"]=nullptr; next["schedule"]=nullptr; next["pendingUpdate"]=nullptr; next["updateOutcome"]=nullptr; reselection = generation = true; }
-  else if (method == "playback.sleep") { fields(p, {"sleeping"}); next["sleeping"] = boolean(p, "sleeping"); reselection = next["sleeping"] != state_["sleeping"]; }
-  else if (method == "playback.pause") { fields(p, {"paused"}); next["paused"] = boolean(p, "paused"); }
+  else if (method == "playback.sleep") { fields(p, {"sleeping"}); next["sleeping"] = boolean(p, "sleeping"); reselection = was_offline_capture || next["sleeping"] != state_["sleeping"]; }
+  else if (method == "playback.pause") { fields(p, {"paused"}); next["paused"] = boolean(p, "paused"); reselection = was_offline_capture; }
   else if (method == "playback.mode") {
     fields(p, {"loop", "shuffle"});
     if (p.contains("loop")) { require(p["loop"] == "none" || p["loop"] == "playlist" || p["loop"] == "one", "invalid_params", "Invalid loop mode"); next["loop"] = p["loop"]; }
@@ -968,6 +1089,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
       }
       next["order"]=order;
     }
+    reselection = was_offline_capture;
   } else if (method == "settings.set") { validate_settings(p); next["settings"].update(p); }
   else if (method == "policy.set") {
     fields(p, {"version", "showMatureContent", "strictPersonal", "blockUnratedCurated"});
@@ -992,6 +1114,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     if(method=="schedule.set")next["scheduleOutcome"]=nullptr;
   } else throw Error("unknown_method", "Method is not supported by this runtime");
   const bool was_paused = state_["paused"].get<bool>();
+  if (was_offline_capture) finish_offline_capture(false);
   persist(std::move(next));
   if(method=="policy.set"&&presented_){
     // The outgoing occurrence can belong to a different playlist/context
@@ -1001,10 +1124,6 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     if(!allowed(presented_->item,presented_policy) ||
        (presented_->cast_id == cast_id_ && held_slot_blocked(presented_->playlist(), presented_->index, state_))){release_input();presented_.reset();}
   }
-  if (method == "playback.pause") {
-    if (selected_) selected_->autoplay_hold = false;
-    if (presented_) presented_->autoplay_hold = false;
-  }
   if (method == "settings.set") {
     if (selected_) refresh_display(*selected_);
     if (presented_) refresh_display(*presented_);
@@ -1012,6 +1131,13 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
   if (generation) { ++generation_; cast_id_=uuid(); }
   if (reselection && method == "playback.replace" && adopt_presented()) reselection = false;
   if (reselection) select();
+  if (method == "playback.pause") {
+    if (selected_) selected_->autoplay_hold = false;
+    if (presented_) presented_->autoplay_hold = false;
+  } else if (was_offline_capture && selected_ && saved_offline_capture_hold.has_value() &&
+             (method == "playback.sleep" || method == "playback.mode")) {
+    selected_->autoplay_hold = *saved_offline_capture_hold;
+  }
   if (state_["paused"] == true && !was_paused) pause_at_ = now_;
   if (state_["paused"] == false && was_paused) {
     const auto paused_time = now_ - pause_at_;
@@ -1034,7 +1160,8 @@ bool Playback::offline_playback_degraded() const {
 bool Playback::setup_active() const {
   if (!overlay_.is_object() || overlay_.value("owner", "") != "setup") return false;
   // A saved work that is loading gets the loading cover, not the artwork.
-  return !overlay().is_null() || !selected_;
+  const auto active = overlay();
+  return (active.is_object() && active.value("owner", "") == "setup") || !selected_;
 }
 Json Playback::overlay() const {
   // A reconnect advisory can yield before presentation. Waiting for presented()
@@ -1043,12 +1170,21 @@ Json Playback::overlay() const {
   // join_failed, setup_error) must not hold the wall either: with no panel
   // to explain it, a held work would look frozen. The request stays stored
   // so a later hide by its owner still matches.
-  if (overlay_.is_object() && overlay_panel(overlay_).empty()) return nullptr;
+  if (overlay_.is_object() && overlay_panel(overlay_).empty()) {
+    return offline_capture_active_ ? offline_capture_overlay_ : Json(nullptr);
+  }
+  // feral-file#3635: on an offline unit with a ready saved work, the automatic
+  // Wi-Fi join QR shows for one minute after the episode's first raise, then
+  // clears and stays cleared across SoftAP recheck blinks.
   if (overlay_.is_object() && overlay_.value("owner", "") == "setup" &&
       overlay_.contains("fields") && overlay_["fields"].value("passive",false) && connectivity_known_ && !online_ &&
-      (presented_ || (selected_ && selected_->frame_available && selected_->stage != "failed")))
-    return nullptr;
-  return overlay_;
+      passive_softap_cleared_ &&
+      (presented_ || (selected_ && selected_->frame_available && selected_->stage != "failed"))) {
+    return offline_capture_active_ ? offline_capture_overlay_ : Json(nullptr);
+  }
+  if (!overlay_.is_null()) return overlay_;
+  if (offline_capture_active_) return offline_capture_overlay_;
+  return nullptr;
 }
 
 size_t Playback::inline_document_bytes() const {
@@ -1102,7 +1238,7 @@ Json Playback::snapshot(bool references) const {
           // list and step the queue in this order; it differs from document
           // order only while shuffled.
           {"order", state_.value("order", Json::array())},
-          {"context", state_["context"]}, {"overlay", overlay()}, {"online", online_}, {"connectivityKnown",connectivity_known_}, {"media",media_status_}, {"mediaPaused",media_paused()},
+          {"context", state_["context"]}, {"overlay", overlay()}, {"online", online_}, {"connectivityKnown",connectivity_known_}, {"media",media_status_}, {"mediaPaused",media_paused()}, {"liveObserved", live_observed_},
           {"schedule",std::move(schedule)},{"scheduleOutcome",state_.value("scheduleOutcome",Json(nullptr))},
           {"pendingUpdate",state_.value("pendingUpdate",Json(nullptr)).is_null()?Json(nullptr):Json{
             {"id",state_["pendingUpdate"]["id"]},{"itemCount",doc(state_["pendingUpdate"]["playlist"])["items"].size()}}},
@@ -1126,6 +1262,22 @@ void Playback::media_status(const std::string& id,const Json& status) {
   media_status_=status;media_status_["occurrence"]=id;media_status_["sampledAtMs"]=wall_ms();
   ++revision_;media_status_at_=now_;
 }
+void Playback::live_observed(const std::string& id, const std::string& source, Json resources,
+                             bool incomplete, const std::string& entry) {
+  if (!selected_ || selected_->id != id) return;
+  // Hard aggregate cap far below the 4 MiB watchdog hello frame limit so a
+  // header-heavy artwork can never break player health probes (feral-file#3635).
+  static constexpr size_t kMaxLiveObservedBytes = 256 * 1024;
+  Json payload = {{"occurrence", id}, {"source", source}, {"resources", std::move(resources)}};
+  if (!entry.empty()) payload["entry"] = entry;
+  if (incomplete || payload.dump().size() > kMaxLiveObservedBytes) {
+    payload["resources"] = Json::array();
+    payload["incomplete"] = true;
+  }
+  if (payload == live_observed_) return;
+  live_observed_ = std::move(payload);
+  ++revision_;
+}
 void Playback::progress(const std::string& id) {
   if (selected_ && selected_->id == id) progress_at_ = now_;
 }
@@ -1135,7 +1287,11 @@ void Playback::committed(const std::string& id) {
   selected_->navigation_committed = true; selected_->stage = "committed"; ++revision_;
 }
 void Playback::frame_ready(const std::string& id) {
-  if(selected_&&selected_->id==id&&selected_->stage=="committed")selected_->frame_available=true;
+  if (selected_ && selected_->id == id && selected_->stage == "committed") {
+    const bool had_overlay = !overlay().is_null();
+    selected_->frame_available = true;
+    if (had_overlay && overlay().is_null()) ++revision_;
+  }
 }
 void Playback::composed(const std::string& id, uint64_t display_revision,
                         const Json* transition_stage) {
@@ -1151,6 +1307,7 @@ void Playback::composed(const std::string& id, uint64_t display_revision,
   composition_={{"occurrence",id},{"revision",composition_revision_},{"displayRevision",display_revision},{"display",display}};
 }
 void Playback::presented(const std::string& id) {
+  if (offline_capture_active_) return;
   if (!selected_ || selected_->id != id || !selected_->navigation_committed || selected_->stage == "failed" || (presented_ && presented_->id == id)) return;
   selected_->stage = "presented"; presented_ = selected_; presented_at_ = now_; ++revision_;
   presentation_failure_=nullptr;
@@ -1179,6 +1336,10 @@ void Playback::failed(const std::string& id, std::string reason) {
   }
   if (!selected_ || selected_->id != id || selected_->stage == "failed") return;
   release_input(); selected_->stage = "failed"; selected_->error = std::move(reason);
+  if (offline_capture_active_) {
+    ++revision_;
+    return;
+  }
   recovery_error_=selected_->error;recovery_occurrence_=id;
   recovery_at_=recovery_attempt_<3?now_+(1000<<recovery_attempt_):0;
   if(!media_status_.is_null())media_status_["workerResponsive"]=false;
@@ -1269,8 +1430,22 @@ void Playback::execute_schedule(int64_t wall_time_ms){
 void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
   wall_now_=wall_time_ms;
   sweep_documents();
-  if (!clock_started_) { selected_at_ = presented_at_ = pause_at_ = started_at_ = monotonic_ms; clock_started_ = true; }
+  if (!clock_started_) {
+    selected_at_ = presented_at_ = pause_at_ = started_at_ = monotonic_ms;
+    if (passive_softap_started_at_) passive_softap_started_at_ = monotonic_ms;
+    if (offline_capture_started_at_) offline_capture_started_at_ = monotonic_ms;
+    clock_started_ = true;
+  }
   now_ = monotonic_ms;
+  if (offline_capture_active_ && offline_capture_started_at_ &&
+      now_ - *offline_capture_started_at_ >= offline_capture_lease_ms) {
+    finish_offline_capture(true);
+  }
+  if (passive_softap_started_at_ && !passive_softap_cleared_ &&
+      now_ - *passive_softap_started_at_ >= passive_softap_display_ms) {
+    passive_softap_cleared_ = true;
+    ++revision_;
+  }
   // controld normally reports connectivity within seconds of start. If it
   // never does (crashed or stuck at boot), do not leave the wall black: start
   // as online, as the 3.1.0 player did on its own. Works load directly,
@@ -1296,6 +1471,7 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
       (now_ - std::max(selected_at_, progress_at_) > 60000 || now_ - selected_at_ > 300000))
     failed(selected_->id, now_ - selected_at_ > 300000 ? "Artwork produced no presentable frame within 5 minutes"
                                                        : "Artwork produced no presentable frame within 60 seconds");
+  if (offline_capture_active_) return;
   if(now_<storage_retry_at_)return;
   try {
     if(state_.contains("cohortPlan")&&!state_["cohortPlan"].is_null()){

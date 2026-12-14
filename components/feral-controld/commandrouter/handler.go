@@ -12,6 +12,7 @@ import (
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 	"go.uber.org/zap"
 
+	"github.com/feral-file/ffos-user/components/feral-controld/autoupdate"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/contentpolicy"
 	"github.com/feral-file/ffos-user/components/feral-controld/control"
@@ -114,6 +115,7 @@ type handler struct {
 	// every display request resolve as if no device override were set (follow the
 	// document). See seriesplayback.go.
 	seriesPlayback *seriesplayback.Store
+	autoUpdate     *autoupdate.Store
 	// lastSeriesCast is the most recently displayed playlist's resolved series
 	// groups, kept so setSeriesPlayback can re-narrow and re-display without a
 	// catalog round trip. See seriesplayback.go.
@@ -442,6 +444,7 @@ var servedDuringFactoryReset = map[commands.Type]bool{
 	commands.CMD_DDC_PANEL_STATUS:         true,
 	commands.CMD_GET_CONTENT_POLICY:       true,
 	commands.CMD_GET_SERIES_PLAYBACK:      true,
+	commands.CMD_GET_AUTO_UPDATE:          true,
 	commands.CMD_GET_MEDIA_HEALTH:         true, // reads the store and the player's item list; writes nothing
 }
 
@@ -720,6 +723,10 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 		return h.handleSeriesPlayback(ctx, command)
 	}
 
+	if commandType == commands.CMD_GET_AUTO_UPDATE || commandType == commands.CMD_SET_AUTO_UPDATE {
+		return h.handleAutoUpdate(command)
+	}
+
 	if commandType.DeviceCtlCommand() {
 		// Handle device control command
 		result, err = h.executor.Execute(ctx,
@@ -806,9 +813,7 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 		// against deviceSeriesMode via resolveSeriesCastPlan, so a display request
 		// behaves the same way regardless of how the document reached
 		// controld. The offline-cache fallback inside the playlistUrl
-		// branch is the one exception — a cached copy is already a
-		// concrete, previously-resolved re-marshal with no catalog answer
-		// behind it, so it leaves this at its zero value. Its zero value
+		// branch resolves through the same plan. Its zero value
 		// (no segments) is indistinguishable from "no series groups",
 		// which rememberSeriesCast treats as nothing to remember.
 		var seriesCastPlan dp1.CastPlan
@@ -941,29 +946,14 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 					// typed, hydrated re-marshal, not the signed bytes
 					// (see loadCachedPlaylistForURL's doc) — so the reply
 					// and player_status omit signatureStatus for it.
-					cachedPlaylist, cacheErr := h.loadCachedPlaylistForURL(url)
+					cachedPlaylist, cachedPlan, cacheErr := h.loadCachedPlaylistForURL(ctx, url)
 					if cacheErr != nil {
 						return nil, err
 					}
 					h.logger.Warn("offline cache: displayPlaylist falling back to cached copy after live DP-1 resolution failure",
 						zap.String("playlist_url", url), zap.Error(err))
 					playlist = cachedPlaylist
-					// The cached copy is handleDownloadPlaylist's own
-					// unconditional, mode-ignorant full expansion
-					// (ProcessPlaylistURL/ExpandSeriesItems — #446's own
-					// scope), not a mode-resolved past CAST — any series
-					// marker is already flattened to plain editions by the
-					// time it reaches this cache, so there is nothing left
-					// for a later setSeriesPlayback to re-narrow. This
-					// fallback plays every edition, unnarrowed, same as it
-					// did before #452; fixing it needs the download/cache
-					// pipeline to retain series-group identity, which is a
-					// separate, tracked gap (run-reviewer F1 on PR #454
-					// round 2, 2026-11-10; feral-file/ffos-user#455) rather
-					// than something this leaves seriesCastPlan able to fix
-					// — it stays at whatever ProcessPlaylistURLForCast's
-					// failed attempt returned (its zero value).
-					seriesCastPlan = dp1.CastPlan{}
+					seriesCastPlan = cachedPlan
 					err = nil
 				}
 				schedulerSource = playlistschedule.Source{PlaylistURL: url}
@@ -1057,6 +1047,16 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 					seriesCastPlan = h.dp1.ResolveSeriesCastPlan(ctx, *playlist, playlistBytes, deviceSeriesMode, dp1.CAST_PLAYLIST_ITEMS_LIMIT)
 					narrowed := *playlist
 					narrowed.Items = seriesCastPlan.Narrow(deviceSeriesMode)
+					// A later cutover expands the next day's series from the
+					// UNEXPANDED document, which neither the player nor its
+					// status holds, so the source keeps it (a playlistUrl or
+					// dynamic cast re-resolves its own source instead).
+					if dp1.HasScheduledSeries(playlist.Items) {
+						schedulerSource = playlistschedule.Source{
+							StaticDocument: playlistBytes,
+							Verdict:        playlist.Verification,
+						}
+					}
 					playlist = &narrowed
 				}
 

@@ -248,7 +248,7 @@ const (
 	CMD_CLOSE_MINT_PAIRING_SESSION Type = "closeMintPairingSession"
 	CMD_MINT_PAIRING_APPROVAL      Type = "mintPairingApprovalDecision"
 	// CMD_DDC_PANEL_CONTROL drives the attached panel over DDC via ddcutil (brightness, contrast,
-	// speaker volume, mute, and power). One JSON command type; request body selects the operation.
+	// speaker volume, and power; no mute, see ddc.DdcPanelAction). One JSON command type; request body selects the operation.
 	CMD_DDC_PANEL_CONTROL Type = "ddcPanelControl"
 	// CMD_DDC_PANEL_STATUS reads the same VCPs as ddcPanelControl via ddcutil getvcp --brief.
 	CMD_DDC_PANEL_STATUS Type = "ddcPanelStatus"
@@ -280,6 +280,11 @@ const (
 	// pair above.
 	CMD_GET_SERIES_PLAYBACK Type = "getSeriesPlayback"
 	CMD_SET_SERIES_PLAYBACK Type = "setSeriesPlayback"
+
+	// Automatic updates device setting (feral-file#3657): controld-owned,
+	// persisted to /home/feralfile/.state/auto-update for ffos timers.
+	CMD_GET_AUTO_UPDATE Type = "getAutoUpdate"
+	CMD_SET_AUTO_UPDATE Type = "setAutoUpdate"
 
 	// Media health (feral-file/ffos-user#392): controld-owned, never forwarded
 	// to window.handleCDPRequest. getMediaHealth returns one verdict per item

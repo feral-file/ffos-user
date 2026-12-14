@@ -59,7 +59,7 @@ func TestRefresher_SoftRefreshCarriesMediaHealthHints(t *testing.T) {
 	// was mocked wholesale). Echo pl back unchanged: this test only cares
 	// about the items pushed, not dynamic resolution itself.
 	mockDP1.EXPECT().
-		ProcessDynamicPlaylist(ctx, *pl, false).
+		HydrateDynamicPlaylist(ctx, *pl).
 		Return(pl, nil).
 		AnyTimes()
 

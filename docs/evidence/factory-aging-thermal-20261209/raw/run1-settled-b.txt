@@ -1,0 +1,7 @@
+all         546s capped  tctl 78.6 (max 78.8) gpu 73 nvme 47.8 dimm 80.2  rapl 30.0 W  sclk 1623  gpubusy 99 vcn 6  cpuMHz 3813 util 99
+           page: report?fps=0.2&cpu=34   hud: 2560x2560 mem=4 gpu=3 iter=8 cpu=16  0.2 fps  cpu 34/s
+           throttle words since start:       5 0x0     104 0x2     440 0xe 
+allcpu      182s ok      tctl 78.4 (max 78.9) gpu 72 nvme 47.6 dimm 80.2  rapl 30.0 W  sclk 1627  gpubusy 99 vcn 19  cpuMHz 3830 util 99
+           page: report?fps=0.7&cpu=31   hud: 2560x2560 mem=4 gpu=1 iter=4 cpu=16  0.6 fps  cpu 24/s
+           throttle words since start:       4 0x0      48 0x2     136 0xe 
+done

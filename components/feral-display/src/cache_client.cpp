@@ -166,11 +166,15 @@ struct Pool {
     const auto& record = capture->record;
     if (!capture->root.empty()) root = capture->root;
     require(record.at("item").at("source") == source, "bundle", "Capture identity mismatch");
+    const bool online = query.value("online", true);
     if (job.policy) {
       if (!capsule_id.empty()) {
         require(record.contains("capsule") && record.at("capsule").at("archiveSHA256") == capsule_id,
                 "bundle", "Offline capture does not match the requested capsule");
       }
+      // Automatic offline-fallback captures stay live while online and replay
+      // from disk when offline (feral-file#3635).
+      if (online && record.value("automatic", false) && record.value("offlineFallback", false)) return;
       const Json* entry = nullptr;
       bool browser_ready = true;
       bool known_header_versions = true;
@@ -186,7 +190,7 @@ struct Pool {
           if (version != 2) browser_ready = false;
           if (version < 0 || version > 2) known_header_versions = false;
         }
-        if (record.value("automatic", false)) {
+        if (online && record.value("automatic", false)) {
           auto expiry = g_date_time_new_from_iso8601(resource.value("freshUntil", "").c_str(), nullptr);
           bool fresh = expiry && g_date_time_to_unix(expiry) > std::time(nullptr);
           if (expiry) g_date_time_unref(expiry);
@@ -251,7 +255,7 @@ struct Pool {
           auto target = resource.at("url").get<std::string>();
           require(!streams.contains(target), "bundle", "Ambiguous streamed resource");
           int64_t until = 0;
-          if (record.value("automatic", false)) {
+          if (online && record.value("automatic", false)) {
             auto expiry = g_date_time_new_from_iso8601(resource.at("freshUntil").get_ref<const std::string&>().c_str(), nullptr);
             if (!expiry) continue;
             until = g_date_time_to_unix(expiry);
@@ -306,7 +310,7 @@ struct Pool {
       }
       if (!found) found = head_fallback;
       require(found, "bundle", "Resource absent from capture");
-      if (record.value("automatic", false)) {
+      if (online && record.value("automatic", false)) {
         auto expiry = g_date_time_new_from_iso8601(found->value("freshUntil", "").c_str(), nullptr);
         bool fresh = expiry && g_date_time_to_unix(expiry) > std::time(nullptr);
         if (expiry) g_date_time_unref(expiry);

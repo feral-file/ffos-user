@@ -223,7 +223,7 @@ can undo. Every hub route refuses a non-local source first with
 | `locked` | `401 {"error":{"code":"locked"}}` | controller-tier commands only |
 
 Owner-tier plaintext (`sshAccess`, `factoryReset`, `startWifiSetup`,
-`shutdown`, input injection, …) is refused on the LAN in every state (a
+`shutdown`, …) is refused on the LAN in every state (a
 retired device's `factoryReset` is the one exception, spec §8). The
 relayer column applies only to an image that still configures a legacy
 relayer (none from the 3.0.0 LAN-open build on, spec §15.4).
@@ -1625,26 +1625,19 @@ Examples:
 }
 ```
 
-```json
-{
-  "messageID": "msg-ddc-2",
-  "message": {
-    "command": "ddcPanelControl",
-    "request": {
-      "action": "mute",
-      "value": "on"
-    }
-  }
-}
-```
-
 Supported actions:
 
 - `brightness`: integer `0..100`
 - `contrast`: integer `0..100`
-- `volume`: integer `0..100`
-- `mute`: string `on` or `off`
+- `volume`: integer `0..100` (VCP 0x62; `0` silences the panel's own
+  speaker)
 - `power`: string `standby`, `off`, or `on`
+
+There is no `mute` action, and `ddcPanelStatus` has no `mute` field. Both
+used MCCS VCP 0x8D, which the Toko driver board uses for a different function,
+so a mute request changed something else and the status read that other
+function back as on/off. A `mute` request now fails as an unknown action. The
+Art Computer's own mute is system audio (`toggleMute`).
 
 Current success response: `{"ok": true}`.
 
@@ -1685,7 +1678,6 @@ Current success response:
     "brightness": 65,
     "contrast": 70,
     "volume": 40,
-    "mute": "off",
     "power": "on",
     "monitor": "DEL 4098",
     "errors": {
@@ -3515,6 +3507,57 @@ their claim.
 Error cases: `invalidRequest`, `seriesPlaybackUnavailable` (the durable write
 failed, or its directory entry could not be confirmed durable even on retry —
 `ok:true` means saved, the same contract `setContentPolicy` holds).
+
+### getAutoUpdate
+
+Purpose: read whether the FF1 installs scheduled OS updates automatically
+(feral-file/feral-file#3657). Authorized at the **controller** tier (and
+permitted during factory reset, like other read-only status queries).
+
+Request: `{}` — no fields. Any non-empty request is rejected with
+`invalidRequest`.
+
+```json
+{ "ok": true, "autoUpdate": true }
+```
+
+```json
+{ "ok": true, "autoUpdate": false }
+```
+
+Default is `true` when `/home/feralfile/.state/auto-update` is absent. The same
+boolean also rides passively on `player_status.deviceSettings.autoUpdate` (and
+direct `checkStatus` replies) as a controld-owned, drop-then-set field: its
+presence is the capability signal for clients (older firmware omits the key).
+
+Error cases: `invalidRequest`, `autoUpdateUnavailable` (the durable store could
+not be read cleanly at startup and has not yet been repaired by a durable
+write).
+
+### setAutoUpdate
+
+Purpose: turn scheduled automatic OS updates on or off on the FF1
+(feral-file/feral-file#3657). Authorized at the **owner** tier only; manual
+`updateToLatestVersion` remains available when automatic updates are off, and
+there is no server-side override.
+
+Request: exactly `{"autoUpdate": true | false}`. Any missing key, extra key, or
+non-boolean value is rejected with `invalidRequest`.
+
+Response:
+
+```json
+{ "ok": true, "autoUpdate": false }
+```
+
+Persistence: atomically written as `"true\n"` or `"false\n"` to
+`/home/feralfile/.state/auto-update` (fsynced file + parent directory), read by
+both `feral-updater.sh --auto` and `feral-recovery-update.sh`, carried across
+full-image updates by `ota-control-state.sh`, and cleared on factory reset
+(restoring default `true`).
+
+Error cases: `invalidRequest`, `autoUpdateUnavailable` (the durable write or
+parent directory sync failed).
 
 ### getMediaHealth
 

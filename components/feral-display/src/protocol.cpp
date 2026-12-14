@@ -126,7 +126,7 @@ Json Protocol::receive(Connection& connection, const Json& r, const Admission* a
                 // (feral-file/feral-file#3597, step 3). A caller that does not
                 // know the member ignores it.
                 {"limits", {{"playlistItems", max_playlist_items}, {"playlistBytes", max_playlist_bytes}}},
-                {"capabilities", {"playback", "playback.update.v1", "presentation.v1", "settings", "overlays", "overlay.setup.v1", "history", "schedule", "input", "snapshots"}}, {"snapshot", snapshot_for(connection)}};
+                {"capabilities", {"playback", "playback.update.v1", "presentation.v1", "settings", "overlays", "overlay.setup.v1", "offlineCapture.v1", "history", "schedule", "input", "snapshots"}}, {"snapshot", snapshot_for(connection)}};
       if (artwork_permissions_) result["capabilities"].push_back("artworkPermissions.v1");
       if (offline_capsules_) result["capabilities"].push_back("offlineCapsule.v1");
       if (clear_cache_) result["capabilities"].push_back("artworkCache.clear.v1");

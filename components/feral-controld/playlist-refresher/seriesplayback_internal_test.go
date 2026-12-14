@@ -860,3 +860,30 @@ func TestNarrowStable_FreshRollPreservesAcceptedSeq(t *testing.T) {
 	assert.NotEqual(t, "https://cdn.example.com/stale.mp4", r.randomSeriesPicks[key].source,
 		"a stale push must still be rejected after an intervening fresh-roll tick")
 }
+
+// A group the cap shortens can still be followed by the scheduled release, so
+// the live-pick lookup has to count positions in the capped list.
+func TestNarrowStable_FindsTheLivePickBehindACappedGroup(t *testing.T) {
+	at := "2026-01-01T00:00:00Z"
+	full := dp1.SeriesPlaybackFull
+	random := dp1.SeriesPlaybackRandom
+
+	for range 20 { // a missed lookup rolls at random and would pass 1 in 3 times
+		archive := randomGroupPlan().Segments[0]
+		archive.Group.DocumentMode = &full
+		release := randomGroupPlan().Segments[0]
+		release.Group.Key.SeriesID = "43"
+		release.Group.DocumentMode = &random
+		release.Group.Representative.DisplayAt = &at
+		for i := range release.Group.Editions {
+			release.Group.Editions[i].DisplayAt = &at
+		}
+		plan := dp1.CastPlan{Segments: []dp1.CastSegment{archive, release}}.WithCap(2)
+		onScreen := []dp1playlist.PlaylistItem{archive.Group.Editions[0], release.Group.Editions[2]}
+
+		got := (&refresher{}).narrowStable(plan, nil,
+			func() []dp1playlist.PlaylistItem { return onScreen }, nil)
+
+		require.Equal(t, onScreen, got)
+	}
+}

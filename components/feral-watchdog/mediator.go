@@ -67,13 +67,15 @@ func (p DiskMetrics) UsagePercent() (float64, error) {
 }
 
 type SysMetrics struct {
-	CPU       CPUMetrics    `json:"cpu"`
-	GPU       GPUMetrics    `json:"gpu"`
-	Memory    MemoryMetrics `json:"memory"`
-	Screen    ScreenMetrics `json:"screen"`
-	Uptime    float64       `json:"uptime"`
-	Disk      DiskMetrics   `json:"disk"`
-	Timestamp time.Time     `json:"timestamp"` // Unix timestamp
+	CPU    CPUMetrics    `json:"cpu"`
+	GPU    GPUMetrics    `json:"gpu"`
+	Memory MemoryMetrics `json:"memory"`
+	Screen ScreenMetrics `json:"screen"`
+	Uptime float64       `json:"uptime"`
+	Disk   DiskMetrics   `json:"disk"`
+	// DIMM is absent while sys-monitord has no reading of the memory module.
+	DIMM      *TempMetrics `json:"dimm"`
+	Timestamp time.Time    `json:"timestamp"` // Unix timestamp
 }
 
 type Mediator struct {
@@ -84,7 +86,7 @@ type Mediator struct {
 	diskHandler         *DiskHandler
 	memoryHandler       *MemoryHandler
 	gpuHandler          *GPUHandler
-	cpuHandler          *CPUHandler
+	thermalHandler      *ThermalHandler
 }
 
 func NewMediator(
@@ -92,15 +94,15 @@ func NewMediator(
 	disk *DiskHandler,
 	ram *MemoryHandler,
 	gpu *GPUHandler,
-	cpu *CPUHandler,
+	thermal *ThermalHandler,
 	logger *zap.Logger) *Mediator {
 	return &Mediator{
-		dbus:          dbus,
-		logger:        logger,
-		diskHandler:   disk,
-		memoryHandler: ram,
-		gpuHandler:    gpu,
-		cpuHandler:    cpu,
+		dbus:           dbus,
+		logger:         logger,
+		diskHandler:    disk,
+		memoryHandler:  ram,
+		gpuHandler:     gpu,
+		thermalHandler: thermal,
 	}
 }
 
@@ -194,6 +196,6 @@ func (m *Mediator) ProcessMetrics(ctx context.Context, metrics *SysMetrics) {
 	// Check disk usage
 	m.diskHandler.checkDiskUsage(ctx, metrics)
 
-	// Check CPU temperature
-	m.cpuHandler.checkCPUTemperature(ctx, metrics.CPU.CurrentTemperature)
+	// Check part temperatures
+	m.thermalHandler.check(ctx, metrics.CPU.CurrentTemperature, metrics.DIMM)
 }

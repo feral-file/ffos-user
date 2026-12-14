@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
+	"github.com/feral-file/ffos-user/components/feral-controld/playercontrol"
 	"github.com/feral-file/ffos-user/components/feral-controld/playlistschedule"
 	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
 )
@@ -70,4 +71,30 @@ func TestScheduledDynamicSourceSurvivesRestart(t *testing.T) {
 			assert.True(t, second.RestoredPending())
 		})
 	}
+}
+
+type hostOwnedPlayer struct{ playercontrol.Sender }
+
+func (hostOwnedPlayer) OwnsSchedule() bool { return true }
+
+// Under a host-owned schedule an inline scheduled series cast keeps its
+// unexpanded document across a restart, so later days still expand.
+func TestInlineScheduleSourceSurvivesRestart(t *testing.T) {
+	doc := []byte(`{"dpVersion":"1.1.0","title":"t","id":"daily","items":[{"source":"https://example.com/a"}]}`)
+	store := &memoryStore{}
+
+	first := playlistschedule.NewWithStore(context.Background(), hostOwnedPlayer{}, wrapper.NewClock(), nil, store, zap.NewNop())
+	first.SetRefreshSource("daily", playlistschedule.Source{StaticDocument: doc, ContentContext: "curated"})
+	// A refresh pass commits after every accepted send.
+	first.Commit()
+	first.Stop()
+
+	second := playlistschedule.NewWithStore(context.Background(), hostOwnedPlayer{}, wrapper.NewClock(), nil, store, zap.NewNop())
+	defer second.Stop()
+
+	assert.Equal(t, doc, second.RefreshSource("daily").StaticDocument)
+
+	// A later cast without one drops it.
+	second.SetRefreshSource("other", playlistschedule.Source{PlaylistURL: "https://example.com/p"})
+	assert.True(t, store.saved.IsZero())
 }

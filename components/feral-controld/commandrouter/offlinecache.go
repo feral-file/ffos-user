@@ -97,10 +97,12 @@ func (h *handler) handleDownloadPlaylistItem(ctx context.Context, args map[strin
 	// resolve also decides what the save below persists, and ClearPlaylist
 	// enumerates the member sources to clear FROM that record, so a truncated
 	// resolve here would orphan every item past the cut.
-	playlist, segments, err := h.resolveOfflineCachePlaylist(ctx, args, rawInline)
+	resolved, err := h.resolveOfflineCachePlaylist(ctx, args, rawInline, true)
 	if err != nil {
 		return errorResponse("resolve_failed", err.Error(), true), nil
 	}
+
+	playlist := resolved.playlist
 
 	// A clearPlaylistCache or clearPlaylistItemCache that completed while
 	// we were resolving already reported success to its own caller.
@@ -115,7 +117,7 @@ func (h *handler) handleDownloadPlaylistItem(ctx context.Context, args map[strin
 			"a clear for this playlist or item landed while it was being resolved, so nothing was queued", true), nil
 	}
 
-	item, found := findPlaylistItemBySource(playlist, source)
+	item, found := findPlaylistItemBySource(&dp1.Playlist{Playlist: dp1playlist.Playlist{Items: resolved.items}}, source)
 	if !found {
 		return errorResponse("not_found", "source not found in playlist", false), nil
 	}
@@ -151,20 +153,44 @@ func (h *handler) handleDownloadPlaylistItem(ctx context.Context, args map[strin
 	// nothing was queued. It must still fall through to the index step
 	// below — indexing is what persists that body, so it matters MORE for
 	// an inline item than for a downloaded one, not less.
+	// An item the playlist body does not list is a series edition, a member
+	// only through the edition cache: its record is required, and written
+	// before anything is queued. The service owns that sequence so a clear
+	// cannot land between the two unnoticed. A listed item is found through
+	// the body.
+	_, listed := findPlaylistItemBySource(playlist, source)
+	var downloadErr error
+	if listed {
+		downloadErr = h.offlineCache.DownloadItem(ctx, item)
+	} else {
+		downloadErr = h.offlineCache.DownloadEdition(ctx, item, resolved.raw, sourceURL, resolved.editions, barrier)
+	}
+
 	status := "queued"
 	inline := false
-	if err := h.offlineCache.DownloadItem(ctx, item); err != nil {
-		if !errors.Is(err, offlinecache.ErrItemInlineNotQueued) {
-			return offlineCacheErrorResponse(err), nil
-		}
+	switch {
+	case downloadErr == nil:
+	case errors.Is(downloadErr, offlinecache.ErrItemInlineNotQueued):
 		// Reported distinctly so a client does not wait for a progress
 		// notification that will never arrive.
 		status = "not_queued_inline"
 		inline = true
+	case errors.Is(downloadErr, offlinecache.ErrPlaylistSaveClearedRace):
+		return errorResponse("busy", downloadErr.Error(), true), nil
+	case errors.Is(downloadErr, offlinecache.ErrEditionNotRecorded):
+		h.logger.Warn("offline cache: failed to record a series edition",
+			zap.String("playlist_url", sourceURL), zap.Error(downloadErr))
+		return errorResponse("internal", downloadErr.Error(), true), nil
+	default:
+		return offlineCacheErrorResponse(downloadErr), nil
 	}
 
-	// Best-effort, and deliberately after the queue above already
-	// succeeded: persist the resolved playlist, and — when the request
+	if !listed {
+		return map[string]any{"ok": true, "status": status, "source": source}, nil
+	}
+
+	// For a listed item the order is the reverse. Best-effort, and deliberately
+	// after the queue above already succeeded: persist the resolved playlist, and — when the request
 	// carried a playlistUrl — index it by that URL for the SAME
 	// displayPlaylist-by-URL offline fallback DownloadPlaylist's
 	// sourceURL already provides; see
@@ -183,7 +209,9 @@ func (h *handler) handleDownloadPlaylistItem(ctx context.Context, args map[strin
 	// bytes exist solely inside this playlist body — so reporting
 	// ok:true after the save failed would tell a client the item is
 	// cached offline when in fact nothing was written anywhere.
-	if err := h.indexResolvedPlaylistForOfflineDisplay(playlist, sourceURL, clearGen, segments); err != nil && inline {
+	// A failed edition cache alone still saved the body, so an inline item is kept.
+	if err := h.indexResolvedPlaylistForOfflineDisplay(resolved, sourceURL, clearGen); err != nil && inline &&
+		!errors.Is(err, offlinecache.ErrPlaylistEditionsNotSaved) {
 		// ErrPlaylistSaveClearedRace is a skipped write, not a broken
 		// one: a ClearPlaylist landed inside the sample->save window and
 		// won. Reported as retryable "busy" to match how the QUEUED path
@@ -200,19 +228,13 @@ func (h *handler) handleDownloadPlaylistItem(ctx context.Context, args map[strin
 	return map[string]any{"ok": true, "status": status, "source": source}, nil
 }
 
-// indexResolvedPlaylistForOfflineDisplay persists the playlist and, when
-// sourceURL is non-empty, indexes it by that URL. It still logs its own
-// failures — every caller wants them in the journal — but now also
-// RETURNS them, because one caller (the inline outcome) cannot treat this
+// indexResolvedPlaylistForOfflineDisplay persists the playlist and its
+// edition answers and, when sourceURL is non-empty, indexes it by that URL. It
+// still logs its own failures — every caller wants them in the journal — but
+// also RETURNS them, because one caller (the inline outcome) cannot treat this
 // as best-effort: see downloadPlaylistItem.
-func (h *handler) indexResolvedPlaylistForOfflineDisplay(playlist *dp1.Playlist, sourceURL string, clearGen uint64, segments []offlinecache.SeriesSegment) error {
-	raw, err := h.json.Marshal(playlist)
-	if err != nil {
-		h.logger.Warn("offline cache: failed to marshal resolved playlist for URL indexing",
-			zap.String("playlist_url", sourceURL), zap.Error(err))
-		return err
-	}
-	if err := h.offlineCache.IndexPlaylistForOfflineDisplay(raw, sourceURL, clearGen, segments); err != nil {
+func (h *handler) indexResolvedPlaylistForOfflineDisplay(resolved *offlineDownload, sourceURL string, clearGen uint64) error {
+	if err := h.offlineCache.IndexPlaylistForOfflineDisplay(resolved.raw, sourceURL, clearGen, resolved.editions); err != nil {
 		h.logger.Warn("offline cache: failed to index playlist for offline display fallback",
 			zap.String("playlist_url", sourceURL), zap.Error(err))
 		return err
@@ -228,10 +250,11 @@ func (h *handler) handleDownloadPlaylist(ctx context.Context, args map[string]an
 	// already folded into those samples and cannot be detected by them.
 	barrier := h.offlineCache.ClearBarrier()
 
-	playlist, segments, err := h.resolveOfflineCachePlaylist(ctx, args, rawInline)
+	resolved, err := h.resolveOfflineCachePlaylist(ctx, args, rawInline, false)
 	if err != nil {
 		return errorResponse("resolve_failed", err.Error(), true), nil
 	}
+	playlist := resolved.playlist
 
 	// Every member source, not just the playlist id: clearPlaylistCache
 	// and clearPlaylistItemCache are both undone by proceeding here, and
@@ -243,21 +266,25 @@ func (h *handler) handleDownloadPlaylist(ctx context.Context, args map[string]an
 	// invents partial-success semantics for a command whose contract is a
 	// single queued/total answer, to save a client one retry that
 	// succeeds immediately once the clear settles.
-	sources := make([]string, 0, len(playlist.Items))
+	sources := make([]string, 0, len(playlist.Items)+len(resolved.items))
 	for _, item := range playlist.Items {
 		sources = append(sources, item.Source)
+	}
+	listed := make(map[string]bool, len(sources))
+	for _, source := range sources {
+		listed[source] = true
+	}
+	for _, item := range resolved.items {
+		if !listed[item.Source] {
+			listed[item.Source] = true
+			sources = append(sources, item.Source)
+		}
 	}
 	downloadURL, _ := stringArg(args["playlistUrl"])
 	key := offlinecache.PlaylistRecordKey(playlist.ID, downloadURL, playlist.Items)
 	if h.offlineCache.ClearedSinceBarrier(key, barrier, sources...) {
 		return errorResponse("busy",
 			"a clear for this playlist or one of its items landed while it was being resolved, so nothing was queued", true), nil
-	}
-
-	raw, err := h.json.Marshal(playlist)
-	if err != nil {
-		h.logger.Error("offline cache: failed to marshal resolved playlist", zap.Error(err))
-		return errorResponse("internal", "failed to encode resolved playlist", true), nil
 	}
 
 	// sourceURL, when the download was requested by playlistUrl rather
@@ -270,12 +297,9 @@ func (h *handler) handleDownloadPlaylist(ctx context.Context, args map[string]an
 	// existed.
 	sourceURL := downloadURL
 
-	// The item ceiling is passed as the QUEUEING bound, not applied to raw
-	// above: raw is the membership record ClearPlaylist later enumerates, and
-	// truncating it is exactly what orphaned cached items past the cut — see
-	// resolveOfflineCachePlaylist's doc and Service.DownloadPlaylist's
-	// maxQueued.
-	queued, total, err := h.offlineCache.DownloadPlaylist(ctx, raw, sourceURL, dp1.MAX_PLAYLIST_ITEMS_LIMIT, segments)
+	// The item ceiling bounds the QUEUE, which is in date order, never the
+	// saved record (see resolveOfflineCachePlaylist's doc).
+	queued, total, err := h.offlineCache.DownloadPlaylist(ctx, resolved.raw, sourceURL, dp1.MAX_PLAYLIST_ITEMS_LIMIT, resolved.editions, resolved.items)
 	if err != nil {
 		return offlineCacheErrorResponse(err), nil
 	}
@@ -508,7 +532,7 @@ func (h *handler) resolveDisplayedPlaylist(ctx context.Context, playerStatus *st
 		url := *playerStatus.PlaylistURL
 		playlist, err := h.dp1.ProcessPlaylistURL(ctx, url, false)
 		if err != nil {
-			cachedPlaylist, cacheErr := h.loadCachedPlaylistForURL(url)
+			cachedPlaylist, _, cacheErr := h.loadCachedPlaylistForURL(ctx, url)
 			if cacheErr != nil {
 				return nil, err
 			}
@@ -667,111 +691,118 @@ func parseStatusRequest(args map[string]any) (offlinecache.StatusRequest, map[st
 	return req, nil
 }
 
-// resolveOfflineCachePlaylist mirrors the playlistUrl/dp1_call resolution
-// Process already does for CMD_DISPLAY_PLAYLIST, but with minimal=false: a
-// download request wants the whole playlist (up to dp1.MAX_PLAYLIST_ITEMS_LIMIT
-// items of download work), not the CAST_PLAYLIST_ITEMS_LIMIT-bounded list a
-// live display request carries. Kept as its own helper (rather than sharing
-// displayPlaylist's inline switch) so the display-integration todo can evolve
-// that path independently.
+// offlineDownload is one resolved download request: the two things the offline
+// cache stores (the published playlist and the catalog's edition answers) and
+// the expansion that says what to fetch.
+type offlineDownload struct {
+	// playlist is the published document, series unexpanded; raw is its bytes
+	// and the record that gets saved. A dynamic playlist has no published item
+	// list, so its record is the query's answer, still unexpanded.
+	playlist *dp1.Playlist
+	raw      json.RawMessage
+	// editions is the catalog's answer per series item id.
+	editions map[string]json.RawMessage
+	// items is every edition and ordinary item resolved, in download priority
+	// order.
+	items []dp1playlist.PlaylistItem
+}
+
+// downloadQueue flattens an ordered plan into the download priority: first one
+// work for every position (an item, or a series' representative), then the
+// remaining editions, both in plan order. The queue is cut at a ceiling, and
+// without this one large series would take the whole budget and leave a later
+// day, or a second series of the same day, with nothing to play offline.
 //
-// The ceiling in that first sentence bounds the download WORK, and it is
-// applied where that work is scheduled — Service.DownloadPlaylist's maxQueued
-// — not here on the resolved playlist. Series expansion resolves each
-// seriesRegistry item into up to dp1.MAX_PLAYLIST_ITEMS_LIMIT editions, and
-// every resolver below is given an uncapped result size, so a conforming
-// request naming a handful of large series can resolve into tens of thousands
-// of items; CMD_DOWNLOAD_PLAYLIST is reachable from the LAN with no pairing
-// under the shipped control.enabled=false default, which is what makes the
-// ceiling worth enforcing rather than documenting (run-reviewer round 3, F1).
+// Every edition is queued whatever the series playback mode, which only decides
+// what is displayed (docs/api-design.md).
+func downloadQueue(ordered dp1.CastPlan) []dp1playlist.PlaylistItem {
+	queue := make([]dp1playlist.PlaylistItem, 0, len(ordered.Segments))
+	var rest []dp1playlist.PlaylistItem
+	for _, seg := range ordered.Segments {
+		// Full leads each series with its representative.
+		items := dp1.CastPlan{Segments: []dp1.CastSegment{seg}}.Full()
+		if len(items) == 0 {
+			continue
+		}
+		queue = append(queue, items[0])
+		rest = append(rest, items[1:]...)
+	}
+	return append(queue, rest...)
+}
+
+// resolveOfflineCachePlaylist resolves a download request. Unlike a display it
+// reaches past the due items: upcoming days (and, for a single-item download,
+// past ones, so any listed source can be named) are expanded too, so the
+// device can cross a cutover offline (feral-file/ffos-user#558).
 //
-// Truncating HERE was the wrong place for it, and both download commands show
-// why: what this helper returns is also the playlist record that gets
-// persisted, and ClearPlaylist enumerates the member sources to clear FROM
-// that record. A truncated resolve therefore wrote a short membership list —
-// so a bulk download of an oversized playlist overwrote a complete record
-// saved earlier by a single-item download, and the clear that followed
-// reported success while leaving every item past the cut cached and invisible
-// to it (feralfile-bot F6, 2026-10-29). The same shape is why
-// handleDownloadPlaylistItem was already moved off the capped wrapper in round
-// 4: a source genuinely present past the ceiling answered a permanent
-// not_found. One uncapped resolve now serves both, and the bound sits on the
-// queueing instead.
-//
-// The ceiling is likewise NOT inside expandSeriesItems: that function is
-// shared with the display paths, where a blanket clamp would newly truncate
-// the tail of a publisher's own signed item list on any oversized playlist
-// that merely happens to also name a series — silent data loss neither
-// origin/develop nor this branch does anywhere else.
-//
-// The second return value is the series-group identity this exact resolve
-// walk saw for a static (playlistUrl-fetched or inline dp1_call) playlist —
-// feral-file/ffos-user#455/#453's fix: unlike the destructive
-// ExpandSeriesItems/ProcessPlaylistURL this helper used to call (which
-// throws the group identity away the moment it flattens a series into its
-// editions), ResolveSeriesCastPlan keeps each group unflattened, and
-// CastPlan.Full() flattens it into the SAME full-editions Items shape those
-// calls already produced — so the cached bytes are unchanged, only the
-// group identity is no longer discarded. nil for a dynamic playlist (either
-// a dp1_call carrying a dynamicQuery, or a playlistUrl resolving to one):
-// dynamically-resolved items carry no raw per-item seriesPlayback and
-// neither #455 nor #453 names a dynamic-playlist reproduction, so that path
-// is deliberately left on today's unconditional-expand behavior (tracked as
-// an explicit Out of scope, not a silent gap).
-func (h *handler) resolveOfflineCachePlaylist(ctx context.Context, args map[string]any, rawInline json.RawMessage) (*dp1.Playlist, []offlinecache.SeriesSegment, error) {
+// The queueing ceiling is applied by Service.DownloadPlaylist (maxQueued), not
+// here: the saved record is what ClearPlaylist enumerates, so it stays whole.
+func (h *handler) resolveOfflineCachePlaylist(ctx context.Context, args map[string]any, rawInline json.RawMessage, includePast bool) (*offlineDownload, error) {
+	var playlist *dp1.Playlist
+	var raw json.RawMessage
 	switch {
 	case args["playlistUrl"] != nil:
 		url, ok := args["playlistUrl"].(string)
 		if !ok || url == "" {
-			return nil, nil, fmt.Errorf("playlistUrl is not a string or empty")
+			return nil, fmt.Errorf("playlistUrl is not a string or empty")
 		}
-		playlist, rawPlaylist, err := h.dp1.FetchPlaylist(ctx, url)
+		fetched, fetchedRaw, err := h.dp1.FetchPlaylist(ctx, url)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		if playlist.HasDynamicContent() {
-			resolved, err := h.dp1.ProcessDynamicPlaylist(ctx, *playlist, false)
-			return resolved, nil, err
-		}
-		plan := h.dp1.ResolveSeriesCastPlan(ctx, *playlist, rawPlaylist, nil, 0)
-		resolved := *playlist
-		resolved.Items = plan.Full()
-		return &resolved, toOfflineCacheSegments(plan), nil
+		playlist, raw = fetched, fetchedRaw
 
 	case args["dp1_call"] != nil:
 		playlistMap, ok := args["dp1_call"].(map[string]interface{})
 		if !ok {
-			return nil, nil, fmt.Errorf("playlist is not a map")
+			return nil, fmt.Errorf("playlist is not a map")
 		}
-
 		playlistBytes, err := h.inlinePlaylistBytes(rawInline, playlistMap)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-
 		if err := dp1.CheckInlineCast(h.logger, "dp1_call", playlistBytes); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		var playlist *dp1.Playlist
 		if err := h.json.Unmarshal(playlistBytes, &playlist); err != nil {
-			return nil, nil, fmt.Errorf("failed to unmarshal playlist: %w", err)
+			return nil, fmt.Errorf("failed to unmarshal playlist: %w", err)
 		}
-
-		if playlist.HasDynamicContent() {
-			resolved, err := h.dp1.ProcessDynamicPlaylist(ctx, *playlist, false)
-			return resolved, nil, err
-		}
-		// Static dp1_call: mirror the uncapped expansion
-		// ProcessPlaylistURL above already applies, so a download of an
-		// inline series plays — and caches — its editions too.
-		plan := h.dp1.ResolveSeriesCastPlan(ctx, *playlist, playlistBytes, nil, 0)
-		resolved := *playlist
-		resolved.Items = plan.Full()
-		return &resolved, toOfflineCacheSegments(plan), nil
+		raw = playlistBytes
 
 	default:
-		return nil, nil, fmt.Errorf("request must include playlistUrl or dp1_call")
+		return nil, fmt.Errorf("request must include playlistUrl or dp1_call")
 	}
+
+	// A dynamic item has no document bytes of its own to read a
+	// seriesPlayback from.
+	rawForModes := raw
+	if playlist.HasDynamicContent() {
+		hydrated, err := h.dp1.HydrateDynamicPlaylist(ctx, *playlist)
+		if err != nil {
+			return nil, err
+		}
+		encoded, err := h.json.Marshal(hydrated)
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode resolved playlist: %w", err)
+		}
+		playlist, raw, rawForModes = hydrated, encoded, nil
+	}
+
+	plan, order := h.dp1.ResolveSeriesDownloadPlan(ctx, *playlist, rawForModes, includePast)
+	resolved := &offlineDownload{playlist: playlist, raw: raw}
+	ordered := dp1.CastPlan{Segments: make([]dp1.CastSegment, 0, len(order))}
+	for _, i := range order {
+		seg := plan.Segments[i]
+		ordered.Segments = append(ordered.Segments, seg)
+		if seg.Group != nil && len(seg.Group.Answer) > 0 {
+			if resolved.editions == nil {
+				resolved.editions = make(map[string]json.RawMessage)
+			}
+			resolved.editions[playlist.Items[i].ID] = seg.Group.Answer
+		}
+	}
+	resolved.items = downloadQueue(ordered)
+	return resolved, nil
 }
 
 // inlinePlaylistBytes returns the bytes an inline `dp1_call` is validated,
@@ -800,146 +831,43 @@ func (h *handler) inlinePlaylistBytes(raw json.RawMessage, playlist map[string]i
 	return b, nil
 }
 
-// toOfflineCacheSegments converts plan.Segments to offlinecache's own
-// SeriesSegment mirror type (feral-file/ffos-user#455, #453) — the 1:1
-// conversion belongs here because this is the one boundary that already
-// imports both dp1 and offlinecache; offlinecache itself must never import
-// the local dp1 package (see SeriesSegment's own doc).
+// loadCachedPlaylistForURL is the displayPlaylist-by-URL offline fallback: the
+// published playlist last saved for url, resolved by the SAME resolver a live
+// display uses — due items selected, their series expanded from the edition
+// cache when the catalog cannot be asked, the device's series-playback
+// override applied, then the cast item cap (feral-file/ffos-user#558). The
+// returned plan is what rememberSeriesCast needs.
 //
-// Returns nil when plan carries no series group worth tracking (dp1.
-// CastPlan.HasSeriesGroups) — a plain playlist, or one whose only series
-// never resolved into real catalog data — so that playlist's persisted
-// record carries no sidecar at all, byte-for-byte the same as before this
-// feature existed.
-func toOfflineCacheSegments(plan dp1.CastPlan) []offlinecache.SeriesSegment {
-	if !plan.HasSeriesGroups() {
-		return nil
-	}
-	segments := make([]offlinecache.SeriesSegment, 0, len(plan.Segments))
-	for _, seg := range plan.Segments {
-		if seg.Item != nil {
-			item := *seg.Item
-			segments = append(segments, offlinecache.SeriesSegment{Item: &item})
-			continue
-		}
-		group := seg.Group
-		var documentMode *string
-		if group.DocumentMode != nil {
-			mode := string(*group.DocumentMode)
-			documentMode = &mode
-		}
-		segments = append(segments, offlinecache.SeriesSegment{
-			Group: &offlinecache.SeriesGroup{
-				Key: offlinecache.SeriesGroupKey{
-					Chain:    group.Key.Chain,
-					Address:  group.Key.Address,
-					SeriesID: string(group.Key.SeriesID),
-				},
-				DocumentMode:   documentMode,
-				Representative: group.Representative,
-				Editions:       group.Editions,
-				Resolved:       group.Resolved,
-				ArtworkModel:   string(group.ArtworkModel),
-			},
-		})
-	}
-	return segments
-}
-
-// fromOfflineCacheSegments is toOfflineCacheSegments' inverse, for a reader
-// (handler.go's playlistUrl display request-failure fallback, #455; playlist-
-// refresher's resync, #453) that loaded a sidecar and needs a dp1.CastPlan
-// to call its existing Narrow(deviceMode) on — the exact narrowing logic a
-// live display already uses, with no second catalog round trip.
-func fromOfflineCacheSegments(segments []offlinecache.SeriesSegment) []dp1.CastSegment {
-	out := make([]dp1.CastSegment, 0, len(segments))
-	for _, seg := range segments {
-		if seg.Item != nil {
-			item := *seg.Item
-			out = append(out, dp1.CastSegment{Item: &item})
-			continue
-		}
-		group := seg.Group
-		var documentMode *dp1.SeriesPlaybackMode
-		if group.DocumentMode != nil {
-			mode := dp1.SeriesPlaybackMode(*group.DocumentMode)
-			documentMode = &mode
-		}
-		out = append(out, dp1.CastSegment{
-			Group: &dp1.ResolvedSeriesGroup{
-				Key: dp1.SeriesGroupKey{
-					Chain:    group.Key.Chain,
-					Address:  group.Key.Address,
-					SeriesID: dp1playlist.SeriesID(group.Key.SeriesID),
-				},
-				DocumentMode:   documentMode,
-				Representative: group.Representative,
-				Editions:       group.Editions,
-				Resolved:       group.Resolved,
-				ArtworkModel:   dp1.SeriesArtworkModel(group.ArtworkModel),
-			},
-		})
-	}
-	return out
-}
-
-// loadCachedPlaylistForURL is handler.go's displayPlaylist-by-URL offline
-// fallback: the raw body it returns was already fully resolved (dynamic
-// content materialized) back when downloadPlaylist originally saved it —
-// see Service.CachedPlaylistForURL and DownloadPlaylist's docs — so
-// unmarshaling it here needs no further DP-1 resolution.
+// The returned playlist carries NO signature verdict (the reply and
+// player_status omit signatureStatus: "not verified").
 //
-// The returned playlist carries NO signature verdict (Verification stays
-// nil, so the reply and player_status omit signatureStatus: "not
-// verified"). It cannot honestly carry one: the saved body is
-// handleDownloadPlaylist's json.Marshal of the typed, already-hydrated
-// *dp1.Playlist, not the bytes the publisher signed — a dynamic playlist's
-// items were rewritten by resolution, and even a static one only verifies
-// while the pinned dp1-go happens to model every field it carries. Judging
-// those bytes would report honest documents as tampered on the exact path
-// the offline cache exists for (feral-file/ffos-user#307 review). An
-// earlier version of this comment claimed the copy was "signature-verified
-// once" at download time; nothing ever did. Persisting the download-time
-// verdict alongside the record is the follow-up that would close this.
+// A record saved by an earlier build holds an already-expanded list; it
+// resolves as the ordinary items it now consists of, until downloaded again.
 //
-// Returns an error whenever there is nothing to fall back to (offline
-// caching disabled, url was never downloaded, the downloaded copy has
-// since been cleared, or the saved body is unexpectedly malformed), so the
-// caller can report the original live resolution error instead.
-//
-// If the cached copy carries series-group identity (feral-file/ffos-user
-// #455), the returned playlist's Items are narrowed by the device's
-// current series-playback override — the exact same dp1.CastPlan.Narrow
-// logic a live ProcessPlaylistURLForCast already applies — rather than
-// played back as the unnarrowed full-editions list the download saved.
-// Both of this method's callers (handler.go's playlistUrl display request fallback,
-// and resolveDisplayedPlaylist's PlaylistURL branch below) get this for
-// free. A cache with no sidecar (a plain playlist, or one downloaded
-// before this feature existed) is unaffected: Items stay exactly as
-// saved, byte-for-byte the same as before this change.
-func (h *handler) loadCachedPlaylistForURL(url string) (*dp1.Playlist, error) {
+// Returns an error whenever there is nothing to fall back to, so the caller
+// can report the original live resolution error instead.
+func (h *handler) loadCachedPlaylistForURL(ctx context.Context, url string) (*dp1.Playlist, dp1.CastPlan, error) {
 	if h.offlineCache == nil {
-		return nil, fmt.Errorf("offline cache: disabled, no cached fallback for %s", url)
+		return nil, dp1.CastPlan{}, fmt.Errorf("offline cache: disabled, no cached fallback for %s", url)
 	}
-	raw, segments, err := h.offlineCache.CachedPlaylistForURL(url)
+	raw, err := h.offlineCache.CachedPlaylistForURL(url)
 	if err != nil {
-		return nil, fmt.Errorf("offline cache: no cached playlist for %s: %w", url, err)
+		return nil, dp1.CastPlan{}, fmt.Errorf("offline cache: no cached playlist for %s: %w", url, err)
 	}
 	if err := contentrating.ValidatePlaylistFragment(raw); err != nil {
-		return nil, fmt.Errorf("playlistInvalid: offline cache content rating for %s: %w", url, err)
+		return nil, dp1.CastPlan{}, fmt.Errorf("playlistInvalid: offline cache content rating for %s: %w", url, err)
 	}
 	if err := dp1.CheckPlayable(h.logger, "offline cache", raw); err != nil {
-		return nil, fmt.Errorf("offline cache: cached playlist for %s: %w", url, err)
+		return nil, dp1.CastPlan{}, fmt.Errorf("offline cache: cached playlist for %s: %w", url, err)
 	}
 	var playlist *dp1.Playlist
 	if err := h.json.Unmarshal(raw, &playlist); err != nil {
-		return nil, fmt.Errorf("offline cache: parse cached playlist for %s: %w", url, err)
+		return nil, dp1.CastPlan{}, fmt.Errorf("offline cache: parse cached playlist for %s: %w", url, err)
 	}
-	if len(segments) > 0 {
-		plan := dp1.CastPlan{Segments: fromOfflineCacheSegments(segments)}
-		playlist.Items = plan.Narrow(h.currentSeriesPlaybackMode())
-	}
-	return playlist, nil
+	mode := h.currentSeriesPlaybackMode()
+	plan := h.dp1.ResolveSeriesCastPlan(ctx, *playlist, raw, mode, dp1.CAST_PLAYLIST_ITEMS_LIMIT)
+	playlist.Items = plan.Narrow(mode)
+	return playlist, plan, nil
 }
 
 // findPlaylistItemBySource matches by exact (byte-for-byte) source string

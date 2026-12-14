@@ -34,7 +34,16 @@ type PlaylistRef struct {
 	Bytes     int    `json:"bytes"`
 }
 
+type ProtectionStatus struct {
+	Thermal        bool `json:"thermal"`
+	ServiceFailure bool `json:"serviceFailure"`
+}
+
 type Snapshot struct {
+	// LiveObserved carries the network URLs a live online web artwork fetched,
+	// published once after load settles so controld can cache it offline without
+	// launching a second headless browser (feral-file#3635).
+	LiveObserved      *LiveObserved   `json:"liveObserved,omitempty"`
 	WaitingSource     *WaitingSource  `json:"waitingSource,omitempty"`
 	PresentedOwnsCast *bool           `json:"presentedOwnsCast,omitempty"`
 	Notice            *RuntimeNotice  `json:"notice,omitempty"`
@@ -68,6 +77,8 @@ type Snapshot struct {
 	// differs from document order only while shuffled.
 	Order               []int                `json:"order,omitempty"`
 	Online              bool                 `json:"online"`
+	ConnectivityKnown   bool                 `json:"connectivityKnown"`
+	Protection          *ProtectionStatus    `json:"protection,omitempty"`
 	Settings            Settings             `json:"settings"`
 	Overlay             *Overlay             `json:"overlay"`
 	Media               json.RawMessage      `json:"media"`
@@ -327,6 +338,23 @@ func (s Snapshot) Preconditions() *Preconditions {
 
 // PresentationURL reports device UI state, never an artist URL or credential.
 // The step=qr hint preserves older phones' claim-QR visibility inference.
+type ObservedResource struct {
+	URL        string            `json:"url"`
+	Method     string            `json:"method"`
+	Status     int               `json:"status"`
+	RedirectTo string            `json:"redirectTo,omitempty"`
+	MimeType   string            `json:"mimeType,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+}
+
+type LiveObserved struct {
+	Occurrence string             `json:"occurrence"`
+	Source     string             `json:"source"`
+	Entry      string             `json:"entry,omitempty"`
+	Incomplete bool               `json:"incomplete,omitempty"`
+	Resources  []ObservedResource `json:"resources"`
+}
+
 func (c *Client) PresentationURL(ctx context.Context) (string, error) {
 	s, err := c.Snapshot(ctx)
 	if err != nil {

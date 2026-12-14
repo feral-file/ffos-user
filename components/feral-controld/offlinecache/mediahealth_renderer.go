@@ -201,6 +201,9 @@ const (
 // Render implements mediahealth.Renderer.
 func (r *mediaHealthRenderer) Render(ctx context.Context, wireURL string, settle time.Duration) (*mediahealth.Frame, error) {
 	c := r.c
+	if d, ok := c.downloader.(*downloader); ok && d.usesFeralDisplay() {
+		return r.renderInFreshWorker(ctx, d, wireURL, settle)
+	}
 	endpoint, err := c.downloader.Acquire(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%w: acquire headless chromium: %w", mediahealth.ErrRendererUnavailable, err)
@@ -213,6 +216,37 @@ func (r *mediaHealthRenderer) Render(ctx context.Context, wireURL string, settle
 	}
 	defer func() { _ = browser.Close() }()
 	return r.renderInDisposableContext(ctx, browser, wireURL, settle)
+}
+
+func (r *mediaHealthRenderer) renderInFreshWorker(ctx context.Context, d *downloader, wireURL string, settle time.Duration) (*mediahealth.Frame, error) {
+	c := r.c
+	// CEF's initial page is explicitly off-screen. A page created through
+	// Target.createTarget can load but fail to return a static screenshot.
+	// A fresh profile gives the initial page the same storage isolation as
+	// the disposable CDP context, with no overlap with an offline capture.
+	endpoint, err := d.acquire(ctx, true)
+	if err != nil {
+		return nil, fmt.Errorf("%w: acquire headless feral-display: %w", mediahealth.ErrRendererUnavailable, err)
+	}
+	page, err := DialPageSession(ctx, endpoint, c.cdpClient, c.dialer, c.json, c.io, c.logger)
+	if err != nil {
+		d.release(true)
+		return nil, fmt.Errorf("%w: dial off-screen page: %w", mediahealth.ErrRendererUnavailable, err)
+	}
+	defer func() {
+		done := d.release(true)
+		if done == nil {
+			_ = page.Close()
+			return
+		}
+		// Detaching drops request interception. Keep the session alive
+		// until the worker exits, even when this render was canceled.
+		go func() {
+			<-done
+			_ = page.Close()
+		}()
+	}()
+	return r.renderOnSession(ctx, page, wireURL, settle)
 }
 
 // dialBrowserSession dials the browser target itself (/json/version's

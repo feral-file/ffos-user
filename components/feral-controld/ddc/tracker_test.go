@@ -35,6 +35,7 @@ func (c scriptedCmd) Wait() error                     { return c.err }
 func (c scriptedCmd) Output() ([]byte, error)         { return c.out, c.err }
 func (c scriptedCmd) CombinedOutput() ([]byte, error) { return c.out, c.err }
 func (c scriptedCmd) Pid() int                        { return 0 }
+func (c scriptedCmd) Terminate() error                { return nil }
 
 func (e *scriptedExec) CommandContext(_ context.Context, name string, arg ...string) wrapper.ExecCmd {
 	argv := append([]string{name}, arg...)
@@ -91,7 +92,7 @@ type exitError struct{}
 
 func (e *exitError) Error() string { return "exit status 1" }
 
-const healthyVcpOutput = "VCP 10 C 50 100\nVCP 12 C 30 100\nVCP 62 C 15 100\nVCP 8D SNC x01\nVCP D6 SNC x01\n"
+const healthyVcpOutput = "VCP 10 C 50 100\nVCP 12 C 30 100\nVCP 62 C 15 100\nVCP D6 SNC x01\n"
 
 // replyHealthy answers detect and getvcp like a DDC-capable panel.
 func replyHealthy(argv []string) ([]byte, error) {

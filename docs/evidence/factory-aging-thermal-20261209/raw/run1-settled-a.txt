@@ -1,0 +1,8 @@
+cpu16       420s ok      tctl 81.5 (max 83.5) gpu 67 nvme 44.2 dimm 54.0  rapl 30.0 W  sclk 199  gpubusy 0 vcn 0  cpuMHz 4172 util 97
+           page: report?fps=60.0&cpu=37930   hud: 2560x2560 mem=0 gpu=0 iter=8 cpu=16  60.0 fps  cpu 37930/s
+           throttle words since start:       1 0x0      82 0x2     337 0xe       1 0xf 
+cpuheavy    470s ok      tctl 79.8 (max 79.9) gpu 71 nvme 45.5 dimm 65.0  rapl 30.0 W  sclk 665  gpubusy 81 vcn 0  cpuMHz 3894 util 97
+           page: report?fps=60.0&cpu=35813   hud: 2560x2560 mem=0 gpu=1 iter=2 cpu=16  60.0 fps  cpu 35813/s
+           throttle words since start:       3 0x0      48 0x2     376 0xe      45 0xf 
+gpumem      540s capped  tctl 66.8 (max 78.8) gpu 66 nvme 45.4 dimm 78.8  rapl 19.1 W  sclk 2199  gpubusy 99 vcn 0  cpuMHz 1427 util 1
+           page: report?fps=0.5&cpu=0   hud: 2560x2560 mem=4 gpu=3 iter=8 cpu=0  0.5 fps  cpu 0/s

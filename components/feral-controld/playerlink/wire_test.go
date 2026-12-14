@@ -105,16 +105,39 @@ func launchCPPHost(t *testing.T, directory string) (string, func()) {
 	if err := command.Start(); err != nil {
 		t.Fatal(err)
 	}
-	stop := sync.OnceFunc(func() { _ = command.Process.Kill(); _ = command.Wait() })
+	exited := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = command.Wait()
+		close(exited)
+	}()
+	stop := sync.OnceFunc(func() {
+		_ = command.Process.Kill()
+		<-exited
+	})
 	t.Cleanup(stop)
-	for i := 0; i < 100; i++ {
+
+	// The socket is opened after the host initializes its store. Give a
+	// loaded CI runner time to finish and surface any startup error here.
+	const startupTimeout = 10 * time.Second
+	deadline := time.NewTimer(startupTimeout)
+	defer deadline.Stop()
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for {
 		if conn, err := net.DialTimeout("unix", socket, time.Millisecond*50); err == nil {
 			_ = conn.Close()
-			break
+			return socket, stop
 		}
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-exited:
+			t.Fatalf("native test host exited before listening on %s: %v\n%s", socket, waitErr, output.String())
+		case <-deadline.C:
+			stop()
+			t.Fatalf("native test host did not listen on %s within %s\n%s", socket, startupTimeout, output.String())
+		case <-poll.C:
+		}
 	}
-	return socket, stop
 }
 
 func TestCPPHostRestart(t *testing.T) {
@@ -142,11 +165,13 @@ func TestCPPHostRestart(t *testing.T) {
 	}
 	stop()
 	launchCPPHost(t, directory)
+	restartCtx, cancelRestart := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelRestart()
 	// The first read may discover the closed stream. Reconcile with a fresh read.
 	// The playlist content is checked, so read with documents filled in.
-	after, err := client.SnapshotWithPlaylists(ctx)
+	after, err := client.SnapshotWithPlaylists(restartCtx)
 	if err != nil {
-		after, err = client.SnapshotWithPlaylists(ctx)
+		after, err = client.SnapshotWithPlaylists(restartCtx)
 	}
 	if err != nil || after.Instance == before.Instance || !bytes.Contains(after.Playlist, []byte("https://example.org/restart")) {
 		t.Fatalf("restart lost the playlist or session: %v, %+v", err, after)

@@ -1,0 +1,6 @@
+full        321s ok      tctl 80.5 (max 80.9) gpu 71 nvme 46.9 dimm 80.2  rapl 30.0 W  sclk 1305  gpubusy 99 vcn 23  cpuMHz 3294 util 97
+           page: report?fps=5.7&cpu=14038&lost=0   hud: c=1@1920 m=1x6@768 cpu=16  5.7 fps  cpu 14038/s video 9347f
+           throttle words since start:       5 0x0      27 0x2     292 0xe 
+memory      220s ok      tctl 67.2 (max 80.0) gpu 67 nvme 46.6 dimm 79.8  rapl 19.1 W  sclk 2199  gpubusy 99 vcn 36  cpuMHz 1556 util 3
+           page: report?fps=5.6&cpu=0&lost=0   hud: c=0@2560 m=1x6@1024 cpu=0  5.6 fps  cpu 0/s video 6398f
+           throttle words since start:     214 0x0       8 0x2       1 0x800 

@@ -151,7 +151,7 @@ func TestRefresher_CachedFallback_ClearsSlot(t *testing.T) {
 		Return(createMockPlayerStatus(string(commands.CMD_DISPLAY_PLAYLIST), &playlistURL, nil), nil).
 		AnyTimes()
 	ts.mockDP1.EXPECT().FetchPlaylist(ts.ctx, playlistURL).Return(nil, json.RawMessage(nil), errors.New("offline")).AnyTimes()
-	mockOfflineCache.EXPECT().CachedPlaylistForURL(playlistURL).Return(json.RawMessage(cachedRaw), []offlinecache.SeriesSegment(nil), nil).AnyTimes()
+	mockOfflineCache.EXPECT().CachedPlaylistForURL(playlistURL).Return(json.RawMessage(cachedRaw), nil).AnyTimes()
 	sent := make(chan struct{}, 1)
 	ts.mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(func(string, map[string]any) (any, error) {
 		select {
@@ -348,12 +348,12 @@ func TestRefresher_FutureOnlyCachedFallback_ClearsOnPromote(t *testing.T) {
 		Return(createMockPlayerStatus(string(commands.CMD_DISPLAY_PLAYLIST), &playlistURL, nil), nil).
 		AnyTimes()
 	ts.mockDP1.EXPECT().FetchPlaylist(ts.ctx, playlistURL).Return(nil, json.RawMessage(nil), errors.New("offline")).AnyTimes()
-	mockOfflineCache.EXPECT().CachedPlaylistForURL(playlistURL).DoAndReturn(func(string) (json.RawMessage, []offlinecache.SeriesSegment, error) {
+	mockOfflineCache.EXPECT().CachedPlaylistForURL(playlistURL).DoAndReturn(func(string) (json.RawMessage, error) {
 		select {
 		case loaded <- struct{}{}:
 		default:
 		}
-		return json.RawMessage(cachedRaw), nil, nil
+		return json.RawMessage(cachedRaw), nil
 	}).AnyTimes()
 
 	r.Start()
@@ -456,6 +456,7 @@ func TestRefresher_InlineDynamicUsesRetainedVerifiedSource(t *testing.T) {
 	mockCDP := mocks.NewMockCDP(ctrl)
 	mockStatusPoller := mocks.NewMockStatusPoller(ctrl)
 	mockDP1 := mocks.NewMockDP1(ctrl)
+	stubPassthroughCastPlan(mockDP1)
 	mockClock := mocks.NewMockClock(ctrl)
 	mockCDP.EXPECT().Initialized().Return(true).AnyTimes()
 	mockTicker := mocks.NewMockTicker(ctrl)
@@ -487,8 +488,8 @@ func TestRefresher_InlineDynamicUsesRetainedVerifiedSource(t *testing.T) {
 	// The refresher must hand ProcessDynamicPlaylist the RETAINED document
 	// (verdict intact), not the verdict-less player-status copy; the value
 	// copy carries the verdict through hydration.
-	mockDP1.EXPECT().ProcessDynamicPlaylist(ctx, gomock.Any(), false).
-		DoAndReturn(func(_ context.Context, in dp1.Playlist, _ bool) (*dp1.Playlist, error) {
+	mockDP1.EXPECT().HydrateDynamicPlaylist(ctx, gomock.Any()).
+		DoAndReturn(func(_ context.Context, in dp1.Playlist) (*dp1.Playlist, error) {
 			require.NotNil(t, in.Verification, "refresher must re-resolve the retained verified source")
 			assert.Equal(t, sigverify.StatusValid, in.Verification.Status)
 			out := in

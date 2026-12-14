@@ -18,6 +18,13 @@ const SupportedMajor = 1
 // EmittedDPVersion is the dpVersion controld stamps on documents it derives
 // itself (replay of one recently-played item). It must match the core schema
 // pattern ^\d+\.\d+\.\d+$; "1.0" does not.
+//
+// It stays below 1.2.0 on purpose. A document declaring 1.2.0 or later must
+// carry contract.chainId on every evm onChain or seriesRegistry item (DP-1
+// §6, dp1#69), and the items controld re-emits come from documents and
+// indexer answers that may name no network. The device must not invent one,
+// so it cannot make that claim for them. chainId is valid under any
+// dpVersion, so an item that has one keeps it.
 const EmittedDPVersion = "1.1.0"
 
 var dpVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)

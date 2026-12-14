@@ -20,15 +20,18 @@ const automaticRetryInterval = 5 * time.Minute
 // restored playlists therefore warm the same cache. Only the service's one
 // capture worker calls prepare; Observe performs no network or disk I/O.
 type playbackCache struct {
-	s            *service
-	mu           sync.Mutex
-	sources      []string
-	index        int
-	ready        bool
-	generation   uint64
-	clearBarrier uint64
-	attempts     map[string]automaticAttempt
-	touched      string
+	s                   *service
+	mu                  sync.Mutex
+	sources             []string
+	index               int
+	ready               bool
+	generation          uint64
+	clearBarrier        uint64
+	attempts            map[string]automaticAttempt
+	touched             string
+	pendingLiveSource   string
+	pendingLiveEntry    string
+	pendingLiveObserved []ObservedResource
 }
 
 type automaticAttempt struct {
@@ -128,7 +131,7 @@ func (p *playbackCache) observe(items []dp1playlist.PlaylistItem, index int, rea
 		// Lock order is playback then service, shared with automaticCaptureContext.
 		// A manual Download that joined the job owns its completion instead.
 		p.s.mu.Lock()
-		if p.s.automaticIntent != nil && p.s.automaticIntent.Load() && p.s.automaticCancel != nil && !slices.Contains(sources, p.s.sourceByKey[p.s.automaticKey]) {
+		if p.s.automaticRunningIntent != nil && p.s.automaticRunningIntent.Load() && p.s.automaticCancel != nil && !slices.Contains(sources, p.s.sourceByKey[p.s.automaticRunningKey]) {
 			p.s.automaticCancel()
 		}
 		p.s.mu.Unlock()
@@ -157,7 +160,12 @@ func (p *playbackCache) prepare(ctx context.Context) {
 	p.touched = current
 	generation, barrier := p.generation, p.clearBarrier
 	sources := append(slices.Clone(p.sources[p.index:]), p.sources[:p.index]...)
+	pendingSource, pendingEntry, pendingObs := p.pendingLiveSource, p.pendingLiveEntry, p.pendingLiveObserved
+	p.pendingLiveSource, p.pendingLiveEntry, p.pendingLiveObserved = "", "", nil
 	p.mu.Unlock()
+	if pendingSource != "" && len(pendingObs) > 0 && slices.Contains(sources, pendingSource) {
+		p.s.ObserveLiveSoftware(pendingSource, pendingEntry, pendingObs)
+	}
 	now := p.s.clock.Now()
 	if touch {
 		// An expired automatic entry is not what rendered; the network was.
@@ -240,6 +248,8 @@ func (s *service) automaticCaptureContext(ctx context.Context, j captureJob) (co
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.automaticRunningKey = j.sourceKey
+	s.automaticRunningIntent = j.automatic
 	s.automaticCancel = cancel
 	if j.automatic.Load() && s.automatic != nil && !slices.Contains(s.automatic.sources, j.item.Source) {
 		cancel()

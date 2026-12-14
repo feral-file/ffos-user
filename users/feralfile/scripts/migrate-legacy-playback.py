@@ -1,4 +1,4 @@
-"""Read the frozen 3.0.1 kiosk profile through Chromium's own storage API.
+"""Read the frozen 3.0.1 kiosk profile through the browser's storage APIs.
 
 Candidate promotion runs this as feralfile in a loopback-only network namespace.
 Only the old player's origin storage is needed. Never open a saved tab, load
@@ -86,10 +86,13 @@ def read_profile(source, directory):
         server.timeout = 1
         server.export = None
         process = subprocess.Popen([
-            "chromium", "--headless", "--disable-gpu", "--disable-background-networking",
-            "--no-first-run", "--no-default-browser-check", "--no-proxy-server",
-            f"--user-data-dir={directory}", "http://127.0.0.1:8080/read",
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            "/usr/bin/feral-display", "--cef", "--ffos-headless",
+            "--ozone-platform=headless", "--ffos-persistent-profile",
+            "--disable-gpu", "--disable-background-networking", "--no-proxy-server",
+            f"--user-data-dir={directory}", "--ffos-start-url=http://127.0.0.1:8080/read",
+        # Keep the engine's stderr: a failed read sends the device back to its
+        # old root on every OTA attempt, and that error is the only clue why.
+        ], stdout=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + 45
             while server.export is None and process.poll() is None and time.monotonic() < deadline:

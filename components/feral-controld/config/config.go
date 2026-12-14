@@ -251,8 +251,8 @@ type OfflineCacheConfig struct {
 	// activity before finalizing; <=0 uses the capturer's own default.
 	CaptureWindowMs int `json:"captureWindowMs,omitempty"`
 	// HeadlessBinaryPath/HeadlessUserDataDir/HeadlessDebugPort configure
-	// the separate headless Chromium capture uses (distinct from the
-	// kiosk at CDPConfig.Endpoint).
+	// the browser runtime and DevTools endpoint for offline capture and L1.
+	// The nightly probe runs feral-display with a fresh profile per render.
 	HeadlessBinaryPath          string `json:"headlessBinaryPath,omitempty"`
 	HeadlessUserDataDir         string `json:"headlessUserDataDir,omitempty"`
 	HeadlessDebugPort           int    `json:"headlessDebugPort,omitempty"`

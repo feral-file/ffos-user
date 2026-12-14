@@ -154,6 +154,9 @@ type PlayerDeviceSettings struct {
 	// ff-app reads this the same way it reads Tombstone/DefaultDuration, to
 	// show the series-playback control's current selection.
 	SeriesPlayback *dp1.SeriesPlaybackMode `json:"seriesPlayback,omitempty"`
+	// AutoUpdate is controld-owned (feral-file#3657): default true when the
+	// firmware supports setAutoUpdate, omitted on older firmware.
+	AutoUpdate *bool `json:"autoUpdate,omitempty"`
 }
 
 // OverlayOwner identifies which subsystem's overlay.Painter currently owns
@@ -373,6 +376,7 @@ type poller struct {
 	// current device-level series-playback override. Same single-writer
 	// contract as overlaySource.
 	seriesPlaybackSource func() *dp1.SeriesPlaybackMode
+	autoUpdateSource     func() *bool
 
 	// healthRevision backs PlaylistSummary.HealthRevision: observed once per
 	// round on the poll goroutine, read by the command router through
@@ -523,6 +527,15 @@ func (s *poller) SetSeriesPlaybackSource(fn func() *dp1.SeriesPlaybackMode) {
 	s.seriesPlaybackSource = fn
 }
 
+// SetAutoUpdateSource installs the device-level automatic-updates getter
+// (feral-file#3657). Package-level helper like SetItemHealthSource so Poller's
+// interface and mocks stay unchanged.
+func SetAutoUpdateSource(p Poller, fn func() *bool) {
+	if target, ok := p.(*poller); ok {
+		target.autoUpdateSource = fn
+	}
+}
+
 func (s *poller) SuppressPlayerNotifications(suppress bool) {
 	s.Lock()
 	s.suppressPlayerNotifications = suppress
@@ -613,6 +626,7 @@ func (s *poller) pollPlayerStatus(ctx context.Context) {
 	s.annotateOverlay(playerStatus)
 	s.annotateMediaHealth(playerStatus)
 	s.annotateSeriesPlayback(playerStatus)
+	s.annotateAutoUpdate(playerStatus)
 	// After annotateMediaHealth (it reads the health) and before
 	// lightweightPlayerStatus (the digest covers the real sources).
 	s.annotatePlaylistSummary(playerStatus)
@@ -735,6 +749,23 @@ func (s *poller) annotateSeriesPlayback(playerStatus *PlayerStatus) {
 		playerStatus.DeviceSettings = &PlayerDeviceSettings{}
 	}
 	playerStatus.DeviceSettings.SeriesPlayback = mode
+}
+
+func (s *poller) annotateAutoUpdate(playerStatus *PlayerStatus) {
+	if playerStatus.DeviceSettings != nil {
+		playerStatus.DeviceSettings.AutoUpdate = nil
+	}
+	if s.autoUpdateSource == nil {
+		return
+	}
+	enabled := s.autoUpdateSource()
+	if enabled == nil {
+		return
+	}
+	if playerStatus.DeviceSettings == nil {
+		playerStatus.DeviceSettings = &PlayerDeviceSettings{}
+	}
+	playerStatus.DeviceSettings.AutoUpdate = enabled
 }
 
 func (s *poller) sendNotification(ctx context.Context, notificationType relayer.NotificationType, message interface{}) {

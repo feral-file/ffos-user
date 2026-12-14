@@ -26,10 +26,9 @@ import (
 // zero-config behavior.
 const (
 	DefaultRootDir             = "/home/feralfile/.cache/offline-artworks"
-	DefaultHeadlessBinaryPath  = "/usr/bin/chromium"
+	DefaultHeadlessBinaryPath  = "/usr/bin/feral-display"
 	DefaultHeadlessUserDataDir = "/home/feralfile/.cache/offline-artworks-headless-profile"
-	// DefaultHeadlessDebugPort is distinct from the kiosk's 9222 so the
-	// two Chromium processes (capture vs. player surface) never collide.
+	// Reserve a separate DevTools port for offline capture and L1 rendering.
 	DefaultHeadlessDebugPort    = 9223
 	DefaultHeadlessIdleTeardown = 30 * time.Second
 	DefaultStaticServerAddr     = "127.0.0.1:8082"
@@ -361,10 +360,12 @@ func defaultHeadlessLimits() HeadlessLimits {
 type Runtime struct {
 	// ObservePlayback must be wired before Start. It only retains a bounded
 	// snapshot; the service worker performs all background work.
-	ObservePlayback func([]dp1playlist.PlaylistItem, int, bool)
-	SetCacheChanged func(func())
-	Service         Service
-	KioskReplay     KioskReplay
+	ObservePlayback         func([]dp1playlist.PlaylistItem, int, bool)
+	ObserveLiveSoftware     func(string, string, []ObservedResource) bool
+	SetLiveSoftwareObserver func(LiveSoftwareObserver)
+	SetCacheChanged         func(func())
+	Service                 Service
+	KioskReplay             KioskReplay
 	// Store is the cache's store, for the onchfs materializer (the second
 	// producer of records; see Core).
 	Store Store
@@ -543,14 +544,21 @@ func Bootstrap(
 	svc := NewService(store, classifier, capturer, mediaCapturer, jsonWrapper, opts.CaptureWindowMs, opts.MaxDiskBytes, notifier, admissionOpts, logger)
 	worker := svc.(*service)
 	worker.storage = storage
+	// Production offline caching never spawns a second headless SwiftShader
+	// Chromium; software works use feral-display's live browser (feral-file#3658).
+	worker.disallowHeadless = true
 	var observePlayback func([]dp1playlist.PlaylistItem, int, bool)
+	var observeLiveSoftware func(string, string, []ObservedResource) bool
 	if opts.AutomaticPlayback {
 		worker.automatic = &playbackCache{s: worker}
 		observePlayback = worker.automatic.observe
+		observeLiveSoftware = worker.ObserveLiveSoftware
 	}
 	return Runtime{
-		ObservePlayback: observePlayback, SetCacheChanged: func(fn func()) { worker.onCacheChanged = fn },
-		Service: svc, KioskReplay: core.KioskReplay, ScopeLost: core.ScopeLost, Store: store,
+		ObservePlayback: observePlayback, ObserveLiveSoftware: observeLiveSoftware,
+		SetLiveSoftwareObserver: worker.SetLiveSoftwareObserver,
+		SetCacheChanged:         func(fn func()) { worker.onCacheChanged = fn },
+		Service:                 svc, KioskReplay: core.KioskReplay, ScopeLost: core.ScopeLost, Store: store,
 		StaticServer: core.StaticServer, Notifier: notifier, SysMetricsSink: sysMetricsSink,
 		NewMediaHealthRenderer: func(routing MediaHealthRouting) mediahealth.Renderer {
 			return NewMediaHealthRenderer(capturer, routing)

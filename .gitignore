@@ -1,3 +1,5 @@
 .DS_Store
 ._*
 .omc
+# Python bytecode (py_compile or a local run of a user script)
+__pycache__/

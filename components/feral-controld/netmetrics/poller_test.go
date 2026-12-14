@@ -57,6 +57,7 @@ func (c fakeCmd) Output() ([]byte, error) {
 }
 func (c fakeCmd) CombinedOutput() ([]byte, error) { return c.Output() }
 func (c fakeCmd) Pid() int                        { return 0 }
+func (c fakeCmd) Terminate() error                { return nil }
 
 // wifiListExec builds the fake exec whose wifi-list read returns the given
 // output (or error), verifying the exact argv tickWifiStation issues.

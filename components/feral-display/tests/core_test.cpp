@@ -84,7 +84,28 @@ int main(int argc, char** argv) {
       check(p.overlay().is_null(), "Offline artwork can reach first presentation");
       auto wifi=ff::Json{{"owner","setup"},{"state","softap_qr"},{"fields",{{"ssid","FF1-test"},{"passive",true}}}};
       p.command("overlay.set",wifi);
-      check(p.overlay().is_null(),"Automatic Wi-Fi QR yields to a ready offline frame");
+      check(!p.overlay().is_null(),"Automatic Wi-Fi QR shows for one minute on offline boot (feral-file#3635)");
+      const auto rev_before_clear = p.revision();
+      p.tick(60999, ff::wall_ms());
+      check(!p.overlay().is_null(),"Automatic Wi-Fi QR stays visible before one minute elapses");
+      p.tick(61000, ff::wall_ms());
+      check(p.overlay().is_null(),"Automatic Wi-Fi QR clears after one minute over a ready offline work");
+      check(p.revision() > rev_before_clear, "Clearing the passive Wi-Fi QR advances revision");
+      // SoftAP recheck blink (scanning -> softap_qr passive) must stay cleared.
+      p.command("overlay.set", {{"owner","setup"},{"state","scanning"},{"fields",{{"passive",true}}}});
+      p.command("overlay.set", wifi);
+      check(p.overlay().is_null(),"SoftAP recheck blink does not re-show the cleared Wi-Fi QR");
+      // Reconnecting online resets the episode so a later offline boot shows the QR again.
+      p.command("connectivity.set", {{"online", true}});
+      p.command("connectivity.set", {{"online", false}});
+      auto after_reconnect = p.desired()->id;
+      p.committed(after_reconnect);
+      p.frame_ready(after_reconnect);
+      p.command("overlay.set", wifi);
+      check(!p.overlay().is_null(),"New offline episode gets a fresh one-minute Wi-Fi QR window");
+      p.tick(121000, ff::wall_ms());
+      check(p.overlay().is_null(),"New offline episode clears again after one minute");
+      a = after_reconnect;
       wifi["fields"].erase("passive");
       p.command("overlay.set",wifi);
       check(!p.overlay().is_null(),"Requested Wi-Fi setup retains its QR");
@@ -95,14 +116,32 @@ int main(int argc, char** argv) {
       double seek=-1;p.set_seek_handler([&](const std::string& id,double seconds){check(id==a,"Seek is occurrence scoped");seek=seconds;});
       check(p.command("media.seek",{{"occurrence",a},{"seconds",2.5}})["outcome"]=="accepted"&&seek==2.5,"Seek acceptance is not completion");
       fails([&]{p.command("media.seek",{{"occurrence","old"},{"seconds",0}});},"stale_occurrence");
-      p.tick(2001, ff::wall_ms()); auto b = p.desired()->id;
+      p.tick(122001, ff::wall_ms()); auto b = p.desired()->id;
       check(a != b && p.desired()->index == 1, "Same URL must be a new occurrence");
       check(p.visible()->id == a, "Outgoing remains separately identified");
       check(p.overlay().is_null(), "Reconnect advisory stays hidden during offline handoff");
       p.command("overlay.set", {{"owner","setup"},{"state","hidden"}});
       p.committed(a); check(p.desired()->stage == "loading", "Stale callback ignored");
       p.committed(b); p.presented(b);
-      p.command("playback.mode", {{"loop", "none"}}); p.tick(4000, ff::wall_ms());
+      const auto rev_before_obs = p.revision();
+      p.live_observed(b, "https://example.org/b#edition=1", ff::Json::array({{{"url","https://example.org/b"},{"method","GET"},{"status",200}}}), false, "https://example.org/b");
+      check(p.revision() > rev_before_obs && p.snapshot()["liveObserved"]["occurrence"] == b &&
+            p.snapshot()["liveObserved"]["entry"] == "https://example.org/b" &&
+            p.snapshot()["liveObserved"]["resources"].size() == 1,
+            "Live-observed network resources publish on snapshot for the active occurrence");
+      // Oversized live-observed payloads are capped and marked incomplete so
+      // hello/state frames never approach the 4 MiB watchdog limit.
+      ff::Json huge = ff::Json::array();
+      for (int i = 0; i < 64; ++i) {
+        huge.push_back({{"url","https://example.org/r/" + std::to_string(i)},{"method","GET"},{"status",200},
+                        {"headers",{{"X-Pad", std::string(8000, 'a')}}}});
+      }
+      p.live_observed(b, "https://example.org/b", std::move(huge));
+      check(p.snapshot()["liveObserved"]["incomplete"] == true &&
+            p.snapshot()["liveObserved"]["resources"].empty() &&
+            p.snapshot().dump().size() < 512 * 1024,
+            "Oversized live-observed payload stays bounded and marks incomplete");
+      p.command("playback.mode", {{"loop", "none"}}); p.tick(124000, ff::wall_ms());
       check(p.desired()->id == b, "Repeat off holds final item");
       auto mature = playlist(); for (auto& item : mature["items"]) item["contentRating"] = "mature";
       fails([&] { p.command("playback.replace", {{"playlist", mature}}); }, "content_blocked");
