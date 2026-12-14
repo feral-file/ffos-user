@@ -186,6 +186,21 @@ func (mr *MockOfflineCacheStoreMockRecorder) LoadPlaylist(playlistID interface{}
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadPlaylist", reflect.TypeOf((*MockOfflineCacheStore)(nil).LoadPlaylist), playlistID)
 }
 
+// LoadPlaylistEditions mocks base method.
+func (m *MockOfflineCacheStore) LoadPlaylistEditions(playlistID string) (map[string]json.RawMessage, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadPlaylistEditions", playlistID)
+	ret0, _ := ret[0].(map[string]json.RawMessage)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadPlaylistEditions indicates an expected call of LoadPlaylistEditions.
+func (mr *MockOfflineCacheStoreMockRecorder) LoadPlaylistEditions(playlistID interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadPlaylistEditions", reflect.TypeOf((*MockOfflineCacheStore)(nil).LoadPlaylistEditions), playlistID)
+}
+
 // LoadPlaylistIDForURL mocks base method.
 func (m *MockOfflineCacheStore) LoadPlaylistIDForURL(sourceURL string) (string, error) {
 	m.ctrl.T.Helper()
@@ -199,21 +214,6 @@ func (m *MockOfflineCacheStore) LoadPlaylistIDForURL(sourceURL string) (string, 
 func (mr *MockOfflineCacheStoreMockRecorder) LoadPlaylistIDForURL(sourceURL interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadPlaylistIDForURL", reflect.TypeOf((*MockOfflineCacheStore)(nil).LoadPlaylistIDForURL), sourceURL)
-}
-
-// LoadPlaylistSeriesSegments mocks base method.
-func (m *MockOfflineCacheStore) LoadPlaylistSeriesSegments(playlistID string, playlistRaw json.RawMessage) ([]offlinecache.SeriesSegment, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "LoadPlaylistSeriesSegments", playlistID, playlistRaw)
-	ret0, _ := ret[0].([]offlinecache.SeriesSegment)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// LoadPlaylistSeriesSegments indicates an expected call of LoadPlaylistSeriesSegments.
-func (mr *MockOfflineCacheStoreMockRecorder) LoadPlaylistSeriesSegments(playlistID, playlistRaw interface{}) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadPlaylistSeriesSegments", reflect.TypeOf((*MockOfflineCacheStore)(nil).LoadPlaylistSeriesSegments), playlistID, playlistRaw)
 }
 
 // PrunePlaylistRecords mocks base method.
@@ -244,6 +244,20 @@ func (m *MockOfflineCacheStore) ReadBlob(sha256Hex string) ([]byte, error) {
 func (mr *MockOfflineCacheStoreMockRecorder) ReadBlob(sha256Hex interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReadBlob", reflect.TypeOf((*MockOfflineCacheStore)(nil).ReadBlob), sha256Hex)
+}
+
+// RemoveLegacySeriesSegments mocks base method.
+func (m *MockOfflineCacheStore) RemoveLegacySeriesSegments() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RemoveLegacySeriesSegments")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RemoveLegacySeriesSegments indicates an expected call of RemoveLegacySeriesSegments.
+func (mr *MockOfflineCacheStoreMockRecorder) RemoveLegacySeriesSegments() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveLegacySeriesSegments", reflect.TypeOf((*MockOfflineCacheStore)(nil).RemoveLegacySeriesSegments))
 }
 
 // RootDir mocks base method.
@@ -288,18 +302,18 @@ func (mr *MockOfflineCacheStoreMockRecorder) SavePlaylist(playlistID, raw interf
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SavePlaylist", reflect.TypeOf((*MockOfflineCacheStore)(nil).SavePlaylist), playlistID, raw)
 }
 
-// SavePlaylistSeriesSegments mocks base method.
-func (m *MockOfflineCacheStore) SavePlaylistSeriesSegments(playlistID string, playlistRaw json.RawMessage, segments []offlinecache.SeriesSegment) error {
+// SavePlaylistEditions mocks base method.
+func (m *MockOfflineCacheStore) SavePlaylistEditions(playlistID string, editions map[string]json.RawMessage) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SavePlaylistSeriesSegments", playlistID, playlistRaw, segments)
+	ret := m.ctrl.Call(m, "SavePlaylistEditions", playlistID, editions)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// SavePlaylistSeriesSegments indicates an expected call of SavePlaylistSeriesSegments.
-func (mr *MockOfflineCacheStoreMockRecorder) SavePlaylistSeriesSegments(playlistID, playlistRaw, segments interface{}) *gomock.Call {
+// SavePlaylistEditions indicates an expected call of SavePlaylistEditions.
+func (mr *MockOfflineCacheStoreMockRecorder) SavePlaylistEditions(playlistID, editions interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SavePlaylistSeriesSegments", reflect.TypeOf((*MockOfflineCacheStore)(nil).SavePlaylistSeriesSegments), playlistID, playlistRaw, segments)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SavePlaylistEditions", reflect.TypeOf((*MockOfflineCacheStore)(nil).SavePlaylistEditions), playlistID, editions)
 }
 
 // SavePlaylistURLIndex mocks base method.

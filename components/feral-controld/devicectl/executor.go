@@ -302,6 +302,11 @@ type executor struct {
 	// production, where it resolves to otaGateInstance().EnsureLatestAtStartup.
 	startupOTAGate func(ctx context.Context) (otagate.Result, error)
 
+	// autoUpdateEnabled reports whether the owner allows automatic OS updates
+	// (feral-file#3657). When false, automatic startup updates are skipped with
+	// no server-side override; manual UpdateToLatestVersion still runs.
+	autoUpdateEnabled func() bool
+
 	// bootRecoveryMu serializes EVERY boot player recovery state-machine
 	// transition (design doc §5): state, executed-attempt count, the
 	// backoff-ladder index, the conservative-mode capability-fuse latch, the
@@ -1693,6 +1698,10 @@ func (e *executor) MaybeRunStartupOTAGateOnOnline(ctx context.Context) {
 	if e.startupOTAGateDone.Load() || !e.claimSettled() {
 		return
 	}
+	if e.autoUpdateEnabled != nil && !e.autoUpdateEnabled() {
+		e.logger.Info("Startup OTA gate skipped: automatic updates are disabled by owner")
+		return
+	}
 	// Boot-window entry gate: the hook stays wired for the process lifetime,
 	// so a device that BOOTED offline and only gains WAN hours later would
 	// otherwise run a Required-mode update — and its reboot — mid-exhibition.
@@ -1728,6 +1737,10 @@ func (e *executor) MaybeRunStartupOTAGateOnOnline(ctx context.Context) {
 	// gap (the mid-retry re-check below covers the loop's sleeps; this covers
 	// the entry).
 	if e.startupOTAGateDone.Load() || !e.claimSettled() {
+		return
+	}
+	if e.autoUpdateEnabled != nil && !e.autoUpdateEnabled() {
+		e.logger.Info("Startup OTA gate skipped: automatic updates are disabled by owner")
 		return
 	}
 
@@ -1772,6 +1785,10 @@ func (e *executor) MaybeRunStartupOTAGateOnOnline(ctx context.Context) {
 			e.logger.Info("Startup OTA gate: device no longer settled mid-retry (factory reset); stopping without latching")
 			return
 		}
+		if e.autoUpdateEnabled != nil && !e.autoUpdateEnabled() {
+			e.logger.Info("Startup OTA gate: automatic updates disabled mid-retry; stopping without latching")
+			return
+		}
 		backoff *= 2
 		if backoff > autoClaimRetryMax {
 			backoff = autoClaimRetryMax
@@ -1784,6 +1801,15 @@ func (e *executor) MaybeRunStartupOTAGateOnOnline(ctx context.Context) {
 // boot_recovery.go. This split keeps the boot-lifecycle probe setters here,
 // beside bootLifecycleProbe/otaGateEntryProbe, since both are shared wiring
 // seams (SetStartupOTAGateEntryProbe is not boot-recovery-specific).
+
+// SetAutoUpdateEnabled wires the owner's automatic-updates predicate into
+// exec so automatic startup updates respect it (feral-file#3657). Manual
+// UpdateToLatestVersion calls are unaffected.
+func SetAutoUpdateEnabled(exec Executor, fn func() bool) {
+	if target, ok := exec.(*executor); ok {
+		target.autoUpdateEnabled = fn
+	}
+}
 
 // SetBootLifecycleProbe injects the still-within-boot-window check used to
 // expire a parked recovery at the deferred completion (see bootLifecycleProbe).

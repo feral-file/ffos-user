@@ -39,6 +39,9 @@ func (h *handler) nativeStatusReply(ctx context.Context, state playerlink.Snapsh
 	if mode := h.currentSeriesPlaybackMode(); mode != nil {
 		reply.DeviceSettings.SeriesPlayback = mode
 	}
+	if autoUpdate := h.currentAutoUpdate(); autoUpdate != nil {
+		reply.DeviceSettings.AutoUpdate = autoUpdate
+	}
 	if key := reply.DeviceSettings.ShowingKey; key != nil && !playerresponse.IsCanonicalShowingKey(*key) {
 		reply.DeviceSettings.ShowingKey = nil
 	}

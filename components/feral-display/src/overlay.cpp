@@ -22,11 +22,18 @@ std::string wifi_escape(const std::string& value) {
 void validate_overlay(const Json& p) {
   fields(p,{"owner","state","fields"});
   auto owner=string_field(p,"owner",32),state=string_field(p,"state",64);
-  require(owner=="setup"||owner=="pairing"||owner=="recovery","invalid_params","Invalid overlay owner");
+  require(owner=="setup"||owner=="pairing"||owner=="recovery"||owner=="offline_cache","invalid_params","Invalid overlay owner");
   auto f=p.value("fields",Json::object());
   require(f.is_object()&&p.dump().size()<=16384,"invalid_params","Invalid overlay payload");
   for(auto key:{"title","reason","ssid","password","device_name","version","pairingCode","browserName","url","portal_url"})
     if(f.contains(key)) require(f[key].is_string()&&f[key].get_ref<const std::string&>().size()<=2048&&f[key].get_ref<const std::string&>().find('\0')==std::string::npos,"invalid_params","Invalid overlay text");
+  if(owner=="offline_cache"){
+    require(state=="downloading"||state=="hidden","unsupported","Unsupported offline_cache overlay state");
+    fields(f,{"title","reason","current","total"});
+    for(auto key:{"current","total"})
+      if(f.contains(key)) require(f[key].is_number_integer()&&f[key].get<int64_t>()>=1&&f[key].get<int64_t>()<=100000,"invalid_params","Invalid offline_cache counter");
+    return;
+  }
   if(owner!="setup")return; // Pairing/recovery schemas are migrated separately.
   static const std::set<std::string> states{"softap_qr","joining","join_failed","updating","claim_qr","ready","hidden","scanning","finalizing","factory_reset","connecting","setup_error"};
   require(states.contains(state),"unsupported","Unsupported setup overlay state");
@@ -76,6 +83,16 @@ OverlayPanel overlay_panel(const Json& p) {
       if (browser.front() >= 'a' && browser.front() <= 'z') browser.front() -= 'a' - 'A';
       lines = {{title, markup_text(browser) + " wants to play art on this Art Computer."},
                {subtitle, "Open the Feral File app, go to Settings &gt; Art Computer, and approve the request."}};
+    }
+  } else if (owner == "offline_cache") {
+    if (state == "downloading") {
+      lines = {{title, "Downloading for offline display"}};
+      const int cur = f.value("current", 0), tot = f.value("total", 0);
+      if (cur > 0 && tot > 0)
+        lines.push_back({subtitle, std::to_string(cur) + " of " + std::to_string(tot)});
+      else if (!reason.empty())
+        lines.push_back({subtitle, reason});
+      lines.push_back({note, "Your display will resume when finished."});
     }
   } else if (owner != "setup") {
     lines = {{title, markup_text(f.value("title", state))}, {subtitle, reason}};

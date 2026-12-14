@@ -384,7 +384,7 @@ func (h *handler) recastForMode(ctx context.Context, device *dp1.SeriesPlaybackM
 		return
 	}
 	shell := h.lastSeriesCast.shell
-	plan := h.lastSeriesCast.plan
+	plan := h.lastSeriesCast.plan.Rebound()
 	contentContext := h.lastSeriesCast.contentContext
 	source := h.lastSeriesCast.source
 	seqBefore := h.lastSeriesCast.seq

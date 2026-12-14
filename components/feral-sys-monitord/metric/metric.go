@@ -40,6 +40,24 @@ var (
 	// the registry is scraped, and a fabricated "offline, 0s probe" sample
 	// before the first real probe would pollute the very timeline these
 	// exist to build. A vec exports nothing until first Set.
+	// Part temperatures, read every 4 s (docs/evidence/factory-aging-thermal-20261209 explains why the DIMM
+	// matters most). Zero-label vecs for the same reason as the connectivity
+	// gauges below: a part that has no sensor must be absent from the scrape,
+	// not exported as 0 C. A gauge whose reading is lost is deleted again, so
+	// the fleet store never carries a stale temperature.
+	gpuTemperatureCelsius = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "gpu_temperature_celsius",
+		Help: "Current GPU temperature in Celsius. Absent without a reading.",
+	}, []string{})
+	dimmTemperatureCelsius = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "dimm_temperature_celsius",
+		Help: "Temperature of the hottest memory module in Celsius. Absent without a reading.",
+	}, []string{})
+	nvmeTemperatureCelsius = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "nvme_temperature_celsius",
+		Help: "Composite temperature of the hottest NVMe drive in Celsius. Absent without a reading.",
+	}, []string{})
+
 	netInternetReachable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "net_internet_reachable",
 		Help: "1 when the last applied connectivity probe reached the internet, 0 when it did not. Absent until the first probe completes.",
@@ -52,6 +70,7 @@ var (
 
 func init() {
 	metricsRegistry.MustRegister(CPUTemperatureCelsius, CPUUptimeSeconds,
+		gpuTemperatureCelsius, dimmTemperatureCelsius, nvmeTemperatureCelsius,
 		netInternetReachable, netInternetProbeDurationSeconds)
 }
 
@@ -109,13 +128,21 @@ type DiskMetrics struct {
 }
 
 type SysMetrics struct {
-	CPU       CPUMetrics    `json:"cpu"`
-	GPU       GPUMetrics    `json:"gpu"`
-	Memory    MemoryMetrics `json:"memory"`
-	Screen    ScreenMetrics `json:"screen"`
-	Uptime    float64       `json:"uptime"`
-	Disk      DiskMetrics   `json:"disk"`
-	Timestamp time.Time     `json:"timestamp"`
+	CPU    CPUMetrics    `json:"cpu"`
+	GPU    GPUMetrics    `json:"gpu"`
+	Memory MemoryMetrics `json:"memory"`
+	Screen ScreenMetrics `json:"screen"`
+	Uptime float64       `json:"uptime"`
+	Disk   DiskMetrics   `json:"disk"`
+	// DIMM and NVMe are nil, and left out of the JSON, while there is no
+	// current reading. feral-watchdog holds playback on DIMM, so "absent"
+	// must stay distinguishable from 0 C. Each reading is a fresh value,
+	// never changed in place, because handlers read it without the lock.
+	// They are in the sysmetrics signal only: SysDBusMetrics is a D-Bus
+	// struct whose signature existing GetSysMetrics callers depend on.
+	DIMM      *TempMetrics `json:"dimm,omitempty"`
+	NVMe      *TempMetrics `json:"nvme,omitempty"`
+	Timestamp time.Time    `json:"timestamp"`
 }
 
 type SysDBusMetrics struct {
@@ -275,111 +302,56 @@ func (p *SysResMonitor) monitorCPUFrequency(_ context.Context) error {
 	return nil
 }
 
-func (p *SysResMonitor) monitorCPUTemperature(ctx context.Context) error {
-	if err := p.monitorAMDCPUTemperature(ctx); err != nil {
-		return err
-	}
-	if err := p.monitorAMDGPUTemperature(ctx); err != nil {
-		return err
-	}
-	CPUTemperatureCelsius.Set(p.lastMetrics.CPU.CurrentTemperature)
-	return nil
-}
+// monitorCPUTemperature samples every temperature the kernel exposes,
+// straight from sysfs.
+//
+// The CPU and GPU fields keep their last value when a read fails, as they
+// always have: nothing acts on them. DIMM and NVMe go back to nil instead,
+// because feral-watchdog holds playback on the DIMM reading.
+func (p *SysResMonitor) monitorCPUTemperature(_ context.Context) error {
+	r := readHwmon(hwmonRoot)
 
-func (p *SysResMonitor) monitorAMDCPUTemperature(ctx context.Context) error {
-	cmd := exec.CommandContext(ctx, "sensors", "-u")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	output, err := cmd.Output()
-	if err != nil {
-		p.logger.Error("Failed to get CPU temperature", zap.String("stderr", stderr.String()), zap.Error(err))
-		return err
-	}
-
-	// Parse the output for AMD systems
-	lines := strings.Split(string(output), "\n")
-	var inK10Temp bool
-
-	for _, line := range lines {
-		// Look for k10temp section (AMD CPU temperature sensor)
-		if strings.HasPrefix(line, "k10temp-pci-") {
-			inK10Temp = true
-			continue
-		}
-
-		// End of section
-		if inK10Temp && line == "" {
-			inK10Temp = false
-		}
-
-		// Parse Tctl temperature (AMD CPU temperature)
-		if inK10Temp && strings.Contains(line, "temp1_input:") {
-			fields := strings.Fields(line)
-			if len(fields) < 2 {
-				p.logger.Error("Failed to parse current CPU temperature", zap.String("line", line))
-				continue
-			}
-			current, err := strconv.ParseFloat(fields[1], 64)
-			if err != nil {
-				return err
-			}
-			p.Lock()
-			p.lastMetrics.CPU.CurrentTemperature = current
-			p.Unlock()
-		}
-
-		// AMD typically doesn't expose max temperature via sensors
-		// Set the Tjmax for the FF1 SoC (AMD Ryzen™ 7 7735U)
-		p.Lock()
+	p.Lock()
+	if r.cpu != nil {
+		p.lastMetrics.CPU.CurrentTemperature = *r.cpu
+		// The sensor gives no limit; 95 C is the Tjmax of the FF1's SoC
+		// (AMD Ryzen 7 7735U), which the GPU shares.
 		p.lastMetrics.CPU.MaxTemperature = 95.0
-		p.Unlock()
 	}
+	if r.gpu != nil {
+		p.lastMetrics.GPU.CurrentTemperature = *r.gpu
+		p.lastMetrics.GPU.MaxTemperature = 95.0
+	}
+	p.lastMetrics.DIMM = r.dimm
+	p.lastMetrics.NVMe = r.nvme
+	p.Unlock()
 
+	if r.cpu != nil {
+		CPUTemperatureCelsius.Set(*r.cpu)
+	}
+	setOrDelete(gpuTemperatureCelsius, r.gpu)
+	setOrDelete(dimmTemperatureCelsius, currentOf(r.dimm))
+	setOrDelete(nvmeTemperatureCelsius, currentOf(r.nvme))
+
+	if r.cpu == nil {
+		return fmt.Errorf("no k10temp reading under %s", hwmonRoot)
+	}
 	return nil
 }
 
-func (p *SysResMonitor) monitorAMDGPUTemperature(ctx context.Context) error {
-	cmd := exec.CommandContext(ctx, "sensors", "-u")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	output, err := cmd.Output()
-	if err != nil {
-		return err
+func currentOf(t *TempMetrics) *float64 {
+	if t == nil {
+		return nil
 	}
+	return &t.CurrentTemperature
+}
 
-	lines := strings.Split(string(output), "\n")
-	var inAMDGPU bool
-
-	for _, line := range lines {
-		// Look for amdgpu section
-		if strings.HasPrefix(line, "amdgpu-pci-") {
-			inAMDGPU = true
-			continue
-		}
-
-		// End of section
-		if inAMDGPU && line == "" {
-			inAMDGPU = false
-		}
-
-		// Parse GPU temperature
-		if inAMDGPU && strings.Contains(line, "temp1_input:") {
-			fields := strings.Fields(line)
-			if len(fields) < 2 {
-				continue
-			}
-			temp, err := strconv.ParseFloat(fields[1], 64)
-			if err != nil {
-				continue
-			}
-			p.Lock()
-			p.lastMetrics.GPU.CurrentTemperature = temp
-			p.lastMetrics.GPU.MaxTemperature = 95.0 // Tjmax for the FF1 SoC (AMD Ryzen™ 7 7735U)
-			p.Unlock()
-		}
+func setOrDelete(g *prometheus.GaugeVec, v *float64) {
+	if v == nil {
+		g.Reset()
+		return
 	}
-
-	return nil
+	g.WithLabelValues().Set(*v)
 }
 
 func (p *SysResMonitor) monitorAMDGPUFreq(ctx context.Context) error {

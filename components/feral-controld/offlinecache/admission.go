@@ -32,8 +32,8 @@ import (
 //   - firmware: thermal shutdown at Tjmax 95°C.
 const (
 	// WatchdogCriticalCPUTempC / WatchdogCriticalMemoryPercent mirror
-	// feral-watchdog's own action thresholds (cpu.go's
-	// CPU_CRITICAL_TEMPERATURE, ram.go's RAM_CRITICAL_THRESHOLD). Every
+	// feral-watchdog's own action thresholds (thermal.go's
+	// cpuHoldTemperature, ram.go's RAM_CRITICAL_THRESHOLD). Every
 	// threshold below is expressed as a DERIVED berth beneath them rather
 	// than as an independent magic number, so the gate provably acts
 	// earlier than the layer it is protecting against and the
@@ -58,8 +58,12 @@ const (
 	// also keeps captures out of the thermal envelope a heavy kiosk
 	// artwork needs for itself. Raising the quota/cpuset without
 	// re-examining this berth is the amendment hazard to watch.
-	softwareThermalHeadroomC          = 18.0
-	DefaultSoftwareBlockCPUTempC      = WatchdogCriticalCPUTempC - softwareThermalHeadroomC // 75°C
+	// Calibrated above the measured 77.8–79.2°C steady-state WebGL playback
+	// temperature on FF1 hardware (docs/offline-artwork-capture.md §2.1) while
+	// remaining 8°C below feral-watchdog's 93°C CPU hold and alongside DIMM
+	// thermal protection.
+	softwareThermalHeadroomC          = 8.0
+	DefaultSoftwareBlockCPUTempC      = WatchdogCriticalCPUTempC - softwareThermalHeadroomC // 85°C
 	DefaultSoftwareBlockMemoryPercent = 80.0
 
 	// DefaultMemorySafetyCeilingPercent is the line a software capture's

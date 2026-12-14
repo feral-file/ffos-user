@@ -44,6 +44,7 @@ func (c countingCmd) Output() ([]byte, error) {
 }
 func (c countingCmd) CombinedOutput() ([]byte, error) { return c.Output() }
 func (c countingCmd) Pid() int                        { return 0 }
+func (c countingCmd) Terminate() error                { return nil }
 
 // TestDiagnosticLinkDetailNoRetryAfterTimeout pins the fast-fail retry guard:
 // a first probe that consumed the full timeout means NetworkManager is wedged

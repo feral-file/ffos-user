@@ -52,11 +52,10 @@ func TestCommandHandler_DownloadPlaylistItem_Displayed_URLCastUsesTheExistingPat
 				Index:       intPtr(0),
 				Items:       &[]dp1playlist.PlaylistItem{a, b},
 			}, nil).Times(1)
-			ts.mockDP1.EXPECT().FetchPlaylist(ts.ctx, playlistURL).Return(playlist, json.RawMessage(nil), nil).Times(1)
-			ts.mockDP1.EXPECT().ResolveSeriesCastPlan(ts.ctx, *playlist, json.RawMessage(nil), (*dp1.SeriesPlaybackMode)(nil), 0).DoAndReturn(passthroughCastPlan).Times(1)
+			ts.mockDP1.EXPECT().FetchPlaylist(ts.ctx, playlistURL).Return(playlist, json.RawMessage(marshaled), nil).Times(1)
+			ts.mockDP1.EXPECT().ResolveSeriesDownloadPlan(ts.ctx, *playlist, gomock.Any(), gomock.Any()).DoAndReturn(passthroughDownloadPlan).Times(1)
 			mockOfflineCache.EXPECT().CurrentPlaylistClearGeneration("playlist-1").Return(uint64(4)).Times(1)
 			mockOfflineCache.EXPECT().DownloadItem(ts.ctx, b).Return(nil).Times(1)
-			ts.mockJSON.EXPECT().Marshal(playlist).Return(marshaled, nil).Times(1)
 			mockOfflineCache.EXPECT().IndexPlaylistForOfflineDisplay(json.RawMessage(marshaled), playlistURL, uint64(4), gomock.Any()).Return(nil).Times(1)
 
 			result, err := ts.handler.Process(ts.ctx, commands.Command{
@@ -89,7 +88,7 @@ func TestCommandHandler_DownloadPlaylistItem_Displayed_InlineCastWritesNoRecord(
 	}, nil).Times(1)
 	mockOfflineCache.EXPECT().DownloadItem(ts.ctx, item).Return(nil).Times(1)
 	mockOfflineCache.EXPECT().IndexPlaylistForOfflineDisplay(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
-	mockOfflineCache.EXPECT().DownloadPlaylist(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	mockOfflineCache.EXPECT().DownloadPlaylist(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 	ts.mockDP1.EXPECT().FetchPlaylist(gomock.Any(), gomock.Any()).Times(0)
 
 	result, err := ts.handler.Process(ts.ctx, commands.Command{
@@ -277,11 +276,10 @@ func TestCommandHandler_DownloadPlaylistItem_Displayed_StatusReadFailureIsRetrya
 	assert.Equal(t, true, body["error"].(map[string]any)["retryable"])
 }
 
-// The URL branch must keep a series' group identity (plan §5.3): the
-// delegated request resolves through ResolveSeriesCastPlan and hands the
-// resulting segments to the record write, so a displayed keep of one
-// edition never strips the sidecar #455's offline narrowing reads.
-func TestCommandHandler_DownloadPlaylistItem_Displayed_URLSeriesKeepsItsSegments(t *testing.T) {
+// The URL branch must keep what an offline resolve needs: the published
+// document as the record and the series' edition answer beside it, so a
+// displayed keep of one edition never replaces either with an expanded list.
+func TestCommandHandler_DownloadPlaylistItem_Displayed_URLSeriesKeepsItsEditions(t *testing.T) {
 	ts, mockOfflineCache := setupOfflineCache(t)
 	defer ts.teardown()
 
@@ -296,7 +294,9 @@ func TestCommandHandler_DownloadPlaylistItem_Displayed_URLSeriesKeepsItsSegments
 		Editions:       []dp1playlist.PlaylistItem{e1, e2},
 		Resolved:       true,
 		ArtworkModel:   dp1.SeriesArtworkModelMultiUnique,
+		Answer:         json.RawMessage(`{"total":2}`),
 	}}}}
+	published := json.RawMessage(`{"id":"playlist-s"}`)
 
 	// The screen shows one narrowed edition; the record must still hold both.
 	ts.mockStatusPoller.EXPECT().FetchPlayerStatus(ts.ctx).Return(&status.PlayerStatus{
@@ -305,23 +305,12 @@ func TestCommandHandler_DownloadPlaylistItem_Displayed_URLSeriesKeepsItsSegments
 		Index:       intPtr(0),
 		Items:       &[]dp1playlist.PlaylistItem{e1},
 	}, nil).Times(1)
-	ts.mockDP1.EXPECT().FetchPlaylist(ts.ctx, playlistURL).Return(fetched, json.RawMessage(nil), nil).Times(1)
-	ts.mockDP1.EXPECT().ResolveSeriesCastPlan(ts.ctx, *fetched, json.RawMessage(nil), (*dp1.SeriesPlaybackMode)(nil), 0).Return(plan).Times(1)
+	ts.mockDP1.EXPECT().FetchPlaylist(ts.ctx, playlistURL).Return(fetched, published, nil).Times(1)
+	ts.mockDP1.EXPECT().ResolveSeriesDownloadPlan(ts.ctx, *fetched, published, true).Return(plan, []int{0}).Times(1)
 	mockOfflineCache.EXPECT().CurrentPlaylistClearGeneration("playlist-s").Return(uint64(2)).Times(1)
-	mockOfflineCache.EXPECT().DownloadItem(ts.ctx, e1).Return(nil).Times(1)
-	var saved *dp1.Playlist
-	ts.mockJSON.EXPECT().Marshal(gomock.Any()).DoAndReturn(func(v any) ([]byte, error) {
-		saved, _ = v.(*dp1.Playlist)
-		return []byte(`{"id":"playlist-s"}`), nil
-	}).Times(1)
 	mockOfflineCache.EXPECT().
-		IndexPlaylistForOfflineDisplay(gomock.Any(), playlistURL, uint64(2), gomock.Any()).
-		DoAndReturn(func(_ json.RawMessage, _ string, _ uint64, segments []offlinecache.SeriesSegment) error {
-			require.Len(t, segments, 1)
-			require.NotNil(t, segments[0].Group)
-			assert.Len(t, segments[0].Group.Editions, 2, "the sidecar keeps the full edition set, not the one on screen")
-			return nil
-		}).Times(1)
+		DownloadEdition(ts.ctx, e1, published, playlistURL, map[string]json.RawMessage{"item-series": json.RawMessage(`{"total":2}`)}, gomock.Any()).
+		Return(nil).Times(1)
 
 	result, err := ts.handler.Process(ts.ctx, commands.Command{
 		Type:      commands.CMD_DOWNLOAD_PLAYLIST_ITEM,
@@ -331,11 +320,4 @@ func TestCommandHandler_DownloadPlaylistItem_Displayed_URLSeriesKeepsItsSegments
 	require.NoError(t, err)
 	resp := assertOkResponse(t, result)
 	assert.Equal(t, e1.Source, resp["source"])
-	require.NotNil(t, saved)
-	var savedSources []string
-	for _, item := range saved.Items {
-		savedSources = append(savedSources, item.Source)
-	}
-	assert.Subset(t, savedSources, []string{e1.Source, e2.Source},
-		"the record holds every edition (plus the representative, per CastPlan.Full), so clearPlaylistCache still reaches them all")
 }

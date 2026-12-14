@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 	"go.uber.org/zap"
 
+	"github.com/feral-file/ffos-user/components/feral-controld/contentpath"
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
 	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
 )
@@ -156,6 +159,14 @@ var ErrClearedDuringDownload = errors.New("offline cache: a clear for this item 
 // That caller maps this to the same retryable "busy" the queued path
 // already reports via ErrClearedDuringDownload.
 var ErrPlaylistSaveClearedRace = errors.New("offline cache: a clear for this playlist landed while it was being saved, so nothing was persisted")
+
+// ErrPlaylistEditionsNotSaved reports a save that persisted the playlist body
+// but not its edition cache, so no edition of it may be queued.
+var ErrPlaylistEditionsNotSaved = errors.New("offline cache: playlist editions not saved")
+
+// ErrEditionNotRecorded reports a DownloadEdition that stopped at the record
+// write, so nothing was queued. It wraps the cause.
+var ErrEditionNotRecorded = errors.New("offline cache: edition not recorded, nothing queued")
 
 // ErrItemInlineNotQueued reports that an item needed no download because
 // its bytes are already inline in the playlist body (a data: URI — see
@@ -455,6 +466,14 @@ type Service interface {
 	// if Start was never called or failed, rather than queueing a job
 	// nothing will ever process.
 	DownloadItem(ctx context.Context, item dp1playlist.PlaylistItem) error
+	// DownloadEdition is DownloadItem for a series edition the playlist body
+	// does not list: it records playlistRaw and editions, then queues item.
+	// It is one operation so that a clear landing at any point after barrier
+	// (see ClearBarrier) wins: the item's clear-epoch is taken before the
+	// record exists, never after it. Returns ErrClearedDuringDownload or
+	// ErrPlaylistSaveClearedRace when a clear won, ErrEditionNotRecorded when
+	// the record could not be written, and otherwise what DownloadItem returns.
+	DownloadEdition(ctx context.Context, item dp1playlist.PlaylistItem, playlistRaw json.RawMessage, sourceURL string, editions map[string]json.RawMessage, barrier uint64) error
 	// DownloadPlaylist stores playlistRaw exactly as given by the caller
 	// (no further marshaling/unmarshaling happens here) and queues every
 	// item it contains that does not classify as ClassStreaming (see
@@ -508,15 +527,11 @@ type Service interface {
 	// Callers that need the bound pass it here rather than truncating
 	// playlistRaw.
 	//
-	// segments is the series-group identity the caller's own resolve walk
-	// saw for this exact playlistRaw (feral-file/ffos-user#455, #453) —
-	// commandrouter converts dp1.CastPlan.Segments to this package's own
-	// SeriesSegment at the one boundary that imports both; nil/empty when
-	// playlistRaw carries no series item, or none resolved into a group
-	// worth tracking (see dp1.CastPlan.HasSeriesGroups). Persisted via
-	// Store.SavePlaylistSeriesSegments, best-effort exactly like the
-	// sourceURL index below — see savePlaylistAndURLIndex's doc.
-	DownloadPlaylist(ctx context.Context, playlistRaw json.RawMessage, sourceURL string, maxQueued int, segments []SeriesSegment) (queued, total int, err error)
+	// playlistRaw is the playlist as published, unexpanded; editions is the
+	// catalog's answer per series item id, cached beside it. queue is what to
+	// download, in priority order — maxQueued cuts its tail — and nil means
+	// the playlist's own items.
+	DownloadPlaylist(ctx context.Context, playlistRaw json.RawMessage, sourceURL string, maxQueued int, editions map[string]json.RawMessage, queue []dp1playlist.PlaylistItem) (queued, total int, err error)
 	// ClearItem removes the item with this source URL from the cache: its
 	// record, any blob it was the last referent of, and any
 	// not-yet-started download queued for it. Because cached records are
@@ -550,16 +565,10 @@ type Service interface {
 	// ErrPlaylistNotFound if sourceURL was never downloaded/indexed, or
 	// was but has since been cleared — see Store.LoadPlaylistIDForURL's
 	// doc for why a stale index entry still fails closed correctly here.
-	//
-	// Also returns the playlist's saved series-group segments (feral-file/
-	// ffos-user#455, #453), nil when none were ever saved — a non-series
-	// playlist, a pre-upgrade cache, or a series that never resolved into a
-	// group worth tracking. A caller with non-nil segments can reconstruct
-	// a dp1.CastPlan{Segments: ...} and call its existing
-	// Narrow(deviceMode) to decide what to display, exactly like a live
-	// display already does, instead of using the raw playlist's flat Items
-	// unnarrowed.
-	CachedPlaylistForURL(sourceURL string) (json.RawMessage, []SeriesSegment, error)
+	CachedPlaylistForURL(sourceURL string) (json.RawMessage, error)
+	// CachedSeriesEditions returns the catalog's cached editions answer for
+	// one series item, the offline source dp1's resolver reads.
+	CachedSeriesEditions(playlistID, itemID string) (json.RawMessage, error)
 	// HasReplayableItem reports whether at least one of sources has a
 	// prior successful capture on disk — StateReady or StatePartial (a
 	// partial capture may still render; StateBrokenOnline is excluded
@@ -615,12 +624,8 @@ type Service interface {
 	// than resurrecting the cleared record — see
 	// CurrentPlaylistClearGeneration and playlistRecordMu's docs.
 	//
-	// segments is the same series-group identity DownloadPlaylist accepts,
-	// for the identical reason: handleDownloadPlaylistItem resolves the
-	// whole playlist (possibly expanding a series) but queues only the one
-	// requested item, so without this the playlist's group identity would
-	// never be persisted for a single-item download either.
-	IndexPlaylistForOfflineDisplay(playlistRaw json.RawMessage, sourceURL string, sampledEpoch uint64, segments []SeriesSegment) error
+	// editions is the same edition cache DownloadPlaylist stores.
+	IndexPlaylistForOfflineDisplay(playlistRaw json.RawMessage, sourceURL string, sampledEpoch uint64, editions map[string]json.RawMessage) error
 	// CurrentPlaylistClearGeneration returns an opaque, monotonically
 	// increasing counter for playlistID that advances every time that
 	// playlist is cleared (ClearPlaylist). A caller that will resolve and
@@ -676,6 +681,11 @@ type captureJob struct {
 	//
 	// nil is tolerated (tests that push jobs directly): the barrier is
 	// simply skipped.
+	// observed, when non-empty, supplies the URLs feral-display already saw the
+	// live artwork fetch; captureForClass feeds them directly to CaptureObserved
+	// (plain streamed HTTP GETs, no headless browser).
+	observed       []ObservedResource
+	observedEntry  string
 	queuedNotified chan struct{}
 }
 
@@ -792,25 +802,52 @@ func (q *jobQueue) removeItems(keys map[string]bool) []captureJob {
 		kept = append(kept, j)
 	}
 	q.items = kept
+	if len(removed) > 0 {
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
+	}
 	return removed
+}
+
+const (
+	liveObservedRetryInitial    = 30 * time.Second
+	liveObservedRetryMax        = 15 * time.Minute
+	liveObservedRetryMaxKeys    = 2048
+	liveObservedRefreshInterval = 24 * time.Hour
+)
+
+type liveObservedRetry struct {
+	nextAt time.Time
+	delay  time.Duration
 }
 
 type service struct {
 	storage          *storagePolicy
 	automatic        *playbackCache
+	liveRetry        map[string]liveObservedRetry // guarded by mu
 	onCacheChanged   func()
 	overBudgetLogged bool // worker-owned; reset when the store returns under budget
-	// There is at most one automatically queued/in-flight capture. An explicit
-	// Download racing it upgrades that job to an offline snapshot.
-	automaticKey    string
-	automaticIntent *atomic.Bool
-	automaticCancel context.CancelFunc // guarded by mu; only cancels speculative work
-	store           Store
-	classifier      Classifier
-	capturer        Capturer
-	mediaCapturer   MediaCapturer
-	json            wrapper.JSON
-	logger          *zap.Logger
+	// Automatic captures may queue per-source (e.g. multiple live-observed web
+	// works waiting on admission). Tracking intent by source key lets an explicit
+	// DownloadItem(A) promote A to a manual Keep even if B is also queued.
+	// automaticRunningKey/Intent/Cancel track only the single currently-executing
+	// automatic capture so playlist switches can cancel it.
+	automaticIntents       map[string]*atomic.Bool // guarded by mu
+	automaticRunningKey    string                  // guarded by mu
+	automaticRunningIntent *atomic.Bool            // guarded by mu
+	automaticCancel        context.CancelFunc      // guarded by mu; only cancels speculative work
+	store                  Store
+	classifier             Classifier
+	capturer               Capturer
+	mediaCapturer          MediaCapturer
+	liveObserver           LiveSoftwareObserver
+	disallowHeadless       bool
+	liveBatchDone          int
+	liveBatchActive        bool
+	json                   wrapper.JSON
+	logger                 *zap.Logger
 
 	captureWindowMs int
 	maxDiskBytes    int64 // <=0 means unlimited
@@ -1088,6 +1125,10 @@ func (s *service) Start(ctx context.Context) error {
 			zap.Int("removed_blobs", removed), zap.Int64("freed_bytes", freed))
 	}
 
+	if err := s.store.RemoveLegacySeriesSegments(); err != nil {
+		s.logger.Warn("offline cache: failed to remove legacy series-segments sidecars", zap.Error(err))
+	}
+
 	keys, err := s.store.ListItemKeys()
 	if err != nil {
 		return fmt.Errorf("offline cache: rebuild index: %w", err)
@@ -1137,6 +1178,7 @@ func (s *service) Stop() {
 
 func (s *service) run(ctx context.Context) {
 	defer close(s.doneCh)
+	defer s.finishLiveBatch()
 	// The ticker only matters while the queue holds nothing the admission
 	// gate will currently admit: pressure clearing produces no queue.wake,
 	// so without a periodic re-check those deferred jobs would wait for
@@ -1159,6 +1201,9 @@ func (s *service) run(ctx context.Context) {
 			s.pruneExpiredAutomatic()
 			s.enforceDiskLimit("", "")
 			nextStorageCheck = s.clock.Now().Add(time.Minute)
+		}
+		if s.liveBatchActive && (ctx.Err() != nil || s.pendingLiveSoftwareCount() == 0) {
+			s.finishLiveBatch()
 		}
 		j, ok := s.dequeueAdmitted()
 		// A thermally deferred software job must not starve admissible media.
@@ -1203,6 +1248,9 @@ func (s *service) run(ctx context.Context) {
 			}
 		}
 		s.process(ctx, j)
+		if s.liveBatchActive && (ctx.Err() != nil || s.pendingLiveSoftwareCount() == 0) {
+			s.finishLiveBatch()
+		}
 	}
 }
 
@@ -1296,6 +1344,13 @@ func (s *service) dequeueAdmitted() (captureJob, bool) {
 	}
 
 	if s.admission == nil {
+		if s.liveBatchActive {
+			if idx, _, found := s.queue.firstMatch(isLiveSoftwareJob); found {
+				popped, _ := s.queue.popAt(idx)
+				s.state[popped.sourceKey] = StateDownloading
+				return popped, true
+			}
+		}
 		popped, _ := s.queue.pop()
 		s.state[popped.sourceKey] = StateDownloading
 		return popped, true
@@ -1304,7 +1359,15 @@ func (s *service) dequeueAdmitted() (captureJob, bool) {
 	// One Admit call per distinct class per scan, memoized: the gate's
 	// verdict is a pure function of class within a single critical
 	// section, and a long queue of one class must not turn one dequeue
-	// into N gate evaluations.
+	// into N gate evaluations. When liveObserver handles ClassSoftware on
+	// the real player, no second headless SwiftShader browser is launched,
+	// so ClassSoftware uses the lightweight non-browser admission bucket.
+	admitClass := func(j captureJob) MediaClass {
+		if j.class == ClassSoftware && (s.liveObserver != nil || s.disallowHeadless) {
+			return ClassMedia
+		}
+		return j.class
+	}
 	decisions := make(map[MediaClass]AdmissionDecision, 2)
 	decide := func(c MediaClass) AdmissionDecision {
 		if d, seen := decisions[c]; seen {
@@ -1315,12 +1378,22 @@ func (s *service) dequeueAdmitted() (captureJob, bool) {
 		return d
 	}
 
+	if s.liveBatchActive {
+		if idx, _, found := s.queue.firstMatch(func(j captureJob) bool {
+			return isLiveSoftwareJob(j) && decide(admitClass(j)).Allowed
+		}); found {
+			popped, _ := s.queue.popAt(idx)
+			s.state[popped.sourceKey] = StateDownloading
+			return popped, true
+		}
+	}
+
 	if idx, _, found := s.queue.firstMatch(func(j captureJob) bool {
-		return decide(j.class).Allowed
+		return decide(admitClass(j)).Allowed
 	}); found {
 		popped, _ := s.queue.popAt(idx)
 		s.state[popped.sourceKey] = StateDownloading
-		bucket, name := bucketForClass(popped.class)
+		bucket, name := bucketForClass(admitClass(popped))
 		if s.deferLogged[bucket] {
 			delete(s.deferLogged, bucket)
 			s.logger.Info("offline cache: admitting download after deferral",
@@ -1417,6 +1490,9 @@ func (s *service) reserveForClear(keys map[string]bool) (res clearReservation, b
 		s.downloadEpoch[key] = s.clearSeq
 	}
 	for _, j := range s.queue.removeItems(keys) {
+		if j.automatic != nil && s.automaticIntents[j.sourceKey] == j.automatic {
+			delete(s.automaticIntents, j.sourceKey)
+		}
 		if j.queuedNotified != nil {
 			res.queuedNotified = append(res.queuedNotified, j.queuedNotified)
 		}
@@ -1634,7 +1710,43 @@ func isBrokenOnlineCoverage(reason string) bool {
 	return true
 }
 
+func (s *service) DownloadEdition(ctx context.Context, item dp1playlist.PlaylistItem, playlistRaw json.RawMessage, sourceURL string, editions map[string]json.RawMessage, barrier uint64) error {
+	if !s.started.Load() {
+		return ErrServiceNotStarted
+	}
+	var playlist dp1.Playlist
+	if err := s.json.Unmarshal(playlistRaw, &playlist); err != nil {
+		return fmt.Errorf("%w: parse playlist: %w", ErrEditionNotRecorded, err)
+	}
+	key := PlaylistRecordKey(playlist.ID, sourceURL, playlist.Items)
+	sourceKey := SourceKey(item.Source)
+
+	// Both epochs and the barrier check share one critical section: a clear
+	// is either already visible here, or advances an epoch that the save or
+	// enqueue below compares against.
+	s.mu.RLock()
+	playlistEpoch, itemEpoch := s.playlistClearEpoch[key], s.downloadEpoch[sourceKey]
+	s.mu.RUnlock()
+	if playlistEpoch > barrier || itemEpoch > barrier {
+		return ErrClearedDuringDownload
+	}
+
+	if err := s.IndexPlaylistForOfflineDisplay(playlistRaw, sourceURL, playlistEpoch, editions); err != nil {
+		if errors.Is(err, ErrPlaylistSaveClearedRace) {
+			return err
+		}
+		return fmt.Errorf("%w: %w", ErrEditionNotRecorded, err)
+	}
+	return s.downloadItemSince(ctx, item, itemEpoch)
+}
+
 func (s *service) DownloadItem(ctx context.Context, item dp1playlist.PlaylistItem) error {
+	return s.downloadItemSince(ctx, item, s.currentEpoch(SourceKey(item.Source)))
+}
+
+// downloadItemSince queues item unless its source was cleared after epoch was
+// sampled.
+func (s *service) downloadItemSince(ctx context.Context, item dp1playlist.PlaylistItem, epoch uint64) error {
 	if !s.started.Load() {
 		return ErrServiceNotStarted
 	}
@@ -1645,19 +1757,18 @@ func (s *service) DownloadItem(ctx context.Context, item dp1playlist.PlaylistIte
 	if item.Source == "" {
 		return errors.New("offline cache: item must have a source")
 	}
-	// Bound BEFORE the epoch sample and classify below, so an oversized
+	// Bound BEFORE the classify below, so an oversized
 	// source never reaches sourceByKey, a queued job, or a notification —
 	// see MaxSourceURLBytes for why the bound lives at admission.
 	if err := checkSourceLength(item.Source); err != nil {
 		return err
 	}
 
-	// Sample the clear-epoch BEFORE the (network-bound) classify below,
-	// then hand it to enqueue: a ClearItem/ClearPlaylist for this source
-	// that lands anywhere in the classify window bumps the epoch, so
-	// enqueue aborts instead of resurrecting a record the clear just
-	// deleted and reported success for — see downloadEpoch's doc.
-	epoch := s.currentEpoch(SourceKey(item.Source))
+	// epoch was sampled BEFORE the (network-bound) classify below and is
+	// handed to enqueue: a ClearItem/ClearPlaylist for this source that
+	// lands anywhere since bumps it, so enqueue aborts instead of
+	// resurrecting a record the clear just deleted and reported success
+	// for — see downloadEpoch's doc.
 
 	// Bounded by the same per-item budget the playlist path uses, so a
 	// single dead origin cannot pin this call for the client's whole
@@ -1683,7 +1794,13 @@ func (s *service) DownloadItem(ctx context.Context, item dp1playlist.PlaylistIte
 	// because a bare nil is indistinguishable from "queued" at the
 	// caller, and the caller then promises a progress notification that
 	// nothing will ever send.
+	// The two outcomes below never reach enqueue, which is where a clear
+	// since epoch is otherwise caught.
+	cleared := func() bool { return s.currentEpoch(SourceKey(item.Source)) != epoch }
 	if class == ClassStreaming {
+		if cleared() {
+			return ErrClearedDuringDownload
+		}
 		return ErrUnsupportedMediaClass
 	}
 	// A device-local work (onchfs, web3) is resolved from chain when it is
@@ -1691,6 +1808,9 @@ func (s *service) DownloadItem(ctx context.Context, item dp1playlist.PlaylistIte
 	// fetch, so it is reported the way an inline item is: already handled,
 	// not queued.
 	if IsDeviceHeldClass(class) {
+		if cleared() {
+			return ErrClearedDuringDownload
+		}
 		return ErrItemInlineNotQueued
 	}
 
@@ -1951,7 +2071,7 @@ type queuedItem struct {
 	class MediaClass
 }
 
-func (s *service) DownloadPlaylist(ctx context.Context, playlistRaw json.RawMessage, sourceURL string, maxQueued int, segments []SeriesSegment) (int, int, error) {
+func (s *service) DownloadPlaylist(ctx context.Context, playlistRaw json.RawMessage, sourceURL string, maxQueued int, editions map[string]json.RawMessage, queue []dp1playlist.PlaylistItem) (int, int, error) {
 	if !s.started.Load() {
 		return 0, 0, ErrServiceNotStarted
 	}
@@ -1976,31 +2096,23 @@ func (s *service) DownloadPlaylist(ctx context.Context, playlistRaw json.RawMess
 	// so a SavePlaylist failure (rare, but a real I/O error path) can
 	// never leave already-accepted capture jobs running in the
 	// background for a call this method is about to report as failed.
-	total := len(playlist.Items)
+	considered := queue
+	if considered == nil {
+		considered = playlist.Items
+	}
+	total := len(considered)
 	// maxQueued bounds the items this call WORKS on, and nothing else:
 	// `considered` is what gets classified and enqueued, while playlistRaw
 	// — persisted below as the playlist's membership record — and the
 	// `total` reported back both stay whole. Bounding the record instead is
 	// the defect this parameter exists to prevent; see the interface doc.
-	considered := playlist.Items
 	if maxQueued > 0 && len(considered) > maxQueued {
 		s.logger.Warn("offline cache: bounding the items queued for download to the ceiling; the playlist record stays complete",
 			zap.String("playlist_id", playlist.ID),
 			zap.Int("items", len(considered)),
 			zap.Int("limit", maxQueued))
-		// A plain [:maxQueued] slice drops whatever lands past the cut by
-		// POSITION alone — but a series group's own Representative is
-		// appended after that group's full Editions set (dp1.CastPlan.Full,
-		// when the catalog's editions don't already carry its source), so a
-		// single group whose edition count already reaches maxQueued pushes
-		// its Representative past the cut. That representative is the ONE
-		// item a non-distinct-editions group's Narrow(nil) can ever select
-		// (feralfile-bot F1, 2026-11-13) — dropping it, not some edition no
-		// mode will ever pick, is what leaves nothing playable despite a
-		// fully "successful" download. requiredDownloadSources keeps every
-		// such representative in the queued budget, trimming ordinary
-		// editions first instead.
-		considered = boundQueuedItems(considered, maxQueued, requiredDownloadSources(segments))
+		// The caller ordered the queue by priority, so the tail is what to cut.
+		considered = considered[:maxQueued]
 	}
 	// Pair each queued item with the clear-epoch sampled just before its
 	// classify, so a ClearItem/ClearPlaylist landing during this (per
@@ -2034,8 +2146,31 @@ func (s *service) DownloadPlaylist(ctx context.Context, playlistRaw json.RawMess
 	// nothing has been enqueued yet and the per-item epoch checks in the
 	// enqueue loop below would abort every item anyway, so it is reported
 	// as a clean 0-queued/no-error outcome.
-	saved, err := s.savePlaylistAndURLIndex(key, playlistRaw, sourceURL, plEpoch, segments)
-	if err != nil {
+	saved, err := s.savePlaylistAndURLIndex(key, playlistRaw, sourceURL, plEpoch, editions)
+	var refusedErr error
+	switch {
+	case errors.Is(err, ErrPlaylistEditionsNotSaved):
+		// The body is saved, so what it lists can still be downloaded and
+		// cleared. An edition is a member only through the cache that just
+		// failed, so it is refused.
+		listed := func(item dp1playlist.PlaylistItem) bool {
+			return slices.ContainsFunc(playlist.Items, func(member dp1playlist.PlaylistItem) bool {
+				return member.Source == item.Source || dp1.SameDeviceLocalWork(member.Source, item.Source)
+			})
+		}
+		refused := 0
+		for _, item := range considered {
+			if !listed(item) {
+				refused++
+			}
+		}
+		toQueue = slices.DeleteFunc(toQueue, func(q queuedItem) bool { return !listed(q.item) })
+		if refused > 0 {
+			refusedErr = fmt.Errorf("offline cache: %d series edition(s) not queued: %w", refused, err)
+		} else {
+			s.logger.Warn("offline cache: playlist saved without its edition cache", zap.Error(err))
+		}
+	case err != nil:
 		// Nothing has been enqueued yet at this point — a save failure
 		// here starts no background work at all, matching this error
 		// return exactly.
@@ -2079,7 +2214,7 @@ func (s *service) DownloadPlaylist(ctx context.Context, playlistRaw json.RawMess
 			queued++
 		}
 	}
-	return queued, total, nil
+	return queued, total, refusedErr
 }
 
 // savePlaylistAndURLIndex is the shared save+index step DownloadPlaylist
@@ -2097,89 +2232,38 @@ func (s *service) DownloadPlaylist(ctx context.Context, playlistRaw json.RawMess
 // it a genuine guard rather than a racy check-then-write — see that
 // mutex's doc. saved=true means the record was persisted.
 //
-// segments is this exact resolve's series-group identity (feral-file/
-// ffos-user#455, #453), written right beside the sourceURL index. Any
-// EXISTING sidecar for playlistID is invalidated right after the new body
-// is durably saved, BEFORE any new sidecar for it is written. That
-// invalidation's own failure aborts this whole save AND best-effort
-// removes the whole playlist record (body + sidecar) it just saved — an
-// error return alone would not undo the body write already committed
-// above, and every reader fails closed on the body load before ever
-// reaching the sidecar (see below), so removing the body converts the
-// failure into a clean cache miss rather than leaving a sidecar that
-// still validates against that body on disk. Everything else stays
-// best-effort exactly as before: the playlist/sourceURL index are
-// already safely saved regardless of whether the new sidecar write
-// succeeds, and a failure writing it only degrades the narrowing a later
-// offline fallback/resync can do, never the download itself.
-//
-// The invalidate-before-new-segments order matters: playlistBodyDigest
-// alone cannot tell two different resolves of the IDENTICAL raw bytes
-// apart — a re-download of an unchanged document whose catalog answer
-// (editions, artworkModel, document mode) has since changed, or now
-// resolves to no series at all. Writing the new segments straight over
-// the old ones, the way this used to work, left a stale sidecar from the
-// PRIOR resolve still digest-matching the new body whenever that write or
-// an empty-segments delete then failed, so a later load silently
-// narrowed by segments describing a resolve that no longer happened
-// (feralfile-bot F2, round 3 on this fix, 2026-11-12 — distinct from the
-// EARLIER F2 the BodyDigest field itself was added for: that one was a
-// same-ID write/read race or a body that genuinely changed; this one is
-// the SAME raw bytes resolving differently a second time, which a body-
-// bytes digest alone cannot tell apart no matter how it is checked).
-// Invalidating right after the body save, rather than before it, matters
-// too: SavePlaylist's own writeFileAtomic either fully replaces the body
-// or, on any failure, leaves the file exactly as it was (temp file +
-// rename, never an in-place write) — so invalidating the sidecar BEFORE
-// attempting the body save would destroy a still-correctly-paired sidecar
-// for the OLD, untouched body on nothing more than a transient body-write
-// failure (run-reviewer, round 3 on this fix, 2026-11-12: the first
-// attempt at this ordering did exactly that). Invalidating only once the
-// new body has actually landed means there is at most a brief gap with no
-// sidecar at all, which every caller already reads as "nothing to narrow
-// by" (see Store.SavePlaylistSeriesSegments' doc) — safe regardless of
-// what happens next. Called unconditionally (even when segments is empty)
-// so a playlist ID a publisher reuses for new, non-series content also
-// clears any PRIOR save's sidecar this same way.
-func (s *service) savePlaylistAndURLIndex(playlistID string, playlistRaw json.RawMessage, sourceURL string, sampledEpoch uint64, segments []SeriesSegment) (bool, error) {
+// editions is the edition cache for this body. It is merged over what was
+// cached before, keeping only items the body still lists: a later download
+// that no longer fetches a past day must not forget which sources that day's
+// download cached, or ClearPlaylist could not reach them. The editions are
+// written first. If that fails the body is still saved and the result is
+// saved=true with ErrPlaylistEditionsNotSaved: the body lists no editions, so
+// a caller must not queue them. A failed body save puts the previous editions
+// back, since nothing reclaims an edition file that has no body.
+func (s *service) savePlaylistAndURLIndex(playlistID string, playlistRaw json.RawMessage, sourceURL string, sampledEpoch uint64, editions map[string]json.RawMessage) (bool, error) {
 	s.playlistRecordMu.Lock()
 	defer s.playlistRecordMu.Unlock()
 
 	if s.currentPlaylistEpoch(playlistID) != sampledEpoch {
 		return false, nil
 	}
+	previous, all, listed, editionsErr := s.mergeEditionsLocked(playlistID, playlistRaw, editions)
+	if editionsErr == nil {
+		editionsErr = s.store.SavePlaylistEditions(playlistID, all)
+	}
 	if err := s.store.SavePlaylist(playlistID, playlistRaw); err != nil {
+		if editionsErr == nil {
+			if undo := s.store.SavePlaylistEditions(playlistID, previous); undo != nil {
+				s.logger.Warn("offline cache: failed to restore playlist editions",
+					zap.String("playlist_id", playlistID), zap.Error(undo))
+			}
+		}
 		return false, fmt.Errorf("offline cache: save playlist %s: %w", playlistID, err)
 	}
-	// nil, not segments: this call's only job is to remove whatever
-	// sidecar playlistID currently holds, regardless of what — if
-	// anything — this save is about to write next. The new body is
-	// already durably saved above, so returning an error here does NOT
-	// undo that write — an un-invalidated sidecar would otherwise go on
-	// validating (same digest, since playlistRaw is unchanged by this
-	// failure) against that very body, which is exactly the wrong-group
-	// hazard this whole call exists to prevent. So on failure this also
-	// best-effort removes the WHOLE playlist record (body + sidecar,
-	// whichever of those the one Remove call that just failed still
-	// allows): CachedPlaylistForURL and every other reader always load
-	// the body via LoadPlaylist BEFORE ever reaching
-	// LoadPlaylistSeriesSegments (see that method's doc) and fail closed
-	// on ErrPlaylistNotFound without touching the sidecar at all, so
-	// removing the body alone is enough to make a surviving stale sidecar
-	// permanently unreachable — converting this failure into a clean
-	// cache miss instead of a silent wrong-group hit (run-reviewer, round
-	// 3 on this fix, 2026-11-12: the version before this one left the
-	// stale sidecar fully loadable after reporting this same error).
-	if err := s.store.SavePlaylistSeriesSegments(playlistID, playlistRaw, nil); err != nil {
-		if delErr := s.store.DeletePlaylist(playlistID); delErr != nil {
-			s.logger.Warn("offline cache: failed to remove playlist record after a stale sidecar could not be invalidated",
-				zap.String("playlist_id", playlistID), zap.Error(delErr))
-		}
-		return false, fmt.Errorf("offline cache: invalidate stale playlist series segments %s: %w", playlistID, err)
-	}
-	if len(segments) > 0 {
-		if err := s.store.SavePlaylistSeriesSegments(playlistID, playlistRaw, segments); err != nil {
-			s.logger.Warn("offline cache: failed to save playlist series segments",
+	if editionsErr == nil && len(listed) != len(all) {
+		// Best-effort: a leftover answer only names captures already made.
+		if err := s.store.SavePlaylistEditions(playlistID, listed); err != nil {
+			s.logger.Warn("offline cache: failed to drop unlisted playlist editions",
 				zap.String("playlist_id", playlistID), zap.Error(err))
 		}
 	}
@@ -2204,6 +2288,9 @@ func (s *service) savePlaylistAndURLIndex(playlistID string, playlistRaw json.Ra
 		s.logger.Info("offline cache: pruned old playlist records past the retention bound",
 			zap.Int("pruned", pruned), zap.Int("keep", MaxPlaylistRecords))
 	}
+	if editionsErr != nil {
+		return true, fmt.Errorf("%w for %s: %w", ErrPlaylistEditionsNotSaved, playlistID, editionsErr)
+	}
 	return true, nil
 }
 
@@ -2215,7 +2302,82 @@ func (s *service) savePlaylistAndURLIndex(playlistID string, playlistRaw json.Ra
 // this index write follows, so a ClearPlaylist racing that sequence is
 // honored rather than undone here — see savePlaylistAndURLIndex and
 // playlistRecordMu's docs.
-func (s *service) IndexPlaylistForOfflineDisplay(playlistRaw json.RawMessage, sourceURL string, sampledEpoch uint64, segments []SeriesSegment) error {
+// mergeEditionsLocked overlays fresh on the previously cached answers: all
+// keeps every one of them, listed only those for items playlistRaw still lists.
+// previous is what was cached, nil when there was nothing readable.
+// An unreadable previous file fails a save that brings editions: it may name
+// captures. A save that brings none drops it instead, or one bad file would
+// refuse every later download of the playlist. Caller holds playlistRecordMu.
+func (s *service) mergeEditionsLocked(playlistID string, playlistRaw json.RawMessage, fresh map[string]json.RawMessage) (previous, all, listed map[string]json.RawMessage, err error) {
+	previous, err = s.store.LoadPlaylistEditions(playlistID)
+	switch {
+	case errors.Is(err, ErrPlaylistNotFound):
+		return nil, fresh, fresh, nil
+	case err != nil && len(fresh) == 0:
+		s.logger.Warn("offline cache: replacing an unreadable playlist edition cache",
+			zap.String("playlist_id", playlistID), zap.Error(err))
+		return nil, nil, nil, nil
+	case err != nil:
+		return nil, nil, nil, err
+	}
+	var playlist dp1.Playlist
+	if err := s.json.Unmarshal(playlistRaw, &playlist); err != nil {
+		return nil, nil, nil, err
+	}
+	all = make(map[string]json.RawMessage, len(previous)+len(fresh))
+	listed = make(map[string]json.RawMessage, len(previous)+len(fresh))
+	maps.Copy(all, previous)
+	for _, item := range playlist.Items {
+		if answer, ok := previous[item.ID]; ok {
+			listed[item.ID] = answer
+		}
+	}
+	maps.Copy(all, fresh)
+	maps.Copy(listed, fresh)
+	return previous, all, listed, nil
+}
+
+func (s *service) CachedSeriesEditions(playlistID, itemID string) (json.RawMessage, error) {
+	editions, err := s.store.LoadPlaylistEditions(playlistID)
+	if err != nil {
+		return nil, err
+	}
+	answer, ok := editions[itemID]
+	if !ok {
+		return nil, ErrPlaylistNotFound
+	}
+	return answer, nil
+}
+
+// editionItems decodes the items of the cached edition answers, through the
+// same decode a playlist's own items get so their sources are spelled alike.
+// An item that does not decode names nothing that could have been cached.
+func (s *service) editionItems(editions map[string]json.RawMessage) []dp1playlist.PlaylistItem {
+	ids := make([]string, 0, len(editions))
+	for id := range editions {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	var items []dp1playlist.PlaylistItem
+	for _, id := range ids {
+		var answer struct {
+			Items []json.RawMessage `json:"items"`
+		}
+		if err := s.json.Unmarshal(editions[id], &answer); err != nil {
+			continue
+		}
+		for _, raw := range answer.Items {
+			var one dp1.Playlist
+			if err := s.json.Unmarshal(append(append([]byte(`{"items":[`), raw...), ']', '}'), &one); err != nil {
+				continue
+			}
+			items = append(items, one.Items...)
+		}
+	}
+	return items
+}
+
+func (s *service) IndexPlaylistForOfflineDisplay(playlistRaw json.RawMessage, sourceURL string, sampledEpoch uint64, editions map[string]json.RawMessage) error {
 	if !s.started.Load() {
 		return ErrServiceNotStarted
 	}
@@ -2233,7 +2395,7 @@ func (s *service) IndexPlaylistForOfflineDisplay(playlistRaw json.RawMessage, so
 	// the best-effort by-URL index treat the sentinel as the benign no-op
 	// it is for them.
 	key := PlaylistRecordKey(playlist.ID, sourceURL, playlist.Items)
-	saved, err := s.savePlaylistAndURLIndex(key, playlistRaw, sourceURL, sampledEpoch, segments)
+	saved, err := s.savePlaylistAndURLIndex(key, playlistRaw, sourceURL, sampledEpoch, editions)
 	if err != nil {
 		return err
 	}
@@ -2290,14 +2452,20 @@ func (s *service) enqueue(item dp1playlist.PlaylistItem, epoch uint64, class Med
 }
 
 func (s *service) enqueueCapture(item dp1playlist.PlaylistItem, epoch uint64, class MediaClass, automatic bool) (enqueueOutcome, error) {
+	return s.enqueueCaptureWithObserved(item, epoch, class, automatic, "", nil)
+}
+
+func (s *service) enqueueCaptureWithObserved(item dp1playlist.PlaylistItem, epoch uint64, class MediaClass, automatic bool, observedEntry string, observed []ObservedResource) (enqueueOutcome, error) {
 	if !s.started.Load() {
 		return enqueueClearWon, ErrServiceNotStarted
 	}
 	key := SourceKey(item.Source)
 	s.mu.RLock()
 	st, tracked := s.state[key]
-	if !automatic && s.automaticKey == key && s.automaticIntent != nil && (st == StateQueued || st == StateDownloading) {
-		s.automaticIntent.Store(false)
+	if !automatic && (st == StateQueued || st == StateDownloading) {
+		if intent := s.automaticIntents[key]; intent != nil {
+			intent.Store(false)
+		}
 	}
 	queueFull := s.queue.len() >= s.maxQueueLen
 	cleared := s.downloadEpoch[key] != epoch
@@ -2335,8 +2503,10 @@ func (s *service) enqueueCapture(item dp1playlist.PlaylistItem, epoch uint64, cl
 		return enqueueClearWon, ErrServiceNotStarted
 	}
 	if st, ok := s.state[key]; ok && (st == StateQueued || st == StateDownloading) {
-		if !automatic && s.automaticKey == key && s.automaticIntent != nil {
-			s.automaticIntent.Store(false)
+		if !automatic {
+			if intent := s.automaticIntents[key]; intent != nil {
+				intent.Store(false)
+			}
 		}
 		s.mu.Unlock()
 		return enqueueAlreadyQueued, nil
@@ -2365,9 +2535,12 @@ func (s *service) enqueueCapture(item dp1playlist.PlaylistItem, epoch uint64, cl
 	if automatic {
 		intent = &atomic.Bool{}
 		intent.Store(true)
-		s.automaticKey, s.automaticIntent = key, intent
+		if s.automaticIntents == nil {
+			s.automaticIntents = make(map[string]*atomic.Bool)
+		}
+		s.automaticIntents[key] = intent
 	}
-	s.queue.push(captureJob{sourceKey: key, item: item, class: class, automatic: intent, previousState: previousState, previousSource: previousSource, previouslyTracked: previouslyTracked, queuedNotified: queuedNotified})
+	s.queue.push(captureJob{sourceKey: key, item: item, class: class, automatic: intent, previousState: previousState, previousSource: previousSource, previouslyTracked: previouslyTracked, observed: observed, observedEntry: observedEntry, queuedNotified: queuedNotified})
 	s.mu.Unlock()
 
 	// Notified only AFTER the commit above, never before it. An earlier
@@ -2394,8 +2567,16 @@ func (s *service) enqueueCapture(item dp1playlist.PlaylistItem, epoch uint64, cl
 func (s *service) automaticPending() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	st := s.state[s.automaticKey]
-	return s.automaticIntent != nil && (st == StateQueued || st == StateDownloading)
+	for key, intent := range s.automaticIntents {
+		if intent == nil {
+			continue
+		}
+		st := s.state[key]
+		if st == StateQueued || st == StateDownloading {
+			return true
+		}
+	}
+	return false
 }
 
 // Caller holds s.mu. Failed optimizations preserve a preceding explicit
@@ -2443,9 +2624,16 @@ func (s *service) process(ctx context.Context, j captureJob) {
 		s.mu.Lock()
 		if j.automatic != nil && j.automatic.Load() {
 			s.restoreAutomaticTracking(j)
-			s.automaticIntent = nil
 		} else {
 			s.state[j.sourceKey] = StateFailed
+		}
+		if j.automatic != nil && s.automaticIntents[j.sourceKey] == j.automatic {
+			delete(s.automaticIntents, j.sourceKey)
+		}
+		if j.automatic != nil && s.automaticRunningIntent == j.automatic {
+			s.automaticRunningKey = ""
+			s.automaticRunningIntent = nil
+			s.automaticCancel = nil
 		}
 		s.mu.Unlock()
 		return
@@ -2501,7 +2689,15 @@ func (s *service) process(ctx context.Context, j captureJob) {
 	s.captureMu.Lock()
 	var rec *ItemRecord
 	err := captureCtx.Err()
-	if err == nil {
+	if err == nil && j.automatic != nil && j.automatic.Load() {
+		// Recheck persisted Keep ownership under captureMu so an automatic
+		// observation that raced a completed DownloadItem never downgrades the
+		// explicit Keep to automatic/offlineFallback.
+		if prev, loadErr := s.store.LoadItem(j.sourceKey); loadErr == nil && !prev.Automatic {
+			rec = prev
+		}
+	}
+	if err == nil && rec == nil {
 		rec, err = s.captureForClass(captureCtx, j)
 	}
 	// Close the explicit-download upgrade window atomically with publishing
@@ -2525,6 +2721,7 @@ func (s *service) process(ctx context.Context, j captureJob) {
 	}
 	if err == nil && j.automatic != nil && !j.automatic.Load() && rec.Automatic {
 		rec.Automatic = false
+		rec.OfflineFallback = false
 		for i := range rec.Resources {
 			rec.Resources[i].FreshUntil = time.Time{}
 		}
@@ -2549,13 +2746,25 @@ func (s *service) process(ctx context.Context, j captureJob) {
 		} else {
 			s.state[j.sourceKey] = terminal
 		}
-		s.automaticIntent = nil
-		s.automaticCancel = nil
+		if s.automaticIntents[j.sourceKey] == j.automatic {
+			delete(s.automaticIntents, j.sourceKey)
+		}
+		if s.automaticRunningIntent == j.automatic {
+			s.automaticRunningKey = ""
+			s.automaticRunningIntent = nil
+			s.automaticCancel = nil
+		}
 		s.mu.Unlock()
 	}
 	s.captureMu.Unlock()
 	if automatic {
-		s.automatic.completed(j.item.Source, err)
+		if s.automatic != nil {
+			s.automatic.completed(j.item.Source, err)
+		}
+		if len(j.observed) > 0 {
+			complete := err == nil && rec != nil && rec.Coverage.Complete && allResourcesBrowserPolicyReady(rec.Resources)
+			s.recordLiveObservedOutcome(j.sourceKey, complete)
+		}
 		if err != nil {
 			// Speculative failures never become controller download failures.
 			return
@@ -2615,10 +2824,275 @@ func (s *service) captureForClass(ctx context.Context, j captureJob) (*ItemRecor
 		return nil, fmt.Errorf("offline cache: %s source must never be queued: %s",
 			j.class, truncateSourceForLog(j.item.Source))
 	}
+	if len(j.observed) > 0 {
+		obs, ok := s.capturer.(ObservedCapturer)
+		if !ok {
+			return nil, fmt.Errorf("offline cache: capturer does not support live-observed capture")
+		}
+		return obs.CaptureObserved(ctx, j.item, j.observedEntry, j.observed)
+	}
 	if j.class == ClassSoftware {
+		// Fast path: an explicit Keep for a work already completely captured
+		// from live display promotes in place with zero screen interruption.
+		if (j.automatic == nil || !j.automatic.Load()) && (s.liveObserver != nil || s.disallowHeadless) {
+			if prev, loadErr := s.store.LoadItem(j.sourceKey); loadErr == nil &&
+				prev.Automatic && prev.OfflineFallback && prev.Coverage.Complete && allResourcesBrowserPolicyReady(prev.Resources) {
+				prev.Automatic = false
+				prev.OfflineFallback = false
+				for i := range prev.Resources {
+					prev.Resources[i].FreshUntil = time.Time{}
+				}
+				if saveErr := s.store.SaveItem(prev); saveErr != nil {
+					return nil, saveErr
+				}
+				return prev, nil
+			}
+		}
+		if s.liveObserver != nil {
+			obs, ok := s.capturer.(ObservedCapturer)
+			if !ok {
+				return nil, fmt.Errorf("offline cache: capturer does not support live-observed capture")
+			}
+			s.liveBatchDone++
+			total := s.liveBatchDone + s.pendingLiveSoftwareCount()
+			s.liveBatchActive = true
+			entry, observed, err := s.liveObserver.ObserveSoftwareItem(ctx, j.item, s.liveBatchDone, total)
+			if err != nil {
+				if errors.Is(err, ErrLiveCapturePreempted) {
+					s.finishLiveBatch()
+					s.abortQueuedLiveSoftware(ctx, ErrLiveCapturePreempted)
+				}
+				return nil, err
+			}
+			return obs.CaptureObserved(ctx, j.item, entry, observed)
+		}
+		if s.disallowHeadless {
+			return nil, fmt.Errorf("offline cache: live player observer unavailable for software capture")
+		}
 		return s.capturer.Capture(ctx, j.item, s.captureWindowMs)
 	}
 	return s.mediaCapturer.Capture(ctx, j.item)
+}
+
+func isLiveSoftwareJob(j captureJob) bool {
+	return j.class == ClassSoftware && len(j.observed) == 0 && (j.automatic == nil || !j.automatic.Load())
+}
+
+// SetLiveSoftwareObserver configures the real-player software observer used
+// for explicit Keep captures instead of headless SwiftShader Chromium. Must
+// be called before Start.
+func (s *service) SetLiveSoftwareObserver(obs LiveSoftwareObserver) {
+	s.liveObserver = obs
+}
+
+// SetDisallowHeadless disables the legacy headless-Chromium capture fallback.
+// Production Bootstrap always enables this so offline caching uses only the
+// real feral-display player (feral-file#3658).
+func (s *service) SetDisallowHeadless(disallow bool) {
+	s.disallowHeadless = disallow
+}
+
+func (s *service) pendingLiveSoftwareCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	count := 0
+	s.queue.forEach(func(j captureJob) bool {
+		if isLiveSoftwareJob(j) {
+			count++
+		}
+		return true
+	})
+	return count
+}
+
+func (s *service) abortQueuedLiveSoftware(ctx context.Context, reason error) {
+	s.mu.Lock()
+	var keys map[string]bool
+	s.queue.forEach(func(j captureJob) bool {
+		if isLiveSoftwareJob(j) {
+			if keys == nil {
+				keys = make(map[string]bool)
+			}
+			keys[j.sourceKey] = true
+		}
+		return true
+	})
+	if len(keys) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	removed := s.queue.removeItems(keys)
+	for _, j := range removed {
+		s.state[j.sourceKey] = StateFailed
+	}
+	s.mu.Unlock()
+	cov := Coverage{Reason: reason.Error()}
+	for _, j := range removed {
+		if j.queuedNotified != nil {
+			select {
+			case <-j.queuedNotified:
+			case <-ctx.Done():
+			}
+		}
+		s.notifyObserver(j.item.Source, StateFailed, cov)
+	}
+}
+
+func (s *service) finishLiveBatch() {
+	if !s.liveBatchActive {
+		return
+	}
+	s.liveBatchActive = false
+	s.liveBatchDone = 0
+	if s.liveObserver == nil {
+		return
+	}
+	finishCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.liveObserver.FinishBatch(finishCtx)
+}
+
+func (s *service) recordLiveObservedOutcome(key string, complete bool) {
+	now := s.clock.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if complete {
+		delete(s.liveRetry, key)
+		return
+	}
+	if s.liveRetry == nil {
+		s.liveRetry = make(map[string]liveObservedRetry)
+	}
+	if len(s.liveRetry) >= liveObservedRetryMaxKeys {
+		for k, entry := range s.liveRetry {
+			if !now.Before(entry.nextAt) {
+				delete(s.liveRetry, k)
+			}
+		}
+		if len(s.liveRetry) >= liveObservedRetryMaxKeys {
+			s.liveRetry = make(map[string]liveObservedRetry)
+		}
+	}
+	delay := liveObservedRetryInitial
+	if prev, ok := s.liveRetry[key]; ok && prev.delay > 0 {
+		delay = min(prev.delay*2, liveObservedRetryMax)
+	}
+	s.liveRetry[key] = liveObservedRetry{
+		nextAt: now.Add(delay),
+		delay:  delay,
+	}
+}
+
+func observedMatchesRecord(source string, observed []ObservedResource, rec *ItemRecord) bool {
+	obsKeys := make(map[string]struct{}, len(observed)+1)
+	for _, obs := range observed {
+		if obs.URL == "" || isIgnoredCaptureURL(obs.URL) {
+			continue
+		}
+		method := strings.ToUpper(strings.TrimSpace(obs.Method))
+		if method == "" {
+			method = "GET"
+		}
+		if method != "GET" && method != "HEAD" && method != "OPTIONS" {
+			continue
+		}
+		obsKeys[resourceKey(method, obs.URL)] = struct{}{}
+	}
+	if len(obsKeys) == 0 {
+		return true
+	}
+	sourceNoFrag := stripURLFragment(source)
+	if sourceNoFrag != "" && rec.Entry != "" && sourceNoFrag != rec.Entry {
+		obsKeys[resourceKey("GET", sourceNoFrag)] = struct{}{}
+	}
+	recKeys := make(map[string]struct{}, len(rec.Resources))
+	for _, res := range rec.Resources {
+		recKeys[resourceKey(res.EffectiveMethod(), res.URL)] = struct{}{}
+	}
+	if len(obsKeys) != len(recKeys) {
+		return false
+	}
+	for k := range obsKeys {
+		if _, ok := recKeys[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// ObserveLiveSoftware queues a browser-free automatic offline capture for a
+// live online web artwork whose resources feral-display just observed. Returns
+// false only when the service is not started yet so the watcher retains the
+// occurrence until startup completes. Skips works that already have an explicit
+// Keep, honors the session clear barrier, refreshes automatic fallbacks when
+// the observed resource set changes or ages past bounded revalidation, and
+// retries partial or unusable automatic captures with bounded backoff.
+func (s *service) ObserveLiveSoftware(source, entry string, observed []ObservedResource) bool {
+	if !s.started.Load() {
+		return false
+	}
+	if source == "" || len(observed) == 0 || contentpath.IsDeviceLocalSource(source) {
+		return true
+	}
+	if !strings.HasPrefix(source, "http://") && !strings.HasPrefix(source, "https://") {
+		return true
+	}
+	key := SourceKey(source)
+	// Sample the per-source clear epoch BEFORE checking the barrier or loading
+	// from disk so a clear landing concurrently with the store lookup still
+	// causes enqueueCaptureWithObserved to reject admission (enqueueClearWon).
+	epoch := s.currentEpoch(key)
+	var barrier uint64
+	if s.automatic != nil {
+		s.automatic.mu.Lock()
+		if !s.automatic.ready {
+			// Playlist status has not arrived yet (e.g. controld restarted while
+			// feral-display already held a settled work). Retain the observation
+			// so playbackCache.prepare dispatches it as soon as the active
+			// playlist arrives, instead of letting automaticCaptureContext cancel
+			// it against an empty source list.
+			s.automatic.pendingLiveSource = source
+			s.automatic.pendingLiveEntry = entry
+			s.automatic.pendingLiveObserved = append([]ObservedResource(nil), observed...)
+			s.automatic.mu.Unlock()
+			return true
+		}
+		barrier = s.automatic.clearBarrier
+		s.automatic.mu.Unlock()
+	}
+	if s.ClearedSinceBarrier("", barrier, source) {
+		return true
+	}
+	now := s.clock.Now()
+	if rec, err := s.store.LoadItem(key); err == nil {
+		// Never overwrite an explicit Keep. For automatic fallbacks, skip only
+		// when complete, browser-policy ready, matching the currently observed
+		// dependency set, and within the bounded revalidation window.
+		if !rec.Automatic {
+			s.mu.Lock()
+			delete(s.liveRetry, key)
+			s.mu.Unlock()
+			return true
+		}
+		if rec.Coverage.Complete && rec.freshForPlayback(now) && allResourcesBrowserPolicyReady(rec.Resources) &&
+			observedMatchesRecord(source, observed, rec) && now.Sub(rec.CapturedAt) < liveObservedRefreshInterval {
+			s.mu.Lock()
+			delete(s.liveRetry, key)
+			s.mu.Unlock()
+			return true
+		}
+	}
+	s.mu.Lock()
+	if retry, ok := s.liveRetry[key]; ok && now.Before(retry.nextAt) {
+		s.mu.Unlock()
+		return true
+	}
+	s.mu.Unlock()
+	_, err := s.enqueueCaptureWithObserved(dp1playlist.PlaylistItem{Source: source}, epoch, ClassMedia, true, entry, observed)
+	if err != nil {
+		s.logger.Debug("offline cache: live-observed software capture skipped", zap.String("source", truncateSourceForLog(source)), zap.Error(err))
+	}
+	return true
 }
 
 // enforceDiskLimit evicts oldest-first (via evictDownTo, preferring
@@ -3009,6 +3483,7 @@ func (s *service) ClearPlaylist(playlistID string) error {
 	// blob I/O. The item deletes and GC below deliberately stay outside
 	// it — they are the slow part, and they no longer need it.
 	var raw json.RawMessage
+	var editions map[string]json.RawMessage
 	if err := func() error {
 		s.playlistRecordMu.Lock()
 		defer s.playlistRecordMu.Unlock()
@@ -3038,6 +3513,11 @@ func (s *service) ClearPlaylist(playlistID string) error {
 			return err
 		}
 		raw = loaded
+		cached, err := s.store.LoadPlaylistEditions(playlistID)
+		if err != nil && !errors.Is(err, ErrPlaylistNotFound) {
+			return err
+		}
+		editions = cached
 		return nil
 	}(); err != nil {
 		return fmt.Errorf("offline cache: load playlist %s: %w", playlistID, err)
@@ -3048,6 +3528,10 @@ func (s *service) ClearPlaylist(playlistID string) error {
 	if err := s.json.Unmarshal(raw, &playlist); err != nil {
 		return fmt.Errorf("offline cache: parse playlist %s: %w", playlistID, err)
 	}
+
+	// The record is the published, unexpanded playlist, so a series' editions
+	// are members through the edition cache.
+	playlist.Items = append(playlist.Items, s.editionItems(editions)...)
 
 	// One clear target per distinct SOURCE, not per playlist item: items
 	// sharing a source share one record (see ItemRecord's doc), so
@@ -3203,26 +3687,12 @@ func (s *service) ClearPlaylist(playlistID string) error {
 	return nil
 }
 
-func (s *service) CachedPlaylistForURL(sourceURL string) (json.RawMessage, []SeriesSegment, error) {
+func (s *service) CachedPlaylistForURL(sourceURL string) (json.RawMessage, error) {
 	playlistID, err := s.store.LoadPlaylistIDForURL(sourceURL)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	raw, err := s.store.LoadPlaylist(playlistID)
-	if err != nil {
-		return nil, nil, err
-	}
-	// Absent is the overwhelmingly common case (no series item, a
-	// pre-upgrade cache, or an unresolved series — see
-	// Store.LoadPlaylistSeriesSegments' doc) and must not fail this call:
-	// the caller already has everything it needs from raw alone and simply
-	// falls back to today's unnarrowed flat Items.
-	segments, err := s.store.LoadPlaylistSeriesSegments(playlistID, raw)
-	if err != nil && !errors.Is(err, ErrPlaylistNotFound) {
-		s.logger.Warn("offline cache: failed to load playlist series segments",
-			zap.String("playlist_id", playlistID), zap.Error(err))
-	}
-	return raw, segments, nil
+	return s.store.LoadPlaylist(playlistID)
 }
 
 // maxRescueLookups bounds how many UNIQUE sources HasReplayableItem will
@@ -3522,7 +3992,8 @@ func (s *service) allKnownItemKeys() ([]string, error) {
 func (s *service) itemStatus(key, sourceHint string, withBytes, hideAutomatic bool) (ItemStatus, bool) {
 	s.mu.RLock()
 	trackedState, tracked := s.state[key]
-	speculative := s.automaticKey == key && s.automaticIntent != nil && s.automaticIntent.Load()
+	intent := s.automaticIntents[key]
+	speculative := intent != nil && intent.Load()
 	if speculative {
 		// Polling must obey the same quiet-until-success contract as pushes.
 		// Otherwise a later silent refusal strands a client's progress state.

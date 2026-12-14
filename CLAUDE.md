@@ -641,13 +641,9 @@ commands, and a definition of done that this file does not duplicate.
 
 - `docs/architecture.md` — architecture direction
 - `docs/api-design.md` — API and protocol direction
+- `docs/ff1-control-v1.md` — FF1 control protocol v1 wire contract
 - `docs/controld-inbound-controller-messages.md` — inbound command/notification
   wire contract
-- `docs/offline-artwork-capture.md` — offline cache capture/replay design
-- `docs/media-health.md` — device-side media probes (L0, play outcomes) and
-  the per-device observation store (feral-file/ffos-user#392)
-- `docs/onchfs.md` — onchfs works read from chain and served through the
-  offline cache's replay (ffos-user#427)
 - `RELEASES.md` — release ledger (the full-image declarations the release
   guardrail checks)
 - `scripts/agent-iso-build-guard.sh` — pre-shell hook enforcing the ISO build

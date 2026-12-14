@@ -133,66 +133,22 @@ type Store interface {
 
 	SavePlaylist(playlistID string, raw json.RawMessage) error
 	LoadPlaylist(playlistID string) (json.RawMessage, error)
-	// DeletePlaylist also best-effort removes playlistID's series-segments
-	// sidecar (see SavePlaylistSeriesSegments), unlike the URL index (see
-	// LoadPlaylistIDForURL's doc on why that one is deliberately left
-	// stale): the sidecar is interpreted directly against whatever Items a
-	// LATER save of the same playlistID holds, so a stale sidecar left
-	// behind by a cleared download would silently narrow a future,
-	// unrelated playlist against the wrong group set — not merely point at
-	// a load that already fails closed. This is the single choke point for
-	// that cleanup; both of this method's own callers (ClearPlaylist,
-	// PrunePlaylistRecords) get it for free.
+	// DeletePlaylist also best-effort removes playlistID's edition cache,
+	// the one choke point both ClearPlaylist and PrunePlaylistRecords reach.
 	DeletePlaylist(playlistID string) error
 	ListPlaylistIDs() ([]string, error)
 
-	// SavePlaylistSeriesSegments persists the series-group identity a
-	// download resolved for playlistID (feral-file/ffos-user#455, #453) —
-	// every dp1.CastSegment the resolve walk saw, converted to this
-	// package's own mirror type at the commandrouter boundary (see
-	// SeriesSegment's doc). A later read (an offline-cache fallback or
-	// resync) reconstructs a dp1.CastPlan from this and calls its existing
-	// Narrow(deviceMode) to decide what to display — the exact logic a
-	// live display already uses — without a second catalog round trip.
-	//
-	// playlistRaw is the exact body this sidecar belongs to, saved into the
-	// envelope as a digest (see LoadPlaylistSeriesSegments) rather than
-	// trusted to stay in step with a later SavePlaylist for the same
-	// playlistID by call ordering alone: the two are separate files, and
-	// nothing short of a shared revision marker lets a reader tell a
-	// same-ID sidecar apart from one that belongs to a body that has since
-	// been overwritten (feralfile-bot F2, 2026-11-12).
-	//
-	// An empty or nil segments DELETES any existing sidecar for playlistID
-	// rather than leaving a stale one in place: a playlist with no series
-	// items today must read back exactly like a playlist that never had
-	// one, and a playlist ID a publisher reuses for new, unrelated content
-	// must never inherit a prior save's group set. This is the ONE place
-	// that decides the sidecar's content, so no caller can save a flat
-	// Items list while forgetting to also clear a now-stale sidecar. That
-	// delete is itself best-effort (see deletePlaylistSeriesSegments'
-	// caller, DeletePlaylist) — the digest below is what keeps a delete
-	// that silently failed from being read back as if it had succeeded.
-	SavePlaylistSeriesSegments(playlistID string, playlistRaw json.RawMessage, segments []SeriesSegment) error
-	// LoadPlaylistSeriesSegments returns playlistID's saved series segments,
-	// or ErrPlaylistNotFound when none were ever saved — a non-series
-	// playlist, a playlist downloaded before this feature existed, or one
-	// whose series never resolved into a worth-tracking group (see
-	// dp1.CastPlan.HasSeriesGroups). Callers treat this exactly like "no
-	// group identity to narrow by — use the flat Items as they are," never
-	// as an error worth surfacing.
-	//
-	// playlistRaw must be the SAME bytes the caller just loaded via
-	// LoadPlaylist for this playlistID. The sidecar's own saved digest is
-	// compared against it, and a mismatch is reported as ErrPlaylistNotFound
-	// too — the same "nothing to narrow by" outcome, not a distinct error
-	// callers would have to learn to handle — rather than returning the
-	// stale segments: a sidecar whose digest does not match the body just
-	// read belongs to a different revision of this playlist, whether
-	// because a reader landed between SavePlaylist and this method's own
-	// write (a live race) or because an earlier delete of a now-stale
-	// sidecar silently failed (feralfile-bot F2, 2026-11-12).
-	LoadPlaylistSeriesSegments(playlistID string, playlistRaw json.RawMessage) ([]SeriesSegment, error)
+	// SavePlaylistEditions replaces playlistID's edition cache: the catalog's
+	// raw editions answer per series item id, kept beside the published
+	// playlist body so an offline resolve has both inputs a live one has
+	// (feral-file/ffos-user#558). An empty map removes it.
+	SavePlaylistEditions(playlistID string, editions map[string]json.RawMessage) error
+	// LoadPlaylistEditions returns that cache, or ErrPlaylistNotFound when
+	// there is none.
+	LoadPlaylistEditions(playlistID string) (map[string]json.RawMessage, error)
+	// RemoveLegacySeriesSegments deletes the series-segments sidecars an
+	// earlier build wrote. Nothing reads them any more.
+	RemoveLegacySeriesSegments() error
 
 	// SavePlaylistURLIndex records that a displayPlaylist/downloadPlaylist
 	// command resolved sourceURL to playlistID, so a later
@@ -650,16 +606,9 @@ func (s *fsStore) DeletePlaylist(playlistID string) error {
 	if err := s.os.Remove(path); err != nil && !s.os.IsNotExist(err) {
 		return fmt.Errorf("offline cache: delete playlist %s: %w", playlistID, err)
 	}
-	// Best-effort, and deliberately never surfaced as this call's own
-	// error: the main record above is the one every existing caller
-	// (ClearPlaylist, PrunePlaylistRecords) already treats as success/
-	// failure, and a sidecar delete failing here must not make either of
-	// them report the playlist as still cached when it is not. See
-	// SavePlaylistSeriesSegments' doc for why leaving a stray sidecar
-	// behind — rather than a stale URL index entry — is the one case this
-	// package actively cleans up instead of tolerating.
-	if err := s.deletePlaylistSeriesSegments(playlistID); err != nil {
-		s.logger.Warn("offline cache: failed to delete playlist series-segments sidecar",
+	// Best-effort: the record above is what callers treat as success.
+	if err := s.SavePlaylistEditions(playlistID, nil); err != nil {
+		s.logger.Warn("offline cache: failed to delete playlist edition cache",
 			zap.String("playlist_id", playlistID), zap.Error(err))
 	}
 	return nil
@@ -675,41 +624,49 @@ func (s *fsStore) ListPlaylistIDs() ([]string, error) {
 // can never be mistaken for a playlist ID.
 func (s *fsStore) playlistsByURLDir() string { return filepath.Join(s.playlistsDir(), "by-url") }
 
-// playlistSeriesSegmentsDir is a second such nested subdirectory, for the
-// same invisibility reason as playlistsByURLDir above.
-func (s *fsStore) playlistSeriesSegmentsDir() string {
-	return filepath.Join(s.playlistsDir(), "series-segments")
+// playlistEditionsDir is a second such nested subdirectory, for the same
+// invisibility reason as playlistsByURLDir above.
+func (s *fsStore) playlistEditionsDir() string {
+	return filepath.Join(s.playlistsDir(), "editions")
 }
 
-func (s *fsStore) playlistSeriesSegmentsPath(playlistID string) (string, error) {
+func (s *fsStore) playlistEditionsPath(playlistID string) (string, error) {
 	clean, err := safeID(playlistID)
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(s.playlistSeriesSegmentsDir(), clean+".json"), nil
+	return filepath.Join(s.playlistEditionsDir(), clean+".json"), nil
 }
 
-func (s *fsStore) SavePlaylistSeriesSegments(playlistID string, playlistRaw json.RawMessage, segments []SeriesSegment) error {
-	if len(segments) == 0 {
-		return s.deletePlaylistSeriesSegments(playlistID)
-	}
-	path, err := s.playlistSeriesSegmentsPath(playlistID)
+// playlistEditionsRecord is the on-disk edition cache. The version gate keeps
+// an older binary from misreading a later shape.
+type playlistEditionsRecord struct {
+	Version int                        `json:"editionsVersion"`
+	Items   map[string]json.RawMessage `json:"items"`
+}
+
+const playlistEditionsVersion = 1
+
+func (s *fsStore) SavePlaylistEditions(playlistID string, editions map[string]json.RawMessage) error {
+	path, err := s.playlistEditionsPath(playlistID)
 	if err != nil {
 		return err
 	}
-	data, err := s.json.Marshal(seriesSegmentsEnvelope{
-		Version:    seriesSegmentsVersion,
-		BodyDigest: playlistBodyDigest(playlistRaw),
-		Segments:   segments,
-	})
-	if err != nil {
-		return fmt.Errorf("offline cache: marshal playlist series segments %s: %w", playlistID, err)
+	if len(editions) == 0 {
+		if err := s.os.Remove(path); err != nil && !s.os.IsNotExist(err) {
+			return fmt.Errorf("offline cache: delete playlist editions %s: %w", playlistID, err)
+		}
+		return nil
 	}
-	return s.writeFileAtomic(s.playlistSeriesSegmentsDir(), path, data, recordFilePerm)
+	data, err := s.json.Marshal(playlistEditionsRecord{Version: playlistEditionsVersion, Items: editions})
+	if err != nil {
+		return fmt.Errorf("offline cache: marshal playlist editions %s: %w", playlistID, err)
+	}
+	return s.writeFileAtomic(s.playlistEditionsDir(), path, data, recordFilePerm)
 }
 
-func (s *fsStore) LoadPlaylistSeriesSegments(playlistID string, playlistRaw json.RawMessage) ([]SeriesSegment, error) {
-	path, err := s.playlistSeriesSegmentsPath(playlistID)
+func (s *fsStore) LoadPlaylistEditions(playlistID string) (map[string]json.RawMessage, error) {
+	path, err := s.playlistEditionsPath(playlistID)
 	if err != nil {
 		return nil, err
 	}
@@ -718,48 +675,20 @@ func (s *fsStore) LoadPlaylistSeriesSegments(playlistID string, playlistRaw json
 		return nil, ErrPlaylistNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("offline cache: read playlist series segments %s: %w", playlistID, err)
+		return nil, fmt.Errorf("offline cache: read playlist editions %s: %w", playlistID, err)
 	}
-	var envelope seriesSegmentsEnvelope
-	if err := s.json.Unmarshal(data, &envelope); err != nil {
-		return nil, fmt.Errorf("offline cache: parse playlist series segments %s: %w", playlistID, err)
+	var record playlistEditionsRecord
+	if err := s.json.Unmarshal(data, &record); err != nil {
+		return nil, fmt.Errorf("offline cache: parse playlist editions %s: %w", playlistID, err)
 	}
-	if envelope.Version != seriesSegmentsVersion {
-		return nil, fmt.Errorf("offline cache: unsupported playlist series segments version %d for %s", envelope.Version, playlistID)
+	if record.Version != playlistEditionsVersion {
+		return nil, fmt.Errorf("offline cache: unsupported playlist editions version %d for %s", record.Version, playlistID)
 	}
-	// A digest that does not match the body the caller just loaded means
-	// this sidecar belongs to a different revision of playlistID — a
-	// reader that landed between SavePlaylist and this sidecar's own write,
-	// or a stale sidecar an earlier delete silently failed to remove (see
-	// seriesSegmentsEnvelope's doc). Reported exactly like "no sidecar at
-	// all": every existing caller already treats ErrPlaylistNotFound as
-	// "nothing to narrow by, use flat Items as they are," which is also the
-	// only safe thing to do with segments describing a body that is gone.
-	if envelope.BodyDigest != playlistBodyDigest(playlistRaw) {
-		s.logger.Warn("offline cache: discarding playlist series segments for a stale body revision",
-			zap.String("playlist_id", playlistID))
-		return nil, ErrPlaylistNotFound
-	}
-	return envelope.Segments, nil
+	return record.Items, nil
 }
 
-// playlistBodyDigest is the hex SHA-256 of raw, used to bind the series-
-// segments sidecar to the exact playlist body it was saved alongside — see
-// seriesSegmentsEnvelope's doc.
-func playlistBodyDigest(raw json.RawMessage) string {
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
-}
-
-func (s *fsStore) deletePlaylistSeriesSegments(playlistID string) error {
-	path, err := s.playlistSeriesSegmentsPath(playlistID)
-	if err != nil {
-		return err
-	}
-	if err := s.os.Remove(path); err != nil && !s.os.IsNotExist(err) {
-		return fmt.Errorf("offline cache: delete playlist series segments %s: %w", playlistID, err)
-	}
-	return nil
+func (s *fsStore) RemoveLegacySeriesSegments() error {
+	return s.os.RemoveAll(filepath.Join(s.playlistsDir(), "series-segments"))
 }
 
 func (s *fsStore) playlistURLIndexPath(sourceURL string) string {
@@ -1042,19 +971,13 @@ func (s *fsStore) DiskUsage() (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("offline cache: measure playlist URL index for disk usage: %w", err)
 	}
-	// seriesSegments is playlistSeriesSegmentsDir — SavePlaylistSeriesSegments'
-	// sidecar, a second nested subdirectory of playlistsDir sitting alongside
-	// by-url (feral-file/ffos-user#455, #453). dirSize(playlistsDir()) above
-	// skips subdirectories by design, so without this it carried real bytes
-	// (every series-bearing playlist's full edition set, once per playlist)
-	// that no budget enforcement could see (feralfile-bot F4, 2026-11-12) —
-	// the exact #229 gap this function's own doc describes, reopened by a new
-	// subdirectory that byURL's precedent did not extend to automatically.
-	seriesSegments, err := s.dirSize(s.playlistSeriesSegmentsDir())
+	// dirSize(playlistsDir()) skips subdirectories, so the edition cache is
+	// measured on its own or no budget would see it.
+	editions, err := s.dirSize(s.playlistEditionsDir())
 	if err != nil {
-		return 0, fmt.Errorf("offline cache: measure playlist series segments for disk usage: %w", err)
+		return 0, fmt.Errorf("offline cache: measure playlist editions for disk usage: %w", err)
 	}
-	return total + items + playlists + byURL + seriesSegments, nil
+	return total + items + playlists + byURL + editions, nil
 }
 
 // dirSize sums the regular files directly inside dir, skipping

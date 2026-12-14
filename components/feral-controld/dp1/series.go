@@ -261,8 +261,15 @@ func (d *dp1) expandSeriesEditions(ctx context.Context, playlist Playlist, maxIt
 
 	expanded := make([]dp1playlist.PlaylistItem, 0, len(playlist.Items))
 	attempts := 0
-	for _, item := range playlist.Items {
+	due := d.due(playlist.Items)
+	for i, item := range playlist.Items {
 		switch {
+		// Not on screen now: carried as published, never fetched, and outside
+		// maxItems (selection.go).
+		case !due[i]:
+			expanded = append(expanded, item)
+			continue
+
 		case !isSeriesItem(item):
 			expanded = append(expanded, item)
 
@@ -282,7 +289,7 @@ func (d *dp1) expandSeriesEditions(ctx context.Context, playlist Playlist, maxIt
 		//
 		// Either way a series keeps its representative, which is exactly what
 		// an unreachable catalog leaves behind — no new degraded shape.
-		case attempts >= maxSeriesPerPlaylist || ctx.Err() != nil:
+		case attempts >= maxSeriesPerPlaylist || (ctx.Err() != nil && d.editions == nil):
 			d.logger.Warn("series item kept unexpanded; expansion budget spent",
 				zap.String("playlist_id", playlist.ID),
 				zap.String("item_slug", item.Slug),
@@ -292,7 +299,7 @@ func (d *dp1) expandSeriesEditions(ctx context.Context, playlist Playlist, maxIt
 
 		default:
 			attempts++
-			if editions, _, err := d.seriesEditions(ctx, playlist.ID, item); err == nil && len(editions) > 0 {
+			if editions, _, _, _, err := d.seriesEditions(ctx, playlist.ID, item); err == nil && len(editions) > 0 {
 				d.logger.Info("expanded a series into its editions",
 					zap.String("playlist_id", playlist.ID),
 					zap.String("item_slug", item.Slug),
@@ -501,34 +508,34 @@ func inheritInstanceFields(item dp1playlist.PlaylistItem, editions []dp1playlist
 // dp1-go release has the field). The
 // likeliest real fix is in the player's own default for an expanded run.
 // Pinned by TestDP1_AnEditionsOwnSeriesIDSurvivesExpansion.
-func (d *dp1) seriesEditions(ctx context.Context, playlistID string, item dp1playlist.PlaylistItem) ([]dp1playlist.PlaylistItem, SeriesArtworkModel, error) {
+//
+// The catalog's raw answer is returned too: it is what the offline edition
+// cache stores, and what that cache hands back here when the catalog cannot
+// be asked. fromCache says the answer came from that cache.
+func (d *dp1) seriesEditions(ctx context.Context, playlistID string, item dp1playlist.PlaylistItem) (_ []dp1playlist.PlaylistItem, _ SeriesArtworkModel, _ json.RawMessage, fromCache bool, _ error) {
 	if playlistID == "" || item.ID == "" {
-		return nil, "", fmt.Errorf("series item has no playlist id and item id to resolve editions by")
+		return nil, "", nil, false, fmt.Errorf("series item has no playlist id and item id to resolve editions by")
 	}
 
-	endpoint, err := buildCatalogEditionsURL(catalogBaseURL, playlistID, item.ID, seriesPageLimit)
-	if err != nil {
-		return nil, "", err
-	}
-
-	resp, err := d.httpClient.GetContext(ctx, endpoint)
-	if err != nil {
-		return nil, "", err
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("fetch series editions failed: %s", resp.Status)
-	}
-
-	body, err := d.io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, "", err
-	}
+	body, err := d.fetchSeriesEditions(ctx, playlistID, item.ID)
 	var answer catalogEditions
-	if err := d.json.Unmarshal(body, &answer); err != nil {
-		return nil, "", err
+	if err == nil {
+		err = d.json.Unmarshal(body, &answer)
+	}
+	if err != nil && d.editions != nil {
+		cached, cacheErr := d.editions.CachedSeriesEditions(playlistID, item.ID)
+		if cacheErr == nil {
+			answer = catalogEditions{}
+			if cacheErr = d.json.Unmarshal(cached, &answer); cacheErr == nil {
+				d.logger.Info("series editions read from the offline cache",
+					zap.String("playlist_id", playlistID), zap.String("item_slug", item.Slug),
+					zap.NamedError("catalog_error", err))
+				body, err, fromCache = cached, nil, true
+			}
+		}
+	}
+	if err != nil {
+		return nil, "", nil, false, err
 	}
 
 	// The catalog has already merged each edition with its series item, so
@@ -549,7 +556,28 @@ func (d *dp1) seriesEditions(ctx context.Context, playlistID string, item dp1pla
 			zap.Int("editions", len(editions)),
 			zap.Int("total", answer.Total))
 	}
-	return editions, answer.Series.ArtworkModel, nil
+	return editions, answer.Series.ArtworkModel, body, fromCache, nil
+}
+
+// fetchSeriesEditions is the catalog round trip behind seriesEditions.
+func (d *dp1) fetchSeriesEditions(ctx context.Context, playlistID, itemID string) (json.RawMessage, error) {
+	endpoint, err := buildCatalogEditionsURL(catalogBaseURL, playlistID, itemID, seriesPageLimit)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := d.httpClient.GetContext(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("fetch series editions failed: %s", resp.Status)
+	}
+
+	return d.io.ReadAll(resp.Body)
 }
 
 // conformingEditions decodes the editions that conform to the schema.

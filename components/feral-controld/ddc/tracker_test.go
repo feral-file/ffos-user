@@ -35,6 +35,7 @@ func (c scriptedCmd) Wait() error                     { return c.err }
 func (c scriptedCmd) Output() ([]byte, error)         { return c.out, c.err }
 func (c scriptedCmd) CombinedOutput() ([]byte, error) { return c.out, c.err }
 func (c scriptedCmd) Pid() int                        { return 0 }
+func (c scriptedCmd) Terminate() error                { return nil }
 
 func (e *scriptedExec) CommandContext(_ context.Context, name string, arg ...string) wrapper.ExecCmd {
 	argv := append([]string{name}, arg...)

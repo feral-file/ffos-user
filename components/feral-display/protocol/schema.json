@@ -58,6 +58,7 @@
             "health.set",
             "connectivity.set",
             "overlay.set",
+            "offlineCapture.set",
             "input.dispatch",
             "schedule.set",
             "boot.set"
@@ -799,7 +800,8 @@
                   "enum": [
                     "setup",
                     "pairing",
-                    "recovery"
+                    "recovery",
+                    "offline_cache"
                   ]
                 },
                 "state": {
@@ -898,6 +900,52 @@
                       }
                     }
                   }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "owner": {
+                        "const": "offline_cache"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "state": {
+                        "enum": [
+                          "downloading",
+                          "hidden"
+                        ]
+                      },
+                      "fields": {
+                        "type": "object",
+                        "properties": {
+                          "title": {
+                            "type": "string",
+                            "maxLength": 2048,
+                            "description": "Wire limit is 2048 UTF-8 bytes, additionally enforced by peers."
+                          },
+                          "reason": {
+                            "type": "string",
+                            "maxLength": 2048,
+                            "description": "Wire limit is 2048 UTF-8 bytes, additionally enforced by peers."
+                          },
+                          "current": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 10000
+                          },
+                          "total": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 10000
+                          }
+                        },
+                        "required": [],
+                        "additionalProperties": false
+                      }
+                    }
+                  }
                 }
               ]
             }
@@ -905,6 +953,60 @@
           "required": [
             "params"
           ]
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "offlineCapture.set"
+            },
+            "params": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "stop": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "stop"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "item": {
+                      "$ref": "#/$defs/item"
+                    },
+                    "current": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 10000
+                    },
+                    "total": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 10000
+                    },
+                    "afterOccurrence": {
+                      "type": "string",
+                      "maxLength": 64,
+                      "description": "Wire limit is 64 UTF-8 bytes, additionally enforced by peers.",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "item",
+                    "current",
+                    "total"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "required": []
         },
         {
           "properties": {
@@ -1576,6 +1678,93 @@
           "anyOf": [
             {
               "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "liveObserved": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "occurrence": {
+                  "type": "string",
+                  "maxLength": 64,
+                  "description": "Wire limit is 64 UTF-8 bytes, additionally enforced by peers.",
+                  "minLength": 1
+                },
+                "source": {
+                  "type": "string",
+                  "maxLength": 4096,
+                  "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                },
+                "entry": {
+                  "type": "string",
+                  "maxLength": 4096,
+                  "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                },
+                "incomplete": {
+                  "type": "boolean"
+                },
+                "resources": {
+                  "type": "array",
+                  "maxItems": 512,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "url": {
+                        "type": "string",
+                        "maxLength": 4096,
+                        "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                      },
+                      "method": {
+                        "enum": [
+                          "GET",
+                          "HEAD",
+                          "OPTIONS"
+                        ]
+                      },
+                      "status": {
+                        "type": "integer",
+                        "minimum": 200,
+                        "maximum": 399
+                      },
+                      "redirectTo": {
+                        "type": "string",
+                        "maxLength": 4096,
+                        "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                      },
+                      "mimeType": {
+                        "type": "string",
+                        "maxLength": 4096,
+                        "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                      },
+                      "headers": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string",
+                          "maxLength": 4096,
+                          "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                        }
+                      }
+                    },
+                    "required": [
+                      "url",
+                      "method",
+                      "status"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "occurrence",
+                "source",
+                "resources"
+              ],
+              "additionalProperties": false
             },
             {
               "type": "null"

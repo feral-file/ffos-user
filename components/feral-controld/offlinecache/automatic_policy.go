@@ -29,12 +29,31 @@ func (r Resource) freshAt(now time.Time) bool {
 	return r.FreshUntil.IsZero() || now.Before(r.FreshUntil)
 }
 
+func allResourcesBrowserPolicyReady(resources []Resource) bool {
+	if len(resources) == 0 {
+		return false
+	}
+	for _, res := range resources {
+		if res.BrowserPolicyVersion < deviceLocalBrowserPolicyVersion {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *ItemRecord) freshForPlayback(now time.Time) bool {
 	if !r.Automatic {
 		return true
 	}
 	if len(r.Resources) == 0 {
 		return false
+	}
+	// Live-observed software offline fallbacks stay live when online and replay
+	// from disk when offline regardless of HTTP Cache-Control lifetimes — but
+	// only when the fallback is complete and browser-policy ready, so a partial
+	// or headerless capture remains eligible for repair on later observations.
+	if r.OfflineFallback {
+		return r.Coverage.Complete && allResourcesBrowserPolicyReady(r.Resources)
 	}
 	for _, resource := range r.Resources {
 		if resource.FreshUntil.IsZero() || !resource.freshAt(now) {

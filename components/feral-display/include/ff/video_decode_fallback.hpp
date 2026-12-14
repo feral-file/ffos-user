@@ -10,6 +10,8 @@
 // the work fades to black. Nothing reports the failure to the page, so the
 // work never falls back on its own. Plain <video> playback is unaffected.
 //
+// webgl_video_upload.hpp stages common RGBA uploads before this can happen.
+// Keep recovery for other upload paths and unavailable canvas contexts.
 // Software-decoded frames are plain CPU frames that WebGL uploads through a
 // single-plane RGBA intermediate, which works. Hardware decoding stays the
 // default because embedded 4K H.264 and HEVC need it (HOMELAB-PARITY.md).
