@@ -40,13 +40,19 @@ Json resolve_display(const Json& settings, const Json& defaults, const Json& ite
                   {"margin", settings.value("margin", Json(0))},
                   {"background", settings.value("background", "#000000")},
                   {"autoplay", true}, {"loop", true}, {"userOverrides", true}};
-  const Json empty = Json::object();
-  apply_display_layer(display, defaults.value("display", empty));
-  for (const auto* manifest : {"inlineManifest", "resolvedManifest"}) {
-    apply_display_layer(display, item.value(manifest, empty).value("controls", empty).value("display", empty));
+  if (item.contains("ffWorkV1")) {
+    // The controller already resolved publisher precedence and permissions.
+    display.update(item.at("ffWorkV1").at("display"));
+  } else {
+    // Released peers and saved playlists still carry only authored layers.
+    const Json empty = Json::object();
+    apply_display_layer(display, defaults.value("display", empty));
+    for (const auto* manifest : {"inlineManifest", "resolvedManifest"}) {
+      apply_display_layer(display, item.value(manifest, empty).value("controls", empty).value("display", empty));
+    }
+    apply_display_layer(display, item.value("override", empty).value("display", empty));
+    apply_display_layer(display, item.value("display", empty));
   }
-  apply_display_layer(display, item.value("override", empty).value("display", empty));
-  apply_display_layer(display, item.value("display", empty));
   for (const auto& [field, value] : adjustment.items()) {
     if (allows_display_override(display, field)) display[field] = value;
   }

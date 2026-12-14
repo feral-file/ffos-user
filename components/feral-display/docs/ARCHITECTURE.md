@@ -24,6 +24,12 @@ external compatibility. Host commands are typed playback/presentation actions;
 no arbitrary evaluation or old `handleCDPRequest` envelope crosses the socket.
 The external phone/CLI contract remains controld's adapter responsibility.
 
+[Playback plan v1](../protocol/playback-plan.md) binds controller-resolved
+duration, authored settings, override permissions and card content to the
+source, replay identity and activation of each slot. The host validates the
+command and applies local settings and permitted adjustments. Legacy peers
+and saved documents without a plan retain the original resolution path.
+
 The C++ host owns selected and presented occurrences, playlist progression,
 timers, shuffle/loop/EOS, playback persistence, input state, renderer lifetime,
 native labels/errors/loading UI, composition and command outcomes. Its SQLite

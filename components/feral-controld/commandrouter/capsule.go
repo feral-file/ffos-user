@@ -16,8 +16,9 @@ import (
 
 type capsuleCastKey struct{}
 
-func isCapsuleCast(ctx context.Context) bool {
-	return ctx.Value(capsuleCastKey{}) == true
+func capsuleOriginal(ctx context.Context) json.RawMessage {
+	raw, _ := ctx.Value(capsuleCastKey{}).(json.RawMessage)
+	return raw
 }
 
 func (h *handler) handleDisplayCapsule(ctx context.Context, args map[string]any) (interface{}, error) {
@@ -26,7 +27,7 @@ func (h *handler) handleDisplayCapsule(ctx context.Context, args map[string]any)
 		return nil, ErrPermissionDenied
 	}
 	importer, ok := h.offlineCache.(interface {
-		ImportCapsule(context.Context, []byte, json.RawMessage, string) (json.RawMessage, error)
+		ImportCapsule(context.Context, []byte, json.RawMessage, string) (*offlinecache.ImportedCapsule, error)
 	})
 	if !ok {
 		return nil, errors.New("capsule import requires the offline cache")
@@ -45,23 +46,23 @@ func (h *handler) handleDisplayCapsule(ctx context.Context, args map[string]any)
 	if err != nil {
 		return nil, errors.New("invalid capsule signature document")
 	}
-	raw, err := importer.ImportCapsule(ctx, archive, signature, signer)
+	imported, err := importer.ImportCapsule(ctx, archive, signature, signer)
 	if err != nil {
 		return nil, fmt.Errorf("import capsule: %w", err)
 	}
+	raw := imported.Playback
 	var playlist map[string]any
 	if err := json.Unmarshal(raw, &playlist); err != nil {
 		return nil, err
 	}
-	// Use the normal policy, scheduler and native player dispatch. Capsule
-	// signature verification covered these bytes, and an origin probe cannot
-	// tell us whether the installed capture can replay.
-	rawArguments, err := json.Marshal(map[string]json.RawMessage{"dp1_call": raw})
+	// Use the normal policy, scheduler and native player dispatch. Keep the signed
+	// bytes for identity. An origin probe cannot test local replay.
+	rawArguments, err := spliceRawDocument(json.RawMessage(`{}`), raw)
 	if err != nil {
 		return nil, err
 	}
 	digest := sha256.Sum256(archive)
-	return h.Process(context.WithValue(ctx, capsuleCastKey{}, true), commands.Command{
+	return h.Process(context.WithValue(ctx, capsuleCastKey{}, imported.Original), commands.Command{
 		Type:             commands.CMD_DISPLAY_PLAYLIST,
 		Arguments:        map[string]any{"dp1_call": playlist},
 		RawArguments:     rawArguments,

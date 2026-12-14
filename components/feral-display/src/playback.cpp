@@ -100,7 +100,16 @@ void validate_plan(const Json& plan, const Json& playlist) {
  if(plan.contains("started"))boolean(plan,"started");
  if(plan.contains("activeAt"))require(plan["activeAt"].is_null()||plan["activeAt"].is_number_integer(),"invalid_params","Invalid active cohort");
 }
-// The latest activation time at or before `wall`, or null before the first.
+// The state slots that hold a playlist document. One list, so interning,
+// sweeping and saving can never disagree about where documents live.
+constexpr const char* nested_document_slots[] = {"cohortPlan", "pendingUpdate", "boot", "schedule"};
+template <typename State, typename Visit>
+void each_document_slot(State& state, Visit visit) {
+  if (state.contains("playlist")) visit(state["playlist"]);
+  for (auto key : nested_document_slots)
+    if (state.contains(key) && state[key].is_object() && state[key].contains("playlist")) visit(state[key]["playlist"]);
+}
+// The latest activation time at or before the wall clock, or null before the first.
 Json active_cohort(const Json& plan,int64_t wall) {
  Json active=nullptr;
  for(const auto& t:plan["activationTimes"])if(!t.is_null()&&t.get<int64_t>()<=wall&&(active.is_null()||t.get<int64_t>()>active.get<int64_t>()))active=t;
@@ -125,6 +134,25 @@ Playback::Playback(Store& store) : store_(store), state_(store.load()) {
   auto expected = initial_state();
   for (auto it = expected.begin(); it != expected.end(); ++it)
     require(state_.contains(it.key()) && (it.value().is_null() || (it.value().is_number_integer() && state_[it.key()].is_number_integer()) || state_[it.key()].type() == it.value().type()), "storage_corrupt", "Invalid persistent state field: " + it.key());
+  // A state saved in the released layout carries its documents inline. Intern
+  // them before select(): a restored occurrence shares the playlist's
+  // document.
+  intern_documents(state_);
+  // Older hosts accepted arbitrary publisher extensions. Only trust plans
+  // whose exact document was recorded by a plan-aware writer outside DP-1.
+  const auto trusted = state_.value("planDocuments", Json::object());
+
+  each_document_slot(state_, [&](Json& slot) {
+    const auto document = documents_.of(slot);
+    if (!document || trusted.contains(document->digest)) return;
+    if (!document->json.contains("items") || !document->json["items"].is_array()) return;
+    const auto& items = document->json.at("items");
+    if (!document->json.contains("ffPlanV1") && std::none_of(items.begin(), items.end(),
+        [](const Json& item) { return item.contains("ffWorkV1"); })) return;
+    auto legacy = document->json;
+    strip_playback_plan(legacy);
+    slot = documents_.intern(std::move(legacy));
+  });
   if (!state_["playlist"].is_null()) validate_playlist(doc(state_["playlist"]), true);
   validate_settings(state_["settings"]);
   validate_state();
@@ -147,10 +175,6 @@ Playback::Playback(Store& store) : store_(store), state_(store.load()) {
   auto settings = expected["settings"]; settings.update(state_["settings"]); state_["settings"] = std::move(settings);
   bool policy_moved = false;
   global_policy_ = store_.load_global_policy(state_, policy_moved);
-  // A state saved in the released layout carries its documents inline. Intern
-  // them before select(): a restored occurrence shares the playlist's
-  // document.
-  intern_documents(state_);
   // The policy migration took a member out of the state; save it without it.
   if (policy_moved) write(state_);
   if (!state_["stopped"].get<bool>() && !state_["sleeping"].get<bool>()) select();
@@ -204,15 +228,6 @@ void Playback::validate_state() const {
   }
 }
 namespace {
-// The state slots that hold a playlist document. One list, so interning,
-// sweeping and saving can never disagree about where documents live.
-constexpr const char* nested_document_slots[] = {"cohortPlan", "pendingUpdate", "boot", "schedule"};
-template <typename State, typename Visit>
-void each_document_slot(State& state, Visit visit) {
-  if (state.contains("playlist")) visit(state["playlist"]);
-  for (auto key : nested_document_slots)
-    if (state.contains(key) && state[key].is_object() && state[key].contains("playlist")) visit(state[key]["playlist"]);
-}
 Json playlist_reference(const DocumentPtr& document) {
   if (!document) return nullptr;
   const auto& json = document->json;
@@ -225,6 +240,12 @@ void Playback::persist(Json next) {
   // Code may leave a derived document inline in a slot; the state itself
   // holds references only.
   intern_documents(next);
+  next.erase("planDocuments");
+  each_document_slot(next, [&](const Json& slot) {
+    const auto document = documents_.of(slot);
+    if (document && document->json.contains("ffPlanV1"))
+      next["planDocuments"][document->digest] = true;
+  });
   try { write(next); }
   catch(const Error& error) {
     storage_error_=error.what();storage_retry_at_=now_+5000;++revision_;
@@ -347,6 +368,9 @@ void validate_playlist_document(const Json& playlist, bool restoring, size_t ser
   // document needs no per-item serialization.
   const bool measure_items = serialized_bytes > 65536;
   for(auto key:{"id","title","curator","dpVersion","slug","created"})optional_text(playlist,key);
+  const bool planned = playlist.contains("ffPlanV1");
+  // The saved row and presentation history are also read by legacy peers.
+  // Keep their admission checks even when execution uses a compiled plan.
   if(playlist.contains("defaults"))validate_layer(playlist["defaults"], restoring);
   for (const auto& item : playlist["items"]) {
     require(item.is_object(), "playlist_invalid", "Every item must be an object");
@@ -364,6 +388,21 @@ void validate_playlist_document(const Json& playlist, bool restoring, size_t ser
     if (item.contains("contentReasons")) {
       require(item["contentReasons"].is_array(), "playlist_invalid", "contentReasons must be an array");
       for (const auto& reason : item["contentReasons"]) require(reason.is_string(), "playlist_invalid", "contentReasons must contain strings");
+    }
+    if (planned) {
+      require(item.contains("ffWorkV1") && item["ffWorkV1"].is_object(), "playlist_invalid", "Missing work plan");
+      const auto& work = item["ffWorkV1"];
+      require(work.contains("duration") && work["duration"].is_number() && work["duration"] >= 0 &&
+              work.contains("display"), "playlist_invalid", "Invalid work plan");
+      const auto& display = work["display"];
+      validate_display(display);
+      require(display.contains("userOverrides") && display["userOverrides"].is_boolean(),
+              "playlist_invalid", "Missing override default");
+      if (display.contains("overridePermissions")) {
+        const auto& permissions = display["overridePermissions"];
+        require(permissions.is_object() && std::all_of(permissions.begin(), permissions.end(),
+                [](const Json& field) { return field.is_boolean(); }), "playlist_invalid", "Invalid field permissions");
+      }
     }
     if (item.contains("duration")) require(item["duration"].is_number() && item["duration"].get<double>() >= 0, "playlist_invalid", "duration must be nonnegative");
     if(item.contains("display"))validate_display(item["display"], restoring);
@@ -449,6 +488,18 @@ bool Playback::showing(int index) const {
   return selected_ && presented_ && presented_->id == selected_->id && selected_->stage == "presented" &&
          selected_->index == index;
 }
+
+// Derived policy and card text may change without changing renderer inputs.
+bool Playback::same_publisher_item(const Json& a, const Json& b) {
+  if (a.size() - a.count("ffWorkV1") != b.size() - b.count("ffWorkV1")) return false;
+  for (auto it = a.begin(); it != a.end(); ++it) {
+    if (it.key() == "ffWorkV1") continue;
+    const auto other = b.find(it.key());
+    if (other == b.end() || *other != *it) return false;
+  }
+  return true;
+}
+
 // A cast that lands on the work already on screen (same slot, identical
 // item) keeps its renderer: re-sending a playlist must not restart a
 // generative work. The occurrence moves to the new cast and generation so
@@ -466,7 +517,7 @@ bool Playback::adopt_presented() {
   const auto& item = items[index];
   // The whole item must match: a renderer is built from more than its source
   // (loop, autoplay, manifest), and only an identical item is surely the same.
-  if (item != selected_->item) return false;
+  if (!same_publisher_item(item, selected_->item)) return false;
   if (!allowed(item, state_) || held_slot_blocked(playlist, index, state_)) return false;
   // eos_pending_ is kept: a kept renderer that already ended must still advance.
   exhausted_items_.clear(); clear_recovery(); presentation_failure_ = nullptr;
@@ -567,6 +618,18 @@ int Playback::prepare_replace(Json& next,const Json& p){
     }
  return reselection?2:1;
 }
+void strip_playback_plan(Json& playlist) {
+  if (!playlist.is_object()) return;
+  playlist.erase("ffPlanV1");
+  if (playlist.contains("items") && playlist["items"].is_array())
+    for (auto& item : playlist["items"]) if (item.is_object()) item.erase("ffWorkV1");
+}
+
+static Json legacy_playlist(Json playlist) {
+  strip_playback_plan(playlist);
+  return playlist;
+}
+
 void Playback::import_legacy(const Json& records) {
   // This runs offline, before promotion. Use the same policy and playlist
   // validation as a live cast. Never import a renderer's ready/presented bit.
@@ -599,7 +662,7 @@ void Playback::import_legacy(const Json& records) {
   if (!boot.is_null()) {
     try {
       bool wrapped = boot.contains("playlist");
-      command("boot.set", {{"playlist", wrapped ? boot.at("playlist") : boot},
+      command("boot.set", {{"playlist", legacy_playlist(wrapped ? boot.at("playlist") : boot)},
                            {"context", wrapped ? boot.value("contentContext", "curated") : "curated"}});
     } catch (const std::exception& error) {
       std::cerr << "Legacy boot playlist not imported: " << error.what() << '\n';
@@ -626,7 +689,7 @@ void Playback::import_legacy(const Json& records) {
   auto schedule = records.value("dp1_scheduled_tasks", Json(nullptr));
   if (!schedule.is_null()) {
     try {
-      command("schedule.set", {{"playlist", schedule.at("dp1CallData")}, {"atMs", schedule.at("atMs")},
+      command("schedule.set", {{"playlist", legacy_playlist(schedule.at("dp1CallData"))}, {"atMs", schedule.at("atMs")},
                                {"context", schedule.value("contentContext", "curated")}});
     } catch (const std::exception& error) {
       std::cerr << "Legacy schedule not imported: " << error.what() << '\n';
@@ -660,7 +723,7 @@ void Playback::import_legacy_cast(const Json& cast) {
       index = order[index].get<int>();
     }
   }
-  command("playback.replace", {{"playlist", cast["playlist"]}, {"index", index},
+  command("playback.replace", {{"playlist", legacy_playlist(cast["playlist"])}, {"index", index},
                              {"context", cast.value("contentContext", "curated")},
                              {"playlistUrl", cast.value("playlistUrl", "")}});
   // The cast is selected from here on. A bad loop, shuffle or pause value only
@@ -775,7 +838,7 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
   }
   if (method == "playback.update") {
     if(!p.contains("activationTimes"))return update_playlist(p);
-    fields(p,{"items","context","retireBlockedCurrent","activationTimes"});
+    fields(p,{"items","context","ffPlanV1","retireBlockedCurrent","activationTimes"});
     // A live source may publish its first displayAt after the initial cast.
     // Stopping playback revokes that ownership even though the playlist remains on disk.
     const bool timed = state_.contains("cohortPlan") && !state_["cohortPlan"].is_null();
@@ -788,7 +851,8 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     // The refreshed document: the previous one with the new items. Built
     // member by member, so the old item list is never copied.
     const auto& before = doc(previous["playlist"]);
-    const bool items_changed = before["items"] != p["items"];
+    const bool items_changed = before["items"] != p["items"] ||
+        before.value("ffPlanV1",Json(nullptr)) != p.value("ffPlanV1",Json(nullptr));
     Json refreshed = Json::object();
     for (auto it = before.begin(); it != before.end(); ++it)
       if (it.key() != "items" && !(items_changed && (it.key() == "signature" || it.key() == "signatures")))
@@ -796,6 +860,8 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     if (p.contains("retireBlockedCurrent")) boolean(p,"retireBlockedCurrent");
     require(previous["context"]!="curated" || p.value("context","curated")!="personal",
             "invalid_params","Refresh cannot reclassify curated playback as personal");
+    refreshed.erase("ffPlanV1");
+    if (p.contains("ffPlanV1")) refreshed["ffPlanV1"]=p["ffPlanV1"];
     refreshed["items"]=p["items"];plan["activationTimes"]=p["activationTimes"];
     plan["context"]=p.value("context",plan["context"].get<std::string>());
     plan["playlist"]=Json::object();validate_plan(plan,refreshed);validate_playlist(refreshed);
@@ -943,7 +1009,8 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
                 p["total"].get<int64_t>() >= p["current"].get<int64_t>() &&
                 p["total"].get<int64_t>() <= static_cast<int64_t>(max_playlist_items),
             "invalid_params", "Invalid offlineCapture total");
-    const auto& item = p["item"];
+    auto item = p["item"];
+    item.erase("ffWorkV1");
     const auto src = item.value("source", "");
     require(src.starts_with("http://") || src.starts_with("https://"),
             "invalid_params", "offlineCapture.set requires an HTTP(S) item source");
@@ -1361,6 +1428,7 @@ double Playback::duration() const {
   if (!selected_) return 0;
   if (selected_->display.value("loop", true) && allows_display_override(selected_->display,"duration") && state_["settings"].contains("durationSeconds") && !state_["settings"]["durationSeconds"].is_null())
     return state_["settings"]["durationSeconds"].get<double>();
+  if (selected_->item.contains("ffWorkV1")) return selected_->item.at("ffWorkV1").at("duration").get<double>();
   return authored_duration(selected_->item, selected_->defaults);
 }
 bool Playback::waiting_for_refresh_activation() const {

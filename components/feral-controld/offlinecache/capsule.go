@@ -437,9 +437,16 @@ func capsuleReplay(id string, files map[string][]byte) (json.RawMessage, *ItemRe
 	return raw, record, blobs, nil
 }
 
+// ImportedCapsule keeps the signed playlist bytes separate from the replay
+// document, which may use a local mount URL for a non-HTTP source.
+type ImportedCapsule struct {
+	Original json.RawMessage
+	Playback json.RawMessage
+}
+
 // ImportCapsule admits an owner's signed capsule into the ordinary offline
 // cache. The archive retains the publisher's engine identity and reference frame.
-func (s *service) ImportCapsule(ctx context.Context, archive []byte, sidecar json.RawMessage, signer string) (json.RawMessage, error) {
+func (s *service) ImportCapsule(ctx context.Context, archive []byte, sidecar json.RawMessage, signer string) (*ImportedCapsule, error) {
 	if !s.started.Load() {
 		return nil, ErrServiceNotStarted
 	}
@@ -472,7 +479,7 @@ func (s *service) ImportCapsule(ctx context.Context, archive []byte, sidecar jso
 	if err := s.saveCapsule(ctx, record, blobs, barrier, int64(len(encoded))); err != nil {
 		return nil, err
 	}
-	return raw, nil
+	return &ImportedCapsule{Original: files["playlist.json"], Playback: raw}, nil
 }
 
 func (s *service) saveCapsule(ctx context.Context, record *ItemRecord, blobs map[string][]byte, barrier uint64, recordBytes int64) error {

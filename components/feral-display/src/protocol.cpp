@@ -65,6 +65,58 @@ Json Protocol::snapshot_for(const Connection& connection) const {
   const size_t inline_size = references.dump().size() + playback_.inline_document_bytes() + envelope_bytes;
   return inline_size > released_frame_bytes ? references : playback_.snapshot(false);
 }
+// Bind before interning or filtering. A cohort copies only active items, so
+// indexing a parallel array from an occurrence would show another work's policy.
+static void bind_plan(Json& params, bool update) {
+  auto& target = update ? params : params.at("playlist");
+  require(target.is_object() && target.contains("items") && target["items"].is_array(),
+          "invalid_params", "Plans require playlist items");
+  auto& items = target["items"];
+  auto& plan = params.at("playbackPlan");
+  fields(plan, {"version", "original", "exhibition", "qrUrl", "items"});
+  require(plan.contains("version") && plan["version"].is_number_integer() && plan["version"] == 1 &&
+          plan.contains("items") && plan["items"].is_array() && plan["items"].size() == items.size(),
+          "invalid_params", "Invalid playback plan version or item count");
+  auto text = [](const Json& obj, const char* key, size_t limit) -> const std::string& {
+    require(obj.contains(key) && obj[key].is_string(), "invalid_params", "Missing playback plan text");
+    const auto& value = obj[key].get_ref<const std::string&>();
+    require(value.size() <= limit && value.find('\0') == std::string::npos, "invalid_params", "Invalid playback plan text");
+    return value;
+  };
+  if (plan.contains("original")) {
+    const auto& original = plan["original"];
+    fields(original, {"id", "sha256", "verification"});
+    text(original, "id", 4096);
+    const auto& digest = text(original, "sha256", 64);
+    const auto& verdict = text(original, "verification", 16);
+    require(digest.size() == 64 && digest.find_first_not_of("0123456789abcdef") == digest.npos &&
+            (verdict == "valid" || verdict == "invalid" || verdict == "unsigned" || verdict == "unchecked"),
+            "invalid_params", "Invalid original document identity or verdict");
+  }
+  text(plan, "exhibition", max_playlist_bytes);
+  const auto& qr = text(plan, "qrUrl", 512);
+  if (!qr.empty()) {
+    const auto start = qr.starts_with("https://") ? 8u : qr.starts_with("http://") ? 7u : 0u;
+    require(start && qr.size() > start && qr.find_first_of("/?#",start) != start &&
+            qr.find_first_of(" \t\r\n") == qr.npos, "invalid_params", "Invalid playback plan URL");
+  }
+  for (size_t i = 0; i < items.size(); ++i) {
+    auto& work = plan["items"][i];
+    fields(work, {"title", "artists", "showExhibition", "duration", "display"});
+    require(work.contains("duration") && work["duration"].is_number() && work["duration"] >= 0 &&
+            work.contains("display") && work["display"].is_object(),
+            "invalid_params", "Missing display policy or invalid duration");
+    text(work, "title", 65536);
+    text(work, "artists", 65536);
+    require(items[i].is_object() && work.contains("showExhibition") && work["showExhibition"].is_boolean(),
+            "invalid_params", "Invalid item playback plan");
+    items[i]["ffWorkV1"] = std::move(work);
+  }
+  plan.erase("items");
+  target["ffPlanV1"] = std::move(plan);
+  params.erase("playbackPlan");
+}
+
 Admission admit_frame(std::string_view body) {
   Admission admission;
   try { admission.request = parse(body); }
@@ -77,9 +129,24 @@ Admission admit_frame(std::string_view body) {
   const auto& method = request["method"].get_ref<const std::string&>();
   // The methods whose params carry a whole playlist. playback.update carries
   // items only; its document is built from the current one on the host loop.
-  if (method != "playback.replace" && method != "schedule.set" && method != "boot.set") return admission;
+  if (method != "playback.update" && method != "playback.replace" && method != "schedule.set" && method != "boot.set") return admission;
   if (!request.contains("params") || !request["params"].is_object()) return admission;
   auto& params = request["params"];
+  const bool update = method == "playback.update";
+  // Reserved projections must never come from publisher-controlled fields.
+  if (update || (params.contains("playlist") && params["playlist"].is_object())) {
+    auto& target = update ? params : params["playlist"];
+    strip_playback_plan(target);
+    if (params.contains("playbackPlan")) {
+      try { bind_plan(params, update); }
+      catch (const Error& e) {
+        admission.reply = Json{{"v",1},{"id",request.value("id",Json(nullptr))},
+                               {"error",{{"code","invalid_params"},{"message",e.what()}}}};
+        return admission;
+      }
+    }
+  }
+  if (update) return admission;
   if (!params.contains("playlist") || !params["playlist"].is_object() || Documents::is_reference(params["playlist"])) return admission;
   // boot.set and schedule.set ignore the playlist of a clear; leave it alone.
   if (params.contains("clear") && params["clear"].is_boolean() && params["clear"].get<bool>()) return admission;
@@ -126,7 +193,7 @@ Json Protocol::receive(Connection& connection, const Json& r, const Admission* a
                 // (feral-file/feral-file#3597, step 3). A caller that does not
                 // know the member ignores it.
                 {"limits", {{"playlistItems", max_playlist_items}, {"playlistBytes", max_playlist_bytes}}},
-                {"capabilities", {"playback", "playback.update.v1", "presentation.v1", "settings", "overlays", "overlay.setup.v1", "offlineCapture.v1", "history", "schedule", "input", "snapshots"}}, {"snapshot", snapshot_for(connection)}};
+                {"capabilities", {"playback", "playback.update.v1", "playback.plan.v1", "presentation.v1", "settings", "overlays", "overlay.setup.v1", "offlineCapture.v1", "history", "schedule", "input", "snapshots"}}, {"snapshot", snapshot_for(connection)}};
       if (artwork_permissions_) result["capabilities"].push_back("artworkPermissions.v1");
       if (offline_capsules_) result["capabilities"].push_back("offlineCapsule.v1");
       if (clear_cache_) result["capabilities"].push_back("artworkCache.clear.v1");

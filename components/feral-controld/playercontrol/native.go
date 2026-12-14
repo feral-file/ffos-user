@@ -219,6 +219,7 @@ func castOperationWithRoutes(command commands.Command, lookup func(string, strin
 		for _, raw := range items {
 			item, _ := raw.(map[string]any)
 			// Only the local media-health store may supply an observed route.
+			delete(item, "ffWorkV1")
 			delete(item, "ffObservedGateway")
 			delete(item, "ffCapsuleId")
 			if command.OfflineCapsuleID != "" {
@@ -268,11 +269,12 @@ func castOperationWithRoutes(command commands.Command, lookup func(string, strin
 			}
 		}
 
+		delete(playlist, "ffPlanV1")
+		attachPlaybackPlan(params, playlist, command.Original)
 		if refresh, _ := args["refresh"].(bool); refresh {
-			params = map[string]any{"items": playlist["items"], "context": contentContext}
-			if timed {
-				params["activationTimes"] = times
-			}
+			delete(params, "playlist")
+			delete(params, "index")
+			params["items"] = playlist["items"]
 			if retire, exists := args["retireBlockedCurrent"]; exists {
 				params["retireBlockedCurrent"] = retire
 			}

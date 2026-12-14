@@ -38,3 +38,21 @@ func TestNativeStatusDevice(t *testing.T) {
 	require.Nil(t, reply.SignatureStatus)
 	t.Logf("native status responsive; occurrence=%s composition=%d generation=%d", *reply.DeviceSettings.ShowingKey, *reply.DeviceSettings.CompositionRevision, reply.Runtime.Presented.Generation)
 }
+
+// The current URL cannot identify an occurrence when two successive works reuse it.
+func TestNativeStatusDistinguishesFailedReplacement(t *testing.T) {
+	ts := setup(t)
+	defer ts.teardown()
+	s := controlSnapshot()
+	s.Selected.ID = "replacement"
+	s.Selected.Stage = "failed"
+	s.Presented.Generation = 1
+	s.PresentationFailure = &playerlink.PresentationFailure{Occurrence: "replacement", Generation: 2, Error: "renderer failed"}
+	commandrouter.SetNativeControls(ts.handler, &controlPlayer{state: s})
+	result, err := ts.handler.Process(t.Context(), commands.Command{Type: "checkStatus"})
+	require.NoError(t, err)
+	reply := result.(map[string]any)["message"].(*status.PlayerStatus)
+	require.Equal(t, s.Selected.ID, reply.Runtime.Selected.ID)
+	require.Equal(t, s.Presented.ID, reply.Runtime.Presented.ID)
+	require.Equal(t, s.PresentationFailure, reply.Runtime.PresentationFailure)
+}

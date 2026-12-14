@@ -150,10 +150,9 @@ type refresher struct {
 	// activeVerdict mirrors commandrouter's (SetSignatureVerification): the
 	// refresher is the other producer of displayPlaylist pushes, so it
 	// re-publishes the verdict of what it re-pushed. The verdict itself is
-	// attached by dp1 at fetch time; the refresher computes none (its
-	// cached-copy fallback carries no verdict — see
-	// loadCachedPlaylistForURL). Set once before Start; read on the
-	// background goroutine only.
+	// attached by dp1 at fetch time. The cached-copy fallback can recover
+	// native provenance but never publishes a public verdict. Set once
+	// before Start and read on the background goroutine only.
 	activeVerdict *sigverify.Active
 	// sessionGeneration, when set (SetSessionGeneration), is the
 	// playersession generation getter. A force-display's verdict is published
@@ -841,6 +840,15 @@ func (r *refresher) processPlayingPlaylist(forceCast bool) (err error) {
 		kind = "inline playlist"
 		var decoded dp1.Playlist
 		if err = r.json.Unmarshal(schedulerSource.StaticDocument, &decoded); err == nil {
+			// A restored inline source retains the exact bytes but loses its
+			// in-memory verdict. Recover native provenance without changing
+			// what a restored refresh publishes to the public status slot.
+			verdict := schedulerSource.Verdict
+			if verdict == nil && r.activeVerdict != nil {
+				checked := sigverify.Verify(schedulerSource.StaticDocument)
+				verdict = &checked
+			}
+			decoded.BindOriginal(schedulerSource.StaticDocument, verdict)
 			decoded.Verification = schedulerSource.Verdict
 			playlist = r.resolveSeries(&decoded, schedulerSource.StaticDocument, r.currentlyDisplayedItems(playerStatus),
 				r.contentDisplayFilter(schedulerSource.ContentContext, contextUnknown))
@@ -964,6 +972,7 @@ func (r *refresher) processPlayingPlaylist(forceCast bool) (err error) {
 	r.attachMediaHealthHints(args, playlist)
 	command := commands.Command{
 		Type:      commands.CMD_DISPLAY_PLAYLIST,
+		Original:  playlist.Original,
 		Arguments: args,
 	}
 
@@ -1193,7 +1202,8 @@ func (r *refresher) refreshStaticInline(playlist *dp1.Playlist, rawContext strin
 		return errCDPNotReady
 	}
 	command := commands.Command{
-		Type: commands.CMD_DISPLAY_PLAYLIST,
+		Type:     commands.CMD_DISPLAY_PLAYLIST,
+		Original: out.Original,
 		Arguments: map[string]interface{}{
 			"intent":         map[string]interface{}{"action": "now_display"},
 			"dp1_call":       &out,
@@ -2240,12 +2250,9 @@ func scheduleActiveSegments(segments []dp1.CastSegment, now time.Time, loc *time
 	return active
 }
 
-// loadCachedPlaylistForURL mirrors commandrouter's handler.loadCachedPlaylistForURL
-// (see its doc, including why the returned playlist carries NO signature
-// verdict: the saved body is a typed, hydrated re-marshal, not the signed
-// bytes — feral-file/ffos-user#307): the raw body Service.CachedPlaylistForURL
-// returns was already fully resolved back when downloadPlaylist originally
-// saved it, so unmarshaling it here needs no further DP-1 resolution.
+// loadCachedPlaylistForURL mirrors commandrouter's cached fallback. A dynamic
+// query was already hydrated on download. Recover native provenance only
+// from records whose stored bytes verify, without publishing a live verdict.
 // Returns an error whenever there is nothing to fall back to (offline
 // caching disabled, url was never downloaded, or the downloaded copy has
 // since been cleared), so the caller can report the original live
@@ -2278,6 +2285,9 @@ func (r *refresher) loadCachedPlaylistForURL(url string, currentlyDisplayed func
 	var playlist *dp1.Playlist
 	if err := r.json.Unmarshal(raw, &playlist); err != nil {
 		return nil, fmt.Errorf("offline cache: parse cached playlist for %s: %w", url, err)
+	}
+	if r.activeVerdict != nil {
+		playlist.BindCachedOriginal(raw)
 	}
 	return r.resolveSeries(playlist, raw, currentlyDisplayed, displayFilter), nil
 }

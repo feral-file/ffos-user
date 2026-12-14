@@ -42,7 +42,8 @@ func TestImportCapsule(t *testing.T) {
 
 	raw, err := cache.ImportCapsule(t.Context(), archive, signature, signer)
 	require.NoError(t, err)
-	require.Contains(t, string(raw), source)
+	require.Contains(t, string(raw.Playback), source)
+	require.Equal(t, raw.Original, raw.Playback)
 	record, err := store.LoadItem(key)
 	require.NoError(t, err)
 	require.True(t, nativeReplayRecordReady(record))
@@ -103,6 +104,11 @@ func capsuleFixture(t *testing.T, source, artwork, signer string, private ed2551
 			`","assets":{"` + digest + `":"` + digest + `"},"frame":` + frameHash + `}`),
 		"meta/render/reference.png": frame.Bytes(),
 	}
+	return signCapsuleMembers(t, members, signer, private)
+}
+
+func signCapsuleMembers(t *testing.T, members map[string][]byte, signer string, private ed25519.PrivateKey) ([]byte, json.RawMessage) {
+	t.Helper()
 	var archive bytes.Buffer
 	compressor, err := zstd.NewWriter(&archive)
 	require.NoError(t, err)
@@ -426,6 +432,15 @@ func TestNamedCapsuleUsesMountForNonHTTPSource(t *testing.T) {
 	require.Contains(t, string(raw), rec.Entry)
 	require.Contains(t, string(files["playlist.json"]), "ipfs://fixture")
 	require.Equal(t, "application/octet-stream", rec.Resources[0].ContentType)
+
+	archive, signature := signCapsuleMembers(t, files, signer, priv)
+	store := NewStore(t.TempDir(), wrapper.NewOS(), wrapper.NewJSON(), zap.NewNop())
+	cache := NewService(store, nil, nil, nil, wrapper.NewJSON(), 0, 0, nil, AdmissionOptions{}, zap.NewNop()).(*service)
+	cache.started.Store(true)
+	imported, err := cache.ImportCapsule(t.Context(), archive, signature, signer)
+	require.NoError(t, err)
+	require.Equal(t, files["playlist.json"], []byte(imported.Original))
+	require.Contains(t, string(imported.Playback), ".capsule.invalid/start.custom")
 }
 
 type capsuleRecordWriteFailure struct {

@@ -86,6 +86,19 @@ int main(int argc,char** argv){
     daily_list.erase("curators");daily.document=ff::make_document(daily_list);
     daily_list["note"] = {{"text","An authored opening note"}};daily.document=ff::make_document(daily_list);
     check(ff::render_title_card(daily,1920,1080).rgba==landscape.rgba,"An authored playlist note identifies the exhibition without overlaying its text");
+    {
+      auto resolved = daily;
+      auto document = daily_list;
+      document["ffPlanV1"] = {{"exhibition",""},{"qrUrl",""}};
+      document["links"] = ff::Json::array({{{"url","https://example.org/ignored"}}});
+      resolved.document = ff::make_document(document);
+      resolved.item["title"] = "Ignored publisher title";
+      resolved.item["metadata"] = nullptr;
+      resolved.item["ffWorkV1"] = {{"title","Transparent Grit"},{"artists","Dmitri Cherniak"},{"showExhibition",false}};
+      check(ff::render_title_card(resolved,1920,1080).rgba==lone.rgba,"Resolved text and empty fields override publisher data");
+      resolved.item["ffWorkV1"]["title"] = "";
+      check(!ff::has_tombstone(resolved),"An empty resolved title suppresses the card");
+    }
     daily_list.erase("note");daily.document=ff::make_document(daily_list);
     daily.item["displayAt"] = "2026-11-26T00:00:00Z";
     check(ff::render_title_card(daily,1920,1080).rgba==landscape.rgba,"Today's work retains its scheduled exhibition header");

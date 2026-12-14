@@ -36,6 +36,10 @@ struct Occurrence {
   }
 };
 
+// Only socket admission can author a plan. Legacy storage and publisher
+// extensions are untrusted even when they use the same field names.
+void strip_playback_plan(Json& playlist);
+
 // The checks a playlist must pass to be cast. Pure: it reads only its
 // arguments, so admission may run it off the host loop. `serialized_bytes` is
 // the length of the document's compact JSON, which the caller already has.
@@ -227,6 +231,7 @@ class Playback {
   void persist(Json next);
   void select(bool recovering = false, bool skipping_failure = false);
   bool showing(int index) const;
+  static bool same_publisher_item(const Json& a, const Json& b);
   bool adopt_presented();
   bool waiting_for_refresh_activation() const;
   void advance(bool skipping_failure = false, bool source_ended = false);

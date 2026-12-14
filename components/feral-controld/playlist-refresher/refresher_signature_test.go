@@ -7,8 +7,10 @@ package refresher_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -127,11 +129,18 @@ func TestRefresher_SoftRefresh_SameVerdictKeepsAnnotation(t *testing.T) {
 	assert.Equal(t, sigverify.StatusValid, st)
 }
 
-// TestRefresher_CachedFallback_ClearsSlot mirrors commandrouter's rule: the
-// cached copy carries no verdict, so a re-push from it CLEARS the slot an
-// earlier live fetch of the same URL had set — player_status must not keep
-// vouching for bytes nobody verified. The cached body is the signed fixture
-// itself, so a loader that judged it would flip this test.
+type captureRefresh chan commands.Command
+
+func (captureRefresh) Ready(context.Context) bool { return true }
+func (c captureRefresh) Send(_ context.Context, cmd commands.Command) (any, error) {
+	select {
+	case c <- cmd:
+	default:
+	}
+	return playerOKResponse(), nil
+}
+
+// Even a verifiable cached download must not republish a live URL verdict.
 func TestRefresher_CachedFallback_ClearsSlot(t *testing.T) {
 	ts := setup(t)
 	defer ts.teardown()
@@ -139,7 +148,8 @@ func TestRefresher_CachedFallback_ClearsSlot(t *testing.T) {
 	logger := zaptest.NewLogger(t, zaptest.Level(zap.FatalLevel))
 
 	mockOfflineCache := mocks.NewMockOfflineCacheService(ts.ctrl)
-	r := refresher.New(ts.ctx, ts.mockDP1, ts.mockStatusPoller, mocks.CommandSender{CDP: ts.mockCDP}, nil, mockOfflineCache, wrapper.NewJSON(), nil, ts.mockClock, logger)
+	sent := make(captureRefresh, 1)
+	r := refresher.New(ts.ctx, ts.mockDP1, ts.mockStatusPoller, sent, nil, mockOfflineCache, wrapper.NewJSON(), nil, ts.mockClock, logger)
 	active := &sigverify.Active{}
 	refresher.SetSignatureVerification(r, active, logger)
 
@@ -152,25 +162,18 @@ func TestRefresher_CachedFallback_ClearsSlot(t *testing.T) {
 		AnyTimes()
 	ts.mockDP1.EXPECT().FetchPlaylist(ts.ctx, playlistURL).Return(nil, json.RawMessage(nil), errors.New("offline")).AnyTimes()
 	mockOfflineCache.EXPECT().CachedPlaylistForURL(playlistURL).Return(json.RawMessage(cachedRaw), nil).AnyTimes()
-	sent := make(chan struct{}, 1)
-	ts.mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(func(string, map[string]any) (any, error) {
-		select {
-		case sent <- struct{}{}:
-		default:
-		}
-		return playerOKResponse(), nil
-	}).AnyTimes()
-
 	r.Start()
+	defer r.Stop()
 	select {
-	case <-sent:
+	case cmd := <-sent:
+		require.Equal(t, true, cmd.Arguments["refresh"])
+		require.Equal(t, &commands.OriginalDocument{ID: cmd.Arguments["dp1_call"].(*dp1.Playlist).ID, SHA256: fmt.Sprintf("%x", sha256.Sum256(cachedRaw)), Verification: "valid"}, cmd.Original)
 	case <-time.After(2 * time.Second):
 		t.Fatal("refresher never re-pushed the cached copy")
 	}
-	r.Stop()
 
 	_, found := active.Lookup("live-1", playlistURL)
-	assert.False(t, found, "the earlier verdict must not survive an unverified re-push of the same URL")
+	assert.False(t, found, "the earlier verdict must not survive a cached re-push of the same URL")
 }
 
 // futureOnlyRefresher builds a refresher over a REAL scheduler so a
@@ -514,4 +517,27 @@ func TestRefresher_InlineDynamicUsesRetainedVerifiedSource(t *testing.T) {
 		t.Fatal("refresh of a valid inline dynamic playlist must push")
 	}
 	r.Stop()
+}
+
+func TestRestoredStaticRefreshRechecksOriginalForNativePlan(t *testing.T) {
+	ts := setup(t)
+	defer ts.teardown()
+	setupBackgroundMocks(ts)
+	raw := signedFixture(t)
+	scheduler := &fakePlaylistScheduler{source: playlistschedule.Source{StaticDocument: raw, ContentContext: "curated"}}
+	ts.mockStatusPoller.EXPECT().FetchPlayerStatus(ts.ctx).Return(nil, nil).AnyTimes()
+	sent := make(captureRefresh, 1)
+	r := refresher.New(ts.ctx, ts.mockDP1, ts.mockStatusPoller, sent, nil, nil, wrapper.NewJSON(), scheduler, ts.mockClock, zap.NewNop())
+	refresher.SetSignatureVerification(r, &sigverify.Active{}, zap.NewNop())
+	r.Start()
+	defer r.Stop()
+	select {
+	case cmd := <-sent:
+		require.NotNil(t, cmd.Original)
+		require.Equal(t, "valid", cmd.Original.Verification)
+		require.Equal(t, fmt.Sprintf("%x", sha256.Sum256(raw)), cmd.Original.SHA256)
+		require.Nil(t, cmd.Arguments["dp1_call"].(*dp1.Playlist).Verification)
+	case <-time.After(2 * time.Second):
+		t.Fatal("no refresh of the restored source")
+	}
 }

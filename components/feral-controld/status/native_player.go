@@ -36,6 +36,7 @@ type NativePlayer struct {
 	// and it changes only when the cast does.
 	mu            sync.Mutex
 	decodedDigest string
+	decodedPlanV1 bool
 	decoded       *dp1.Playlist
 }
 
@@ -88,10 +89,14 @@ func (p *NativePlayer) FetchPlayerStatus(ctx context.Context) (*PlayerStatus, er
 	return nativePlayerStatus(s, p.decodePlaylist)
 }
 
-func decodePlaylist(document json.RawMessage) (*dp1.Playlist, error) {
+func decodePlaylist(document json.RawMessage, planV1 bool) (*dp1.Playlist, error) {
 	playlist := &dp1.Playlist{}
-	if err := json.Unmarshal(document, playlist); err != nil {
+	plan, err := playlist.DecodeWithPlan(document)
+	if err != nil {
 		return nil, err
+	}
+	if planV1 && len(plan) > 0 {
+		playlist.Original = playerlink.PlanOriginal(plan)
 	}
 	return playlist, nil
 }
@@ -106,18 +111,18 @@ func decodePlaylist(document json.RawMessage) (*dp1.Playlist, error) {
 // note, raw JSON members) is still shared with the memo: every consumer
 // today treats a status as read-only, and one that needs to edit an item in
 // place must copy that item first.
-func (p *NativePlayer) decodePlaylist(document json.RawMessage, ref *playerlink.PlaylistRef) (*dp1.Playlist, error) {
+func (p *NativePlayer) decodePlaylist(document json.RawMessage, ref *playerlink.PlaylistRef, planV1 bool) (*dp1.Playlist, error) {
 	if ref == nil || ref.Digest == "" {
-		return decodePlaylist(document)
+		return decodePlaylist(document, planV1)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.decoded == nil || p.decodedDigest != ref.Digest {
-		playlist, err := decodePlaylist(document)
+	if p.decoded == nil || p.decodedDigest != ref.Digest || p.decodedPlanV1 != planV1 {
+		playlist, err := decodePlaylist(document, planV1)
 		if err != nil {
 			return nil, err
 		}
-		p.decoded, p.decodedDigest = playlist, ref.Digest
+		p.decoded, p.decodedDigest, p.decodedPlanV1 = playlist, ref.Digest, planV1
 	}
 	shared := *p.decoded
 	shared.Items = slices.Clone(p.decoded.Items)
@@ -127,12 +132,12 @@ func (p *NativePlayer) decodePlaylist(document json.RawMessage, ref *playerlink.
 // NativePlayerStatus preserves existing numeric render codes, but code 2 now
 // requires a host-composed frame. It is not proof of artwork visual correctness.
 func NativePlayerStatus(s playerlink.Snapshot) (*PlayerStatus, error) {
-	return nativePlayerStatus(s, func(document json.RawMessage, _ *playerlink.PlaylistRef) (*dp1.Playlist, error) {
-		return decodePlaylist(document)
+	return nativePlayerStatus(s, func(document json.RawMessage, _ *playerlink.PlaylistRef, planV1 bool) (*dp1.Playlist, error) {
+		return decodePlaylist(document, planV1)
 	})
 }
 
-func nativePlayerStatus(s playerlink.Snapshot, decode func(json.RawMessage, *playerlink.PlaylistRef) (*dp1.Playlist, error)) (*PlayerStatus, error) {
+func nativePlayerStatus(s playerlink.Snapshot, decode func(json.RawMessage, *playerlink.PlaylistRef, bool) (*dp1.Playlist, error)) (*PlayerStatus, error) {
 	if err := s.Validate(); err != nil {
 		return nil, err
 	}
@@ -173,7 +178,7 @@ func nativePlayerStatus(s playerlink.Snapshot, decode func(json.RawMessage, *pla
 	}
 	var playPosition *int
 	if len(document) > 0 && string(document) != "null" {
-		playlist, err := decode(document, reference)
+		playlist, err := decode(document, reference, s.PlaybackPlanV1)
 		if err != nil {
 			// A schema mismatch must remain observable without turning a live
 			// host into an apparent socket outage. Do not expose a partial typed

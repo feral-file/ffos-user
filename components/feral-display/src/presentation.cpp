@@ -433,7 +433,7 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
   else if(show_notice) ui("Offline artwork is incomplete\n"+playback.runtime_notice().value("message","Unavailable live dependencies"),"",!artwork);
   else if (card_visible_) {
     if (card_covering) {
-      auto key="card:"+card_work->id+card_work->item.dump()+card_work->playlist_title+std::to_string(width_)+":"+std::to_string(height_);
+      auto key="card:"+card_work->id+card_work->item.dump()+card_work->document->digest+std::to_string(width_)+":"+std::to_string(height_);
       if(key!=ui_key_)upload_ui(render_title_card(*card_work,width_,height_),key);
     }
     // Fading out, the card keeps the raster it last showed.

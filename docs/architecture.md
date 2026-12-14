@@ -132,7 +132,11 @@ and an isolated libmpv media worker. Controld preserves external authentication,
 source admission, verification and device operations; the host owns playback,
 presentation, scheduling and durable state. Their boundary is the versioned,
 bounded Unix protocol in `components/feral-display/protocol/README.md`, not JavaScript.
-Artwork documents are top-level unprivileged content, independent of device UI.
+[Playback plan v1](../components/feral-display/protocol/playback-plan.md)
+places DP-1 interpretation, duration, authored settings, override permissions
+and card content in controld. The display persists the executable projection
+and applies permitted local adjustments. Artwork documents are top-level
+unprivileged content, independent of device UI.
 
 `playercontrol.Native` maps normal casts and policy/overlay commands. Refresher
 fetches carry the pre-fetch instance/generation fence, and must not target an

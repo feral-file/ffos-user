@@ -433,10 +433,10 @@ func (h *handler) recastForMode(ctx context.Context, device *dp1.SeriesPlaybackM
 	// (feralfile-bot F1 on PR #454, 2026-11-10). See
 	// recastSchedulerSourceHint's doc for why this cannot be forged by an
 	// external caller.
-	if !source.IsZero() {
-		recastArgs[recastSchedulerSourceHint] = source
-	}
-	procResult, procErr := h.Process(ctx, commands.Command{Type: commands.CMD_DISPLAY_PLAYLIST, Arguments: recastArgs})
+	// An ordinary static series has a zero source. Its re-display still
+	// needs the recast marker to retain the admitted document identity.
+	recastArgs[recastSchedulerSourceHint] = source
+	procResult, procErr := h.Process(ctx, commands.Command{Type: commands.CMD_DISPLAY_PLAYLIST, Arguments: recastArgs, Original: shell.Original})
 
 	// Candidate picks for the push below, computed now (pure, no shared
 	// state) but not yet tagged with a Seq or sent: pushed only when the

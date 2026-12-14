@@ -417,3 +417,17 @@ func TestCPPPlaylistReferences(t *testing.T) {
 		t.Fatal("no watch delivery")
 	}
 }
+
+func TestSnapshotPlanTrustComesOnlyFromHello(t *testing.T) {
+	for _, supported := range []bool{false, true} {
+		state := baseSnapshot()
+		state["playbackPlanV1"] = !supported
+		host := &fakeHost{version: 2, snapshots: []map[string]any{state}}
+		if supported {
+			host.hello = map[string]any{"capabilities": []string{"playback.plan.v1"}}
+		}
+		snapshot, err := connect(t, host).SnapshotWithPlaylists(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, supported, snapshot.PlaybackPlanV1)
+	}
+}

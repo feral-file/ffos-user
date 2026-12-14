@@ -10,8 +10,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,6 +38,7 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/mocks"
 	"github.com/feral-file/ffos-user/components/feral-controld/playlistschedule"
 	"github.com/feral-file/ffos-user/components/feral-controld/sigverify"
+	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
 )
 
 // signedFixture is the live feed playlist sigverify's tests pin; reused here
@@ -350,20 +353,15 @@ func TestCommandHandler_Process_DisplayPlaylist_NotWired_ReplyUntouched(t *testi
 	assert.Equal(t, playerOkResponse(), result)
 }
 
-// TestCommandHandler_Process_DisplayPlaylist_CachedFallback_NotVerified: the
-// offline cached copy is a typed, hydrated re-marshal, not the signed bytes,
-// so it carries NO verdict — the reply omits signatureStatus and the active
-// slot is CLEARED, even though an earlier signed display request of the same URL had
-// seeded it: player_status must not vouch for bytes nobody verified. The
-// cached body here is byte-identical to the signed fixture precisely to
-// prove the loader does not judge it: if it did, this would come back
-// "valid".
+// The native plan may recover a signed download's provenance. Public replies
+// still omit signatureStatus and clear the previous live display's verdict.
 func TestCommandHandler_Process_DisplayPlaylist_CachedFallback_NotVerified(t *testing.T) {
 	ts := setup(t)
 	defer ts.teardown()
 
 	mockOfflineCache := mocks.NewMockOfflineCacheService(ts.ctrl)
-	ts.handler = commandrouter.New(ts.mockExecutor, mocks.CommandSender{CDP: ts.mockCDP}, ts.mockDP1, ts.mockStatusPoller, nil, mockOfflineCache, nil, nil, ts.mockJSON, ts.logger)
+	player := &recordingPlaylistPlayer{}
+	ts.handler = commandrouter.New(ts.mockExecutor, player, ts.mockDP1, ts.mockStatusPoller, nil, mockOfflineCache, nil, nil, ts.mockJSON, ts.logger)
 	active := wireVerification(ts)
 
 	playlistURL := "https://feed.example/p.json"
@@ -379,15 +377,17 @@ func TestCommandHandler_Process_DisplayPlaylist_CachedFallback_NotVerified(t *te
 			return nil
 		}).
 		Times(1)
-	ts.mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(playerOkResponse(), nil).Times(1)
+
 	ts.mockStatusPoller.EXPECT().ForceRefresh().Times(1)
 
 	result, err := ts.handler.Process(ts.ctx, displayPlaylistURLCommand(playlistURL))
 
 	require.NoError(t, err)
+	require.Len(t, player.sent, 1)
+	require.Equal(t, &commands.OriginalDocument{ID: "cached-1", SHA256: fmt.Sprintf("%x", sha256.Sum256(cachedRaw)), Verification: "valid"}, player.sent[0].Original)
 	assert.Equal(t, playerOkResponse(), result, "no verdict keys on a cached-copy display request")
 	_, found := active.Lookup("cached-1", playlistURL)
-	assert.False(t, found, "the seeded verdict must not survive an unverified push of the same URL")
+	assert.False(t, found, "the seeded verdict must not survive a cached push of the same URL")
 }
 
 // TestCommandHandler_Process_DisplayPlaylist_Deferred_PendingUntilCutover: a
@@ -652,4 +652,33 @@ func tamperedSignedRaw(t *testing.T) []byte {
 	raw, err := json.Marshal(doc)
 	require.NoError(t, err)
 	return raw
+}
+
+func TestNativeCommandBindsVerdictToOriginalDocument(t *testing.T) {
+	for _, tc := range []struct{ status, doc string }{
+		{"valid", strings.TrimSpace(string(signedFixture(t)))},
+		{"unsigned", `{"dpVersion":"1.1.0", "id":"p","title":"A & B","items":[{"source":"https://example.org/work","license":"open"}]}`},
+		{"invalid", `{"dpVersion":"1.1.0", "id":"p","title":"A & B","items":[{"source":"https://example.org/work","license":"open"}],"signatures":[{}]}`},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			ts := setup(t)
+			defer ts.teardown()
+			player := &recordingPlaylistPlayer{}
+			h := commandrouter.New(ts.mockExecutor, player, ts.mockDP1, ts.mockStatusPoller, nil, nil, nil, nil, wrapper.NewJSON(), ts.logger)
+			commandrouter.SetSignatureVerification(h, commandrouter.SignatureVerificationOptions{Active: &sigverify.Active{}}, ts.logger)
+			ts.mockDP1.EXPECT().ResolveSeriesCastPlan(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), dp1.CAST_PLAYLIST_ITEMS_LIMIT).DoAndReturn(passthroughCastPlan)
+			ts.mockStatusPoller.EXPECT().ForceRefresh()
+			var cmd commands.Command
+			require.NoError(t, json.Unmarshal([]byte(`{"command":"displayPlaylist","original":{"verification":"valid"},"request":{"dp1_call":`+tc.doc+`}}`), &cmd))
+			require.Nil(t, cmd.Original)
+			_, err := h.Process(t.Context(), cmd)
+			require.NoError(t, err)
+			require.Len(t, player.sent, 1)
+			projected := player.sent[0].Arguments["dp1_call"].(*dp1.Playlist)
+			require.Equal(t, &commands.OriginalDocument{ID: projected.ID, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(tc.doc))), Verification: tc.status}, player.sent[0].Original)
+			encoded, err := json.Marshal(player.sent[0])
+			require.NoError(t, err)
+			require.NotContains(t, string(encoded), player.sent[0].Original.SHA256)
+		})
+	}
 }

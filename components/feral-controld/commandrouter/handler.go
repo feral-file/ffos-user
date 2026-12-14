@@ -942,10 +942,8 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 					// doc). This is a "last known good" copy, not a live
 					// re-resolution: it will not reflect anything
 					// published at url after it was downloaded, and it
-					// carries NO signature verdict — the saved body is a
-					// typed, hydrated re-marshal, not the signed bytes
-					// (see loadCachedPlaylistForURL's doc) — so the reply
-					// and player_status omit signatureStatus for it.
+					// may have been rewritten. Public replies and player_status
+					// omit signatureStatus even when the stored bytes verify.
 					cachedPlaylist, cachedPlan, cacheErr := h.loadCachedPlaylistForURL(ctx, url)
 					if cacheErr != nil {
 						return nil, err
@@ -988,7 +986,8 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 				// know, and a signer covered every field, so verifying the
 				// struct would misreport an honest document as tampered. Also
 				// before dynamic hydration below, which rewrites items.
-				checks := checkInlineDocument(h.logger, h.json, playlistBytes, h.verifySignatures && !isCapsuleCast(ctx))
+				original := capsuleOriginal(ctx)
+				checks := checkInlineDocument(h.logger, h.json, playlistBytes, h.verifySignatures && original == nil)
 				if checks.ratingErr != nil {
 					// Pointers only: the validator's message can quote the
 					// offending value, and this error is returned verbatim to
@@ -1007,9 +1006,10 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 					return nil, fmt.Errorf("failed to unmarshal playlist: %w", checks.decodeErr)
 				}
 				playlist = checks.playlist
-				if checks.verdict != nil {
-					playlist.Verification = checks.verdict
+				if original == nil {
+					original = playlistBytes
 				}
+				playlist.BindOriginal(original, checks.verdict)
 
 				if playlist.HasDynamicContent() {
 					schedulerSource = playlistschedule.Source{DynamicPlaylist: playlist}
@@ -1075,6 +1075,9 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 			// with (feralfile-bot F1 on PR #454, 2026-11-10).
 			if isRecast {
 				schedulerSource = recastSource
+				// Re-narrowing creates a synthetic unsigned document. Keep the
+				// publisher identity of the original cast, if it had one.
+				playlist.Original = command.Original
 			}
 
 			// Signature verdict (#307). Logged once here, reported on the
@@ -1236,7 +1239,7 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 			// (see that comment). err must be assigned, not just returned,
 			// so the deferred playback-failure accounting above records the
 			// rejection.
-			if h.mediaHealth != nil && playlist != nil && len(playlist.Items) > 0 && !isCapsuleCast(ctx) {
+			if h.mediaHealth != nil && playlist != nil && len(playlist.Items) > 0 && capsuleOriginal(ctx) == nil {
 				sources := make([]string, 0, len(playlist.Items))
 				// scheduledPlaylist: any item carrying displayAt makes this
 				// a scheduler-filtered playlist, and the probe would see
@@ -1505,6 +1508,7 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 		var castVerdict *sigverify.Verdict
 		var castPlaylistID string
 		if commandType == commands.CMD_DISPLAY_PLAYLIST && playlist != nil {
+			command.Original = playlist.Original
 			castVerdict = playlist.Verification
 			castPlaylistID = playlist.ID
 		}

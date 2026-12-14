@@ -174,11 +174,11 @@ func TestCommandHandler_SetSeriesPlayback_RecastsTheCurrentlyDisplayedSeries(t *
 	defer ctrl.Finish()
 
 	mockExecutor := newRoutableExecutor(ctrl)
-	mockCDP := mocks.NewMockCDP(ctrl)
+	player := &recordingPlaylistPlayer{}
 	mockDP1 := mocks.NewMockDP1(ctrl)
 	mockStatusPoller := mocks.NewMockStatusPoller(ctrl)
 	logger := zaptest.NewLogger(t)
-	handler := commandrouter.New(mockExecutor, mocks.CommandSender{CDP: mockCDP}, mockDP1, mockStatusPoller, nil, nil, nil, nil, wrapper.NewJSON(), logger)
+	handler := commandrouter.New(mockExecutor, player, mockDP1, mockStatusPoller, nil, nil, nil, nil, wrapper.NewJSON(), logger)
 	commandrouter.SetSeriesPlayback(handler, newSeriesPlaybackStore(t), logger)
 
 	// Representative is deliberately a different item than editions[0]: it
@@ -210,15 +210,6 @@ func TestCommandHandler_SetSeriesPlayback_RecastsTheCurrentlyDisplayedSeries(t *
 		}).
 		AnyTimes()
 
-	var expressions []string
-	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
-		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
-			expr, _ := params["expression"].(string)
-			expressions = append(expressions, expr)
-			return playerOkResponse(), nil
-		}).
-		Times(2)
 	mockStatusPoller.EXPECT().ForceRefresh().Times(2)
 
 	playlistMap := map[string]interface{}{
@@ -239,8 +230,8 @@ func TestCommandHandler_SetSeriesPlayback_RecastsTheCurrentlyDisplayedSeries(t *
 		Arguments: map[string]interface{}{"dp1_call": playlistMap},
 	})
 	require.NoError(t, err)
-	require.Len(t, expressions, 1)
-	assert.Len(t, castedItems(t, expressions[0]), 3, "no device override yet; the default (full) displays every edition")
+	require.Len(t, player.sent, 1)
+	assert.Len(t, player.sent[0].Arguments["dp1_call"].(*dp1.Playlist).Items, 3, "no device override yet; the default (full) displays every edition")
 
 	result, err := handler.Process(context.Background(), commands.Command{
 		Type:      commands.CMD_SET_SERIES_PLAYBACK,
@@ -249,10 +240,12 @@ func TestCommandHandler_SetSeriesPlayback_RecastsTheCurrentlyDisplayedSeries(t *
 	require.NoError(t, err)
 	assert.Equal(t, true, result.(map[string]interface{})["ok"])
 
-	require.Len(t, expressions, 2, "setSeriesPlayback must re-display the currently displayed series")
-	narrowed := castedItems(t, expressions[1])
+	require.Len(t, player.sent, 2, "setSeriesPlayback must re-display the currently displayed series")
+	require.NotNil(t, player.sent[0].Original)
+	require.Equal(t, player.sent[0].Original, player.sent[1].Original, "changing the series mode must retain the publisher document")
+	narrowed := player.sent[1].Arguments["dp1_call"].(*dp1.Playlist).Items
 	require.Len(t, narrowed, 1, "the new device override (first) must narrow the re-display to the representative")
-	assert.Equal(t, "item-series", narrowed[0]["id"], "first must display the document's own representative, not the catalog's first-returned edition")
+	assert.Equal(t, "item-series", narrowed[0].ID, "first must display the document's own representative, not the catalog's first-returned edition")
 }
 
 // TestCommandHandler_SetSeriesPlayback_RecastToRandomPushesTheChosenPickToTheRecorder

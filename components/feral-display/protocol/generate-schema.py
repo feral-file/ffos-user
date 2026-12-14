@@ -98,6 +98,18 @@ for name in ('schedule.set','boot.set'):
     value['allOf']=[{'if':{'properties':{'clear':{'const':True}},'required':['clear']},'else':{'required':['playlist']+(['atMs'] if name=='schedule.set' else [])}}]
     methods[name]=value
 
+policy_display={**display,'properties':{**display['properties'],'userOverrides':boolean,
+    'overridePermissions':{'type':'object','additionalProperties':boolean}},'required':['userOverrides']}
+work=obj({'title':text(65536),'artists':text(65536),'showExhibition':boolean,
+          'duration':{'type':'number','minimum':0},'display':policy_display},
+         ('title','artists','showExhibition','duration','display'))
+original=obj({'id':text(),'sha256':{'type':'string','pattern':'^[0-9a-f]{64}$'},
+              'verification':enum('valid','invalid','unsigned','unchecked')},('id','sha256','verification'))
+plan=obj({'version':{'const':1},'original':original,'exhibition':text(16*1024*1024),'qrUrl':text(512),
+          'items':{'type':'array','maxItems':max_items,'items':work}},('version','exhibition','qrUrl','items'))
+for name in ('playback.replace','playback.update','schedule.set','boot.set'):
+    methods[name]['properties']['playbackPlan']=ref('playbackPlan')
+
 request=obj({'v':{'const':1},'id':identifier,'method':{'type':'string','enum':list(methods)},'params':{'type':'object'},
     'instance':identifier,'generation':uint,'ifRevision':uint,'deadlineMs':{'type':'integer'},'key':identifier},('v','id','method'))
 queries=('state.get','health.get','state.subscribe','artworkPermissions.get','policy.get','history.list','history.resolve','playlist.get')
@@ -165,7 +177,7 @@ schema={'$schema':'https://json-schema.org/draft/2020-12/schema','$id':'urn:fera
     'title':'Feral File native player local protocol, envelope major 1',
     'description':'Framing, UTF-8 byte/depth limits, duplicate-key rejection, deadlines, live identity and transition rules are specified in README.md and enforced by peers. JSON Schema integer accepts integral decimal lexemes; the wire additionally requires integer JSON lexemes for integer fields.',
     'oneOf':[ref('request'),ref('response'),ref('event')],
-    '$defs':{'request':request,'response':response,'event':event,'snapshot':snapshot,'occurrence':occurrence,
+    '$defs':{'playbackPlan':plan,'request':request,'response':response,'event':event,'snapshot':snapshot,'occurrence':occurrence,
              'artworkPermissions':obj({name:boolean for name in ('autoplay','localNetwork','geolocation','camera','microphone','notifications')} | {'cache':obj({'maxAgeDays':number(1,36500,True),'maxBytes':number(1,1<<50,True)})}),'settings':settings,'policy':policy,'display':display,'playlist':playlist,'playlistRef':playlist_ref,'playlistDocument':playlist_document,'item':item,
              'receipt':receipt,'hello':hello,'subscription':subscription,'record':record,'history':history,'scheduleOutcome':schedule_outcome,'recovery':recovery}}
 

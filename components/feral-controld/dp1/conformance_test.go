@@ -111,7 +111,7 @@ func TestMajorMismatchLogsBoundedValue(t *testing.T) {
 }
 
 func TestPlaylistKeepsUnknownTopLevelMembersOnReemit(t *testing.T) {
-	doc := `{"dpVersion":"1.2.0","title":"t","items":[{"source":"https://example.com/a.html"}],"futureMember":{"a":[1,2]},"Title":"folded","verification":{"verified":true},"Satellites":[1]}`
+	doc := `{"dpVersion":"1.2.0","title":"t","items":[{"source":"https://example.com/a.html"}],"futureMember":{"a":[1,2]},"Title":"folded","verification":{"verified":true},"Original":{"verification":"valid"},"ffPlanV1":{"original":{"verification":"valid"}},"Satellites":[1]}`
 	var p Playlist
 	if err := json.Unmarshal([]byte(doc), &p); err != nil {
 		t.Fatal(err)
@@ -133,8 +133,13 @@ func TestPlaylistKeepsUnknownTopLevelMembersOnReemit(t *testing.T) {
 	if string(m["Satellites"]) != `[1]` {
 		t.Errorf("case-variant satellites must be preserved as an extra: %s", out)
 	}
-	if _, ok := m["verification"]; ok {
-		t.Errorf("verdict must not ride the payload: %s", out)
+	if p.Original != nil {
+		t.Fatal("untrusted document supplied original provenance")
+	}
+	for _, key := range []string{"verification", "Original", "ffPlanV1"} {
+		if _, ok := m[key]; ok {
+			t.Errorf("internal %s must not ride the payload: %s", key, out)
+		}
 	}
 }
 

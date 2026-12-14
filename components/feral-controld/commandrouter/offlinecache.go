@@ -864,6 +864,9 @@ func (h *handler) loadCachedPlaylistForURL(ctx context.Context, url string) (*dp
 	if err := h.json.Unmarshal(raw, &playlist); err != nil {
 		return nil, dp1.CastPlan{}, fmt.Errorf("offline cache: parse cached playlist for %s: %w", url, err)
 	}
+	if h.verifySignatures {
+		playlist.BindCachedOriginal(raw)
+	}
 	mode := h.currentSeriesPlaybackMode()
 	plan := h.dp1.ResolveSeriesCastPlan(ctx, *playlist, raw, mode, dp1.CAST_PLAYLIST_ITEMS_LIMIT)
 	playlist.Items = plan.Narrow(mode)

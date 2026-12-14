@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -339,5 +340,40 @@ func TestNativeStatusReportsPlayOrderWhileShuffled(t *testing.T) {
 				t.Fatalf("playlist document must stay in document order, got %q first", got.Playlist.Items[0].ID)
 			}
 		})
+	}
+}
+
+func TestNativePlanProvenanceFollowsPresentedDocumentAndPeer(t *testing.T) {
+	s := nativeSnapshot()
+	s.PresentedPlaylistRef = &playerlink.PlaylistRef{Digest: "outgoing"}
+	const digest = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+	s.PresentedPlaylist = json.RawMessage(`{"id":"outgoing","ffPlanV1":{"version":1,"original":{"id":"poster","sha256":"` + digest + `","verification":"valid"}},"items":[{"source":"https://example.org/same"}]}`)
+	source := &scriptedSnapshots{next: s}
+	player := &NativePlayer{Source: source}
+	for _, supported := range []bool{false, true, false} {
+		source.next.PlaybackPlanV1 = supported
+		got, err := player.FetchPlayerStatus(t.Context())
+		require.NoError(t, err)
+		if supported {
+			require.NotNil(t, got.Playlist.Original)
+			require.Equal(t, digest, got.Playlist.Original.SHA256)
+			require.Equal(t, "poster", got.Playlist.Original.ID)
+			require.Equal(t, "valid", got.Playlist.Original.Verification)
+		} else {
+			require.Nil(t, got.Playlist.Original)
+		}
+		require.Nil(t, got.SignatureStatus)
+		encoded, err := json.Marshal(got)
+		require.NoError(t, err)
+		require.NotContains(t, string(encoded), "ffPlanV1")
+		require.NotContains(t, string(encoded), digest)
+	}
+	s.PlaybackPlanV1 = true
+	for _, replacement := range [][2]string{{"ffPlanV1", "FFPLANV1"}, {digest, "invalid-digest"}, {"valid", "unsupported"}, {`"version":1`, `"version":2`}} {
+		bad := s
+		bad.PresentedPlaylist = json.RawMessage(strings.Replace(string(s.PresentedPlaylist), replacement[0], replacement[1], 1))
+		got, err := NativePlayerStatus(bad)
+		require.NoError(t, err)
+		require.Nil(t, got.Playlist.Original)
 	}
 }
