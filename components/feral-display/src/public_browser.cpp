@@ -159,6 +159,8 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
                     cache_key.data(), cache_bytes.data(), cache_days.data(), const_cast<char*>((capture_ ? capture_->root : bundle_root_).c_str()),
                     const_cast<char*>(software_video_ ? "software-video" : "hardware-video"),
                     nullptr};
+    // The launcher binds these same pads (sandbox.cpp); read them just before.
+    gamepads_ = gamepad_nodes();
     int rc = posix_spawn(&pid_, launcher.c_str(), &actions, &attr, args, environ);
     posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);

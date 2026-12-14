@@ -8,6 +8,7 @@
 
 #include "ff/browser_surface.h"
 #include "ff/cache_client.hpp"
+#include "ff/gamepads.hpp"
 #include "ff/input.hpp"
 #include "ff/presentation.hpp"
 
@@ -53,6 +54,11 @@ class PublicBrowser {
   // video_decode_fallback.hpp). The host remembers the work and rebuilds the
   // client for the same occurrence with software decoding.
   bool needs_software_video() const { return software_video_needed_; }
+  // The pads this worker's sandbox was given at launch. A web work whose pads
+  // fall behind the connected ones (gamepad_arrived) is rebuilt for the same
+  // occurrence; bundled renderers, decorations and captures never are.
+  const std::vector<GamepadNode>& gamepads() const { return gamepads_; }
+  bool reads_gamepads() const { return !bundled_ && !decoration_ && !capture_; }
   FramePair frames;
   const std::string id;
 
@@ -66,6 +72,7 @@ class PublicBrowser {
   pid_t pid_ = -1;
   Json streams_;
   std::shared_ptr<const CaptureSnapshot> capture_;
+  std::vector<GamepadNode> gamepads_;
   std::chrono::steady_clock::time_point loaded_at_;
   std::optional<std::chrono::steady_clock::time_point> resize_started_at_;
   int writer_ = -1, reader_ = -1;

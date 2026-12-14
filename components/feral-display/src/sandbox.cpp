@@ -96,8 +96,8 @@ int launch_sandbox(int argc, char** argv) {
       append(args, {"--bind", argv[2], "/profile", "--setenv", "AMD_DEBUG", "nodcc"});
       // Gamepads connected when the work starts, and nothing else from
       // /dev/input: only the nodes and udev records ff::gamepad_nodes admits.
-      // A pad connected later is seen by the next work.
-      auto pads = ff::gamepad_nodes("/sys/class/input", "/run/udev/data", "/dev/input");
+      // A pad connected later restarts the work (public_main.cpp).
+      auto pads = ff::gamepad_nodes();
       for (const auto& pad : pads) {
         append(args, {"--dev-bind", pad.node.string(), pad.node.string()});
         bind_read_only(args, pad.record);
