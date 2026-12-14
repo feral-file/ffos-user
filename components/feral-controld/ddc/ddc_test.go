@@ -12,7 +12,7 @@ func TestParseDdcPanelAction(t *testing.T) {
 	t.Parallel()
 
 	valid := []string{
-		"brightness", "BRIGHTNESS", "  contrast ", "volume", "mute", "power",
+		"brightness", "BRIGHTNESS", "  contrast ", "volume", "power",
 		string(DdcPanelActionBrightness),
 	}
 	for _, s := range valid {
@@ -25,25 +25,13 @@ func TestParseDdcPanelAction(t *testing.T) {
 		})
 	}
 
-	_, err := ParseDdcPanelAction("gamma")
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid ddcPanelControl action")
-}
-
-func TestParseDdcMuteSetting(t *testing.T) {
-	t.Parallel()
-
-	m, err := ParseDdcMuteSetting("ON")
-	require.NoError(t, err)
-	assert.Equal(t, DdcMuteOn, m)
-
-	m, err = ParseDdcMuteSetting("off")
-	require.NoError(t, err)
-	assert.Equal(t, DdcMuteOff, m)
-
-	_, err = ParseDdcMuteSetting("maybe")
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid mute value")
+	// "mute" is rejected on purpose: it drove VCP 0x8D, which the Toko board
+	// uses for a different function (see the comment on DdcPanelAction).
+	for _, s := range []string{"gamma", "mute"} {
+		_, err := ParseDdcPanelAction(s)
+		assert.Error(t, err, s)
+		assert.Contains(t, err.Error(), "invalid ddcPanelControl action", s)
+	}
 }
 
 func TestParseDdcPowerSetting(t *testing.T) {
@@ -71,7 +59,7 @@ func TestParseDdcutilGetVcpBrief_Continuous(t *testing.T) {
 func TestParseDdcutilGetVcpBrief_SNC(t *testing.T) {
 	t.Parallel()
 
-	_, p, err := parseDdcutilGetVcpBriefLine("VCP 8D SNC x02\n")
+	_, p, err := parseDdcutilGetVcpBriefLine("VCP D6 SNC x02\n")
 	require.NoError(t, err)
 	assert.Equal(t, ddcBriefSNC, p.Kind)
 	assert.Equal(t, 2, p.SL)
@@ -89,8 +77,9 @@ func TestParseDdcutilGetVcpBrief_CNC(t *testing.T) {
 }
 
 // Real FF1 output: ddcutil --noverify getvcp --brief 8d  ->  VCP 8D CNC x00 x01 x00 x01
-// Brief CNC order is mh ml sh sl; we use the last byte as SL for mute mapping.
-func TestParseDdcutilGetVcpBrief_FF1MuteCNC(t *testing.T) {
+// Brief CNC order is mh ml sh sl; the last byte is SL (what SNC-style
+// mappings such as power read).
+func TestParseDdcutilGetVcpBrief_FF1CNCSingleByte(t *testing.T) {
 	t.Parallel()
 
 	_, p, err := parseDdcutilGetVcpBriefLine("VCP 8D CNC x00 x01 x00 x01\n")
@@ -99,10 +88,6 @@ func TestParseDdcutilGetVcpBrief_FF1MuteCNC(t *testing.T) {
 	assert.Equal(t, 1, p.Max)
 	assert.Equal(t, 1, p.Current)
 	assert.Equal(t, 0x01, p.SL)
-
-	mute, ok := ddcMuteFromSL(p.SL)
-	require.True(t, ok)
-	assert.Equal(t, "on", mute)
 }
 
 // Real FF1: ddcutil --noverify getvcp --brief 62  ->  VCP 62 CNC x00 x64 x00 x00

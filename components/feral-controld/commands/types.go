@@ -248,7 +248,7 @@ const (
 	CMD_CLOSE_MINT_PAIRING_SESSION Type = "closeMintPairingSession"
 	CMD_MINT_PAIRING_APPROVAL      Type = "mintPairingApprovalDecision"
 	// CMD_DDC_PANEL_CONTROL drives the attached panel over DDC via ddcutil (brightness, contrast,
-	// speaker volume, mute, and power). One JSON command type; request body selects the operation.
+	// speaker volume, and power; no mute, see ddc.DdcPanelAction). One JSON command type; request body selects the operation.
 	CMD_DDC_PANEL_CONTROL Type = "ddcPanelControl"
 	// CMD_DDC_PANEL_STATUS reads the same VCPs as ddcPanelControl via ddcutil getvcp --brief.
 	CMD_DDC_PANEL_STATUS Type = "ddcPanelStatus"
