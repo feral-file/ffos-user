@@ -59,7 +59,11 @@ operator dispatches `feral-file/ffos` workflow `build-image-to-cf.yml` on
   `contract.chainId` (#579); LAN-open input to the work on screen (#575); the
   DIMM thermal hold and hwmon temperatures (#578); first play and WebGL video
   across seeks (#581); the factory test's stress test and artwork load,
-  measured, as menu items 10 and 11 (#577).
+  measured, as menu items 10 and 11 (#577); DDC panel mute removed from
+  controld and the factory check, because VCP 0x8D is a different function on
+  the Toko board: `ddcPanelControl` `mute` now fails as an unknown action
+  (ff-cli `panel --mute` too), `ddcPanelStatus` and the factory record no
+  longer carry `mute`, and units no longer get 8D written to 2 (this PR).
 - **Update flags.** `update_min_version: true` matches the earlier Staging
   builds. The Production request keeps all three `false`.
 - **Before promoting to `release`.** Bench the Staging image:

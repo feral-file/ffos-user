@@ -57,13 +57,16 @@ STATUS="" DETAIL="" DATA=null
 # ships at whatever its driver board happened to hold: two batch 2 units on one
 # line read 95 and 90.
 SHIP_BRIGHTNESS=95
-# The same holds for the board's contrast and for its own speaker volume and
-# mute (separate from the unit's volume, which FF OS sets at every boot): a
-# unit ships with what the board holds. These are what both batch 2 units read
-# held, as percentages of the panel's range; mute 2 is "not muted" (MCCS).
+# The same holds for the board's contrast and for its own speaker volume
+# (separate from the unit's volume, which FF OS sets at every boot): a unit
+# ships with what the board holds. These are what both batch 2 units read
+# held, as percentages of the panel's range.
+# VCP 8D is deliberately neither set nor read: it is MCCS "audio mute", but
+# the Toko driver board uses it for a different function, so a "mute off"
+# write there changed something else (owner, 2026-12-14). feral-controld
+# dropped its 8D mute for the same reason; do not add it back here.
 SHIP_CONTRAST=50
 SHIP_PANEL_VOLUME=100
-SHIP_MUTE=2
 BRIGHTNESS_RESTORE=""                         # the level the panel is owed: its shipping level
 AUDIO_SINK="" AUDIO_VOLUMES="" AUDIO_MUTE=""  # the sink's state to put back
 AUDIO_LEVEL=""                                # what audio_take played at
@@ -160,8 +163,8 @@ ddc_read() {
   echo "?"
 }
 
-# panel_defaults: put the contrast and the board's own speaker volume and mute
-# at their shipping values. A code the panel does not answer for is left alone
+# panel_defaults: put the contrast and the board's own speaker volume at their
+# shipping values. A code the panel does not answer for is left alone
 # (a bench monitor); one it answers for and will not take is named in
 # DEFAULTS_BAD_EN / DEFAULTS_BAD_ZH, and the check fails on it.
 panel_defaults() {
@@ -181,35 +184,26 @@ panel_defaults() {
 12 $SHIP_CONTRAST contrast 对比度
 62 $SHIP_PANEL_VOLUME panel-volume 屏幕音量
 EOF
-  r=$(ddc_read 8D)
-  if [[ "$r" =~ ^x[0-9A-Fa-f]+$ ]] && [ "$((16#${r#x}))" != "$SHIP_MUTE" ]; then
-    ddc_setvcp 8D "$SHIP_MUTE" || true
-    r=$(ddc_read 8D)
-    if ! [[ "$r" =~ ^x[0-9A-Fa-f]+$ ]] || [ "$((16#${r#x}))" != "$SHIP_MUTE" ]; then
-      DEFAULTS_BAD_EN+="${DEFAULTS_BAD_EN:+, }mute off (reads $r)" DEFAULTS_BAD_ZH+="${DEFAULTS_BAD_ZH:+，}取消静音（读到 $r）"
-    fi
-  fi
 }
 
 # panel_settings: the settings the panel holds besides brightness, as the unit
 # leaves the check. The color preset and gains are read and never set. The reading says what state a unit was measured and shipped
 # in; a unit whose white looks wrong is first compared with it.
 # VCP 12 contrast, 14 color preset, 16/18/1A red/green/blue gain, 62 the
-# board's speaker volume, 8D its mute (the board's command list, Canon
-# raw/datasheets). Sets SETTINGS_EN, SETTINGS_ZH and
+# board's speaker volume (the board's command list, Canon raw/datasheets). Sets SETTINGS_EN, SETTINGS_ZH and
 # SETTINGS_JSON.
 panel_settings() {
-  local contrast preset r g b volume mute
+  local contrast preset r g b volume
   contrast=$(ddc_read 12) preset=$(ddc_read 14) r=$(ddc_read 16) g=$(ddc_read 18) b=$(ddc_read 1A)
-  volume=$(ddc_read 62) mute=$(ddc_read 8D)
-  SETTINGS_EN="contrast $contrast, color preset $preset, gain R $r G $g B $b, panel volume $volume, mute $mute"
-  SETTINGS_ZH="对比度 $contrast，色温预设 $preset，增益 红 $r 绿 $g 蓝 $b，屏幕音量 $volume，静音 $mute"
+  volume=$(ddc_read 62)
+  SETTINGS_EN="contrast $contrast, color preset $preset, gain R $r G $g B $b, panel volume $volume"
+  SETTINGS_ZH="对比度 $contrast，色温预设 $preset，增益 红 $r 绿 $g 蓝 $b，屏幕音量 $volume"
   SETTINGS_JSON=$(jq -n --arg contrast "$contrast" --arg preset "$preset" --arg r "$r" --arg g "$g" --arg b "$b" \
-    --arg volume "$volume" --arg mute "$mute" '
+    --arg volume "$volume" '
     def level: if test("^[0-9]+/[0-9]+$") then (split("/") | {value: (.[0] | tonumber), max: (.[1] | tonumber)}) else null end;
     {contrast: ($contrast | level), color_preset: (if $preset == "?" then null else $preset end),
      gain: {red: ($r | level), green: ($g | level), blue: ($b | level)},
-     panel_volume: ($volume | level), mute: (if $mute == "?" then null else $mute end)}' 2>/dev/null) || SETTINGS_JSON=null
+     panel_volume: ($volume | level)}' 2>/dev/null) || SETTINGS_JSON=null
 }
 
 # ship_settings: put the panel at the settings it ships with (brightness

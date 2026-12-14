@@ -169,7 +169,7 @@ Screenshot capture uses a separate, short-lived CDP connection so it cannot mono
 
 ### Panel control: DDC/CI via `ddcutil`
 
-`feral-controld`'s `devicectl` executor drives the attached panel over DDC/CI using the `ddcutil` CLI. Remote or hub commands `ddcPanelControl` and `ddcPanelStatus` map to brightness, contrast, speaker volume, mute, and power VCPs on the default display; the helper wraps `ddcutil` with a lightweight retry/recovery run when the tool reports display-not-found or missing VCP output.
+`feral-controld`'s `devicectl` executor drives the attached panel over DDC/CI using the `ddcutil` CLI. Remote or hub commands `ddcPanelControl` and `ddcPanelStatus` map to brightness, contrast, speaker volume, and power VCPs on the default display (there is no mute: MCCS VCP 0x8D is a different function on the Toko driver board, so neither controld nor the factory checks touch it; set volume 0 to silence the panel speaker); the helper wraps `ddcutil` with a lightweight retry/recovery run when the tool reports display-not-found or missing VCP output.
 
 ### Mobile provisioning: SoftAP + captive portal
 

@@ -92,7 +92,7 @@ type exitError struct{}
 
 func (e *exitError) Error() string { return "exit status 1" }
 
-const healthyVcpOutput = "VCP 10 C 50 100\nVCP 12 C 30 100\nVCP 62 C 15 100\nVCP 8D SNC x01\nVCP D6 SNC x01\n"
+const healthyVcpOutput = "VCP 10 C 50 100\nVCP 12 C 30 100\nVCP 62 C 15 100\nVCP D6 SNC x01\n"
 
 // replyHealthy answers detect and getvcp like a DDC-capable panel.
 func replyHealthy(argv []string) ([]byte, error) {

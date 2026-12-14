@@ -1625,26 +1625,19 @@ Examples:
 }
 ```
 
-```json
-{
-  "messageID": "msg-ddc-2",
-  "message": {
-    "command": "ddcPanelControl",
-    "request": {
-      "action": "mute",
-      "value": "on"
-    }
-  }
-}
-```
-
 Supported actions:
 
 - `brightness`: integer `0..100`
 - `contrast`: integer `0..100`
-- `volume`: integer `0..100`
-- `mute`: string `on` or `off`
+- `volume`: integer `0..100` (VCP 0x62; `0` silences the panel's own
+  speaker)
 - `power`: string `standby`, `off`, or `on`
+
+There is no `mute` action, and `ddcPanelStatus` has no `mute` field. Both
+used MCCS VCP 0x8D, which the Toko driver board uses for a different function,
+so a mute request changed something else and the status read that other
+function back as on/off. A `mute` request now fails as an unknown action. The
+Art Computer's own mute is system audio (`toggleMute`).
 
 Current success response: `{"ok": true}`.
 
@@ -1685,7 +1678,6 @@ Current success response:
     "brightness": 65,
     "contrast": 70,
     "volume": 40,
-    "mute": "off",
     "power": "on",
     "monitor": "DEL 4098",
     "errors": {

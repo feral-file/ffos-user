@@ -76,15 +76,21 @@ const (
 	DdcPanelActionBrightness DdcPanelAction = "brightness"
 	DdcPanelActionContrast   DdcPanelAction = "contrast"
 	DdcPanelActionVolume     DdcPanelAction = "volume"
-	DdcPanelActionMute       DdcPanelAction = "mute"
 	DdcPanelActionPower      DdcPanelAction = "power"
 )
+
+// There is deliberately no "mute" action. It drove MCCS VCP 0x8D, which the
+// Toko driver board uses for a different function, so a mute request changed
+// something other than audio and the status field read that other function
+// back as on/off. Nothing user-facing sent it (ff-app's mute is system audio
+// via pamixer `toggleMute`), so it was removed rather than emulated over VCP
+// 0x62. To silence the panel's own speaker, set "volume" to 0. Do not re-add
+// a 0x8D mapping without confirming the code on the shipping board.
 
 var knownDdcPanelActions = map[string]DdcPanelAction{
 	string(DdcPanelActionBrightness): DdcPanelActionBrightness,
 	string(DdcPanelActionContrast):   DdcPanelActionContrast,
 	string(DdcPanelActionVolume):     DdcPanelActionVolume,
-	string(DdcPanelActionMute):       DdcPanelActionMute,
 	string(DdcPanelActionPower):      DdcPanelActionPower,
 }
 
@@ -96,29 +102,6 @@ func ParseDdcPanelAction(s string) (DdcPanelAction, error) {
 		return "", fmt.Errorf("invalid ddcPanelControl action %q", s)
 	}
 	return a, nil
-}
-
-// DdcMuteSetting is the discrete mute VCP value for DdcPanelActionMute.
-type DdcMuteSetting string
-
-const (
-	DdcMuteOn  DdcMuteSetting = "on"
-	DdcMuteOff DdcMuteSetting = "off"
-)
-
-var knownDdcMuteSettings = map[string]DdcMuteSetting{
-	string(DdcMuteOn):  DdcMuteOn,
-	string(DdcMuteOff): DdcMuteOff,
-}
-
-// ParseDdcMuteSetting validates mute VCP payload values.
-func ParseDdcMuteSetting(s string) (DdcMuteSetting, error) {
-	key := strings.ToLower(strings.TrimSpace(s))
-	m, ok := knownDdcMuteSettings[key]
-	if !ok {
-		return "", fmt.Errorf("invalid mute value %q: want %q or %q", s, DdcMuteOn, DdcMuteOff)
-	}
-	return m, nil
 }
 
 // DdcPowerSetting is the discrete power VCP value for DdcPanelActionPower.
@@ -151,7 +134,6 @@ const (
 	ddcVCPBrightnessCode = "10"
 	ddcVCPContrastCode   = "12"
 	ddcVCPVolumeCode     = "62"
-	ddcVCPMuteCode       = "8D"
 	ddcVCPPowerCode      = "D6"
 )
 
@@ -175,23 +157,6 @@ func resolveDdcSetVCP(action DdcPanelAction, raw json.RawMessage) (vcpCode, vcpV
 			return "", "", err
 		}
 		return ddcVCPVolumeCode, fmt.Sprintf("%d", n), nil
-	case DdcPanelActionMute:
-		s, err := parseDdcJSONString(raw)
-		if err != nil {
-			return "", "", err
-		}
-		m, err := ParseDdcMuteSetting(s)
-		if err != nil {
-			return "", "", err
-		}
-		switch m {
-		case DdcMuteOn:
-			return ddcVCPMuteCode, "1", nil
-		case DdcMuteOff:
-			return ddcVCPMuteCode, "2", nil
-		default:
-			return "", "", fmt.Errorf("internal: unhandled mute setting %q", m)
-		}
 	case DdcPanelActionPower:
 		s, err := parseDdcJSONString(raw)
 		if err != nil {
@@ -245,7 +210,6 @@ type DdcPanelStatus struct {
 	Brightness *int              `json:"brightness,omitempty"`
 	Contrast   *int              `json:"contrast,omitempty"`
 	Volume     *int              `json:"volume,omitempty"`
-	Mute       *string           `json:"mute,omitempty"`
 	Power      *string           `json:"power,omitempty"`
 	Monitor    *string           `json:"monitor,omitempty"`
 	Errors     map[string]string `json:"errors,omitempty"`
@@ -277,7 +241,7 @@ func parseDdcutilGetVcpBriefLine(line string) (string, ddcBriefParsed, error) {
 	// Example:
 	// - VCP 10 C 50 100
 	// - VCP 62 CNC x00 x64 x00 x32
-	// - VCP 8D SNC x01
+	// - VCP D6 SNC x01
 	// - VCP 84 ERR
 	if len(fields) < 3 || !strings.EqualFold(fields[0], "VCP") {
 		return "", ddcBriefParsed{}, fmt.Errorf("not a VCP brief line: %q", line)
@@ -368,17 +332,6 @@ func parseDdcHexByte(s string) (int, error) {
 	return int(v), nil
 }
 
-func ddcMuteFromSL(sl int) (string, bool) {
-	switch sl {
-	case 0x01:
-		return string(DdcMuteOn), true
-	case 0x02:
-		return string(DdcMuteOff), true
-	default:
-		return "", false
-	}
-}
-
 func ddcPowerFromSL(sl int) (string, bool) {
 	switch sl {
 	case 0x00:
@@ -425,7 +378,6 @@ var ddcPanelStatusQueries = []struct {
 	{field: "brightness", code: ddcVCPBrightnessCode},
 	{field: "contrast", code: ddcVCPContrastCode},
 	{field: "volume", code: ddcVCPVolumeCode},
-	{field: "mute", code: ddcVCPMuteCode},
 	{field: "power", code: ddcVCPPowerCode},
 }
 
@@ -715,7 +667,7 @@ func (p *panelDdc) ApplyControl(ctx context.Context, action DdcPanelAction, valu
 	return nil
 }
 
-// CollectStatus queries brightness, contrast, volume, mute, and power VCPs.
+// CollectStatus queries brightness, contrast, volume, and power VCPs.
 //
 // Never gated: it always runs the pre-tracker collection flow (detect, then
 // the VCP batch with the recovery retry) and always returns a status object,
@@ -788,17 +740,6 @@ func (p *panelDdc) CollectStatus(ctx context.Context) (*DdcPanelStatus, error) {
 				continue
 			}
 			panelStatus.Volume = ddcIntPtr(vol)
-		case "mute":
-			if parsed.Kind != ddcBriefSNC && parsed.Kind != ddcBriefCNC {
-				errs[q.field] = fmt.Sprintf("expected SNC or CNC VCP for mute, got kind %v", parsed.Kind)
-				continue
-			}
-			s, ok := ddcMuteFromSL(parsed.SL)
-			if !ok {
-				errs[q.field] = fmt.Sprintf("unmapped mute SL=0x%02x", parsed.SL)
-				continue
-			}
-			panelStatus.Mute = ddcStringPtr(s)
 		case "power":
 			if parsed.Kind != ddcBriefSNC && parsed.Kind != ddcBriefCNC {
 				errs[q.field] = fmt.Sprintf("expected SNC or CNC VCP for power, got kind %v", parsed.Kind)
