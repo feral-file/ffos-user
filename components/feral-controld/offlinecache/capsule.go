@@ -469,7 +469,7 @@ func (s *service) ImportCapsule(ctx context.Context, archive []byte, sidecar jso
 	record.Capsule.Signature = sidecar
 	blobs[id] = archive
 
-	encoded, err := json.Marshal(record)
+	encoded, err := json.Marshal(itemManifest(record))
 	if err != nil {
 		return nil, err
 	}

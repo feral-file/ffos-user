@@ -8,6 +8,9 @@
 namespace ff {
 struct CaptureSnapshot {
   Json record;
+  // Bound to the same immutable resources as the occurrence. Zero means
+  // no online deadline (including an offline selection).
+  int64_t online_until = 0;
   std::string root, file_entry, entry_mime;
   Json render_item(const Json& signed_item) const {
     auto item = signed_item;

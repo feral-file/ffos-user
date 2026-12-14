@@ -478,11 +478,7 @@ func (s *fsStore) saveItem(rec *ItemRecord) error {
 	if err != nil {
 		return err
 	}
-	var value any = rec
-	if rec.Automatic {
-		value = automaticItemEnvelope{Version: 1, Record: rec}
-	}
-	data, err := s.json.Marshal(value)
+	data, err := s.json.Marshal(itemManifest(rec))
 	if err != nil {
 		return fmt.Errorf("offline cache: marshal item %s: %w", key, err)
 	}

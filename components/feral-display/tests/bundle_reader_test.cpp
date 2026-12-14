@@ -2,6 +2,9 @@
 #include "ff/media_kind.hpp"
 #include <glib.h>
 #include <filesystem>
+#include <cstdlib>
+#include <array>
+#include <vector>
 #include <fstream>
 #include <thread>
 #include <stdexcept>
@@ -31,9 +34,10 @@ int main() {
                  {"freshUntil","2099-01-01T00:00:00Z"},{"redirectTo","work/clip.mp4"}};
   Json record={{"item",{{"source",url}}},{"coverage",{{"complete",true}}},
                {"resources",Json::array({document,clip})},{"automatic",true}};
+  bool online = true;
   auto read=[&](std::string target,Json headers,bool file,bool policy,std::string method="GET",std::shared_ptr<const ff::CaptureSnapshot> capture={}) {
     auto inbox=std::make_shared<ff::CacheInbox>();
-    check(ff::cache_request(inbox,root,"session","request",{{"source",url},{"url",target},{"method",method},{"headers",headers}},file,policy,capture));
+    check(ff::cache_request(inbox,root,"session","request",{{"online",online},{"source",url},{"url",target},{"method",method},{"headers",headers}},file,policy,capture));
     for(int i=0;i<500;++i) {
       auto replies=inbox->take();
       if(!replies.empty()) return replies.front();
@@ -184,5 +188,41 @@ int main() {
   files["entry"] = "https://example.org/foreign";
   std::ofstream(record_file) << files;
   check(!read(url,empty,false,true).error.empty());
+  // Instructions override the legacy heuristic, but never grant egress to a Keep.
+  url = original_url;
+  Json plan={{"online","isolated"},{"offline","isolated"},{"onlineUntil",0},{"web","reject"}};
+  Json keep={{"item",{{"source",url}}},{"resources",Json::array({document})},{"replayV1",plan}};
+  keep["resources"][0].erase("redirectTo");
+  std::ofstream(record_file)<<keep;
+  check(!read(url,empty,false,true).error.empty());
+  keep["replayV1"]["web"]="allow";
+  keep["replayV1"]["online"]="live";
+  std::ofstream(record_file)<<keep;
+  check(!read(url,empty,false,true).error.empty());
+  keep["replayV1"]=nullptr;
+  std::ofstream(record_file)<<keep;
+  check(!read(url,empty,false,true).error.empty());
+
   fs::remove_all(root);
+  if (const char* fixtures=std::getenv("FF_REPLAY_FIXTURES")) {
+    root=fixtures;
+    for (const auto& [name,connected,disconnected] : std::vector<std::array<std::string,3>>{
+        {"keep","isolated","isolated"}, {"fallback","","mixed"}, {"fresh","mixed","mixed"},
+        {"expired","","mixed"}, {"legacy","liveDocument","error"}, {"unknown","error","error"},
+        {"automatic-legacy","",""}}) {
+      url="https://example.com/"+name+"/index.html";
+      for (bool connected_now : {true,false}) {
+        online=connected_now;
+        auto reply=read(url,empty,false,true);
+        const auto& expected=online ? connected : disconnected;
+        std::string mode;
+        try { mode=reply.replay_mode(online); }
+        catch (const ff::Error&) { mode="error"; }
+        if (mode!=expected) throw std::runtime_error(name+" replay mode: "+mode+" "+reply.error);
+        if (mode=="mixed" || mode=="isolated") {
+          check(reply.capture && read(url,empty,false,false,"GET",reply.capture).body=="<html>offline</html>");
+        } else check(!reply.capture);
+      }
+    }
+  }
 }

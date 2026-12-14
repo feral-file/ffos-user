@@ -14,11 +14,36 @@ response headers, an online cast opens the website through the normal live path.
 Offline playback requires a fresh download. Signed capsules and virtual origins
 retain their network isolation.
 Unsupported writes remain coverage misses. A missing analytics POST does not invalidate a
-captured GET. The downloader uses software WebGPU to discover work dependencies. When a
-dedicated worker must remain paused, its entry script can be fetched independently through
-the guarded HTTP client, with the headers and digest from that response. The download
-remains partial because requests inside that worker were unobserved. An explicit download
-can preserve works that the automatic cache declines under the origin’s freshness policy.
+captured GET.
+
+CEF reports settled dependencies through `liveObserved`. Controld downloads
+the observed resources and decides when to refresh or promote a capture.
+Explicit Keep can temporarily cycle uncached works through the same renderer
+under the download overlay. Standalone media needs no browser observation.
+
+## Replay instructions
+
+The playback plan binds a source and optional archive digest. Downloads,
+promotion and clear can occur after a cast, so controld publishes the decision
+with the resources in one atomic rename of `items/<sha256(source)>.json`.
+Display reads this contract at occurrence start, even on cold boot.
+
+`replayV1` sits at the top level for both ordinary and automatic records.
+An automatic website fallback uses
+`{"online":"live","offline":"mixed","onlineUntil":0,"web":"allow"}`.
+
+| Required field | Execution |
+| --- | --- |
+| online | Use live rendering, mixed resources until the deadline, or isolated replay. |
+| offline | Mixed uses available resources with network disabled. Isolated remains isolated. |
+| onlineUntil | Earliest Unix expiry in seconds for online mixed replay. Zero means expired for that mode. |
+| web | Browser actions are `allow`, `live`, `needsRecapture` (live online, error offline) and `reject`. |
+
+The shared resource table carries request identity, redirects, response headers,
+MIME, coverage and content hashes. Display checks source, capsule identity, method,
+header support and isolation before serving bytes. Invalid instructions fail
+closed. Only records without `replayV1` use the pre-upgrade policy adapter.
+Old readers ignore the added field. A save or touch upgrades the record in place.
 
 An occurrence pins its capture manifest and holds temporary hardlinks to the available blobs.
 Retiring the occurrence releases those links. An atomic recapture takes effect on

@@ -19,6 +19,11 @@ another occurrence. Neither a URL nor a slot identifies a presentation.
 Keep the original identity separate from the digest of the executable plan.
 A refresh with different text must invalidate the card cache even for the same URL.
 
+The [replay contract](../docs/OFFLINE.md#replay-instructions) binds the current
+offline resources to that source at occurrence start. Controld publishes the
+online and offline actions with the resource table. Display reports dependencies,
+executes the actions, and enforces isolation without a controller round trip.
+
 ## Playback plan v1
 
 The display advertises `playback.plan.v1` in hello. On that connection,
