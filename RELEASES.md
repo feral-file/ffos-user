@@ -63,7 +63,7 @@ operator dispatches `feral-file/ffos` workflow `build-image-to-cf.yml` on
   controld and the factory check, because VCP 0x8D is a different function on
   the Toko board: `ddcPanelControl` `mute` now fails as an unknown action
   (ff-cli `panel --mute` too), `ddcPanelStatus` and the factory record no
-  longer carry `mute`, and units no longer get 8D written to 2 (this PR).
+  longer carry `mute`, and units no longer get 8D written to 2 (#591).
 - **Update flags.** `update_min_version: true` matches the earlier Staging
   builds. The Production request keeps all three `false`.
 - **Before promoting to `release`.** Bench the Staging image:
