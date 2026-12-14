@@ -221,6 +221,12 @@ int main() {
         if (mode!=expected) throw std::runtime_error(name+" replay mode: "+mode+" "+reply.error);
         if (mode=="mixed" || mode=="isolated") {
           check(reply.capture && read(url,empty,false,false,"GET",reply.capture).body=="<html>offline</html>");
+          if (!online && mode=="mixed") {
+            online=true;
+            check(!read(url,empty,false,false,"GET",reply.capture).error.empty());
+            auto refreshed=read(url,empty,false,true);
+            check(refreshed.replay_mode(true)==connected);
+          }
         } else check(!reply.capture);
       }
     }

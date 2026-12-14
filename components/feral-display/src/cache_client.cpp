@@ -218,7 +218,10 @@ struct Pool {
     const auto& record = capture->record;
     if (!capture->root.empty()) root = capture->root;
     require(record.at("item").at("source") == source, "bundle", "Capture identity mismatch");
-    const bool online = query.value("online", true);
+    // Media opens inherit the selected snapshot. Browser fetches explicitly
+    // report connectivity and cannot reuse an offline grant after reconnect.
+    const bool online = query.value("online", !capture->offline_only);
+    require(!online || !capture->offline_only, "bundle", "Offline capture requires a new online selection");
     if (job.policy) {
       if (!capsule_id.empty()) {
         require(record.contains("capsule") && record.at("capsule").at("archiveSHA256") == capsule_id,
@@ -227,6 +230,7 @@ struct Pool {
       const auto plan = instruction ? *instruction : legacy_replay(record, source);
       const auto& mode = online ? plan.online : plan.offline;
       if (mode == "live") return;
+      if (loaded) loaded->offline_only = !online && mode == "mixed";
       if (online && mode == "mixed") {
         if (plan.until <= std::time(nullptr)) return;
         if (loaded) loaded->online_until = plan.until;
