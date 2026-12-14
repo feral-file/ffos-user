@@ -1896,18 +1896,6 @@ func TestExecutor_DdcPanelControl_Success(t *testing.T) {
 			description: "VCP 0x62 speaker volume",
 		},
 		{
-			name:        "muteOn",
-			payload:     `{"action":"mute","value":"on"}`,
-			wantArgs:    []string{"ddcutil", "--noverify", "setvcp", "--sleep-multiplier", "1.5", "8D", "1"},
-			description: "VCP 0x8D mute on",
-		},
-		{
-			name:        "muteOff",
-			payload:     `{"action":"mute","value":"off"}`,
-			wantArgs:    []string{"ddcutil", "--noverify", "setvcp", "--sleep-multiplier", "1.5", "8D", "2"},
-			description: "VCP 0x8D mute off",
-		},
-		{
 			name:        "powerStandby",
 			payload:     `{"action":"power","value":"standby"}`,
 			wantArgs:    []string{"ddcutil", "--noverify", "setvcp", "--sleep-multiplier", "1.5", "D6", "04"},
@@ -2039,9 +2027,11 @@ func TestExecutor_DdcPanelControl_Errors(t *testing.T) {
 			wantErr: "invalid ddcPanelControl action",
 		},
 		{
-			name:    "muteBadValue",
-			payload: `{"action":"mute","value":"maybe"}`,
-			wantErr: "invalid mute value",
+			// Removed: it drove VCP 0x8D, which the Toko board uses for a
+			// different function. It must be refused before any ddcutil call.
+			name:    "muteRemoved",
+			payload: `{"action":"mute","value":"on"}`,
+			wantErr: "invalid ddcPanelControl action",
 		},
 		{
 			name:    "powerBadValue",
@@ -2140,11 +2130,11 @@ func TestExecutor_DdcPanelStatus_Success(t *testing.T) {
 			CombinedOutput().
 			Return([]byte("Monitor: ASUS : ROG-Strix\n"), nil),
 		ts.mockExec.EXPECT().
-			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "8D", "D6").
+			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "D6").
 			Return(ts.mockExecCmd),
 		ts.mockExecCmd.EXPECT().
 			CombinedOutput().
-			Return([]byte("VCP 10 C 50 100\nVCP 12 C 30 100\nVCP 62 C 15 100\nVCP 8D SNC x01\nVCP D6 SNC x01\n"), nil),
+			Return([]byte("VCP 10 C 50 100\nVCP 12 C 30 100\nVCP 62 C 15 100\nVCP D6 SNC x01\n"), nil),
 	)
 
 	result, err := ts.executor.Execute(ts.ctx, cmd)
@@ -2157,8 +2147,6 @@ func TestExecutor_DdcPanelStatus_Success(t *testing.T) {
 	assert.Equal(t, 30, *st.Contrast)
 	require.NotNil(t, st.Volume)
 	assert.Equal(t, 15, *st.Volume)
-	require.NotNil(t, st.Mute)
-	assert.Equal(t, "on", *st.Mute)
 	require.NotNil(t, st.Power)
 	assert.Equal(t, "on", *st.Power)
 	require.NotNil(t, st.Monitor)
@@ -2187,11 +2175,11 @@ func TestExecutor_DdcPanelStatus_PartialErrors(t *testing.T) {
 			CombinedOutput().
 			Return([]byte("Monitor: ASUS : ROG-Strix\n"), nil),
 		ts.mockExec.EXPECT().
-			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "8D", "D6").
+			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "D6").
 			Return(ts.mockExecCmd),
 		ts.mockExecCmd.EXPECT().
 			CombinedOutput().
-			Return([]byte("VCP 10 C 50 100\nVCP 12 ERR\nVCP 62 C 1 100\nVCP 8D SNC x02\nVCP D6 SNC x99\n"), nil),
+			Return([]byte("VCP 10 C 50 100\nVCP 12 ERR\nVCP 62 C 1 100\nVCP D6 SNC x99\n"), nil),
 	)
 
 	result, err := ts.executor.Execute(ts.ctx, cmd)
@@ -2201,8 +2189,6 @@ func TestExecutor_DdcPanelStatus_PartialErrors(t *testing.T) {
 	require.NotNil(t, st.Brightness)
 	assert.Nil(t, st.Contrast)
 	require.NotNil(t, st.Volume)
-	require.NotNil(t, st.Mute)
-	assert.Equal(t, "off", *st.Mute)
 	assert.Nil(t, st.Power)
 	require.NotNil(t, st.Monitor)
 	assert.Equal(t, "ASUS:ROG-Strix", *st.Monitor)
@@ -2211,7 +2197,7 @@ func TestExecutor_DdcPanelStatus_PartialErrors(t *testing.T) {
 	assert.Contains(t, st.Errors, "power")
 }
 
-func TestExecutor_DdcPanelStatus_OnlyMuteErrWithExitCode(t *testing.T) {
+func TestExecutor_DdcPanelStatus_OnlyPowerErrWithExitCode(t *testing.T) {
 	ts := setup(t)
 	defer ts.teardown()
 
@@ -2224,7 +2210,7 @@ func TestExecutor_DdcPanelStatus_OnlyMuteErrWithExitCode(t *testing.T) {
 		Marshal(cmd.Arguments).
 		Return([]byte(`{}`), nil)
 
-	// Simulate ddcutil emitting usable VCP lines plus ERR for mute, and
+	// Simulate ddcutil emitting usable VCP lines plus ERR for power, and
 	// returning a non-zero exit status.
 	gomock.InOrder(
 		ts.mockExec.EXPECT().
@@ -2234,11 +2220,11 @@ func TestExecutor_DdcPanelStatus_OnlyMuteErrWithExitCode(t *testing.T) {
 			CombinedOutput().
 			Return([]byte("Monitor: DEL : DELL S2721QS\n"), nil),
 		ts.mockExec.EXPECT().
-			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "8D", "D6").
+			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "D6").
 			Return(ts.mockExecCmd),
 		ts.mockExecCmd.EXPECT().
 			CombinedOutput().
-			Return([]byte("VCP 10 C 75 100\nVCP 12 C 75 100\nVCP 62 C 0 100\nVCP 8D ERR\nVCP D6 SNC x01\n"), errors.New("exit status 1")),
+			Return([]byte("VCP 10 C 75 100\nVCP 12 C 75 100\nVCP 62 C 0 100\nVCP D6 ERR\n"), errors.New("exit status 1")),
 		ts.mockExec.EXPECT().
 			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "60", "--brief").
 			Return(ts.mockExecCmd),
@@ -2246,11 +2232,11 @@ func TestExecutor_DdcPanelStatus_OnlyMuteErrWithExitCode(t *testing.T) {
 			CombinedOutput().
 			Return([]byte("getvcp 60 ok"), nil),
 		ts.mockExec.EXPECT().
-			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "8D", "D6").
+			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "D6").
 			Return(ts.mockExecCmd),
 		ts.mockExecCmd.EXPECT().
 			CombinedOutput().
-			Return([]byte("VCP 10 C 75 100\nVCP 12 C 75 100\nVCP 62 C 0 100\nVCP 8D ERR\nVCP D6 SNC x01\n"), errors.New("exit status 1")),
+			Return([]byte("VCP 10 C 75 100\nVCP 12 C 75 100\nVCP 62 C 0 100\nVCP D6 ERR\n"), errors.New("exit status 1")),
 	)
 
 	result, err := ts.executor.Execute(ts.ctx, cmd)
@@ -2264,18 +2250,16 @@ func TestExecutor_DdcPanelStatus_OnlyMuteErrWithExitCode(t *testing.T) {
 	assert.Equal(t, 75, *st.Contrast)
 	require.NotNil(t, st.Volume)
 	assert.Equal(t, 0, *st.Volume)
-	require.NotNil(t, st.Power)
-	assert.Equal(t, "on", *st.Power)
+	assert.Nil(t, st.Power)
 	require.NotNil(t, st.Monitor)
 	assert.Equal(t, "DEL:DELL S2721QS", *st.Monitor)
 
 	require.NotNil(t, st.Errors)
-	// Only mute should report an error; others should be clean.
-	assert.Contains(t, st.Errors, "mute")
+	// Only power should report an error; others should be clean.
+	assert.Contains(t, st.Errors, "power")
 	assert.NotContains(t, st.Errors, "brightness")
 	assert.NotContains(t, st.Errors, "contrast")
 	assert.NotContains(t, st.Errors, "volume")
-	assert.NotContains(t, st.Errors, "power")
 }
 
 func TestExecutor_DdcPanelStatus_RetryDetectOnAnyError(t *testing.T) {
@@ -2299,7 +2283,7 @@ func TestExecutor_DdcPanelStatus_RetryDetectOnAnyError(t *testing.T) {
 			CombinedOutput().
 			Return([]byte("Monitor: ASUS : ROG-Strix\n"), nil),
 		ts.mockExec.EXPECT().
-			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "8D", "D6").
+			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "D6").
 			Return(ts.mockExecCmd),
 		ts.mockExecCmd.EXPECT().
 			CombinedOutput().
@@ -2311,11 +2295,11 @@ func TestExecutor_DdcPanelStatus_RetryDetectOnAnyError(t *testing.T) {
 			CombinedOutput().
 			Return([]byte("getvcp 60 ok"), nil),
 		ts.mockExec.EXPECT().
-			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "8D", "D6").
+			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "D6").
 			Return(ts.mockExecCmd),
 		ts.mockExecCmd.EXPECT().
 			CombinedOutput().
-			Return([]byte("VCP 10 C 50 100\nVCP 12 C 30 100\nVCP 62 C 15 100\nVCP 8D SNC x01\nVCP D6 SNC x01\n"), nil),
+			Return([]byte("VCP 10 C 50 100\nVCP 12 C 30 100\nVCP 62 C 15 100\nVCP D6 SNC x01\n"), nil),
 	)
 
 	result, err := ts.executor.Execute(ts.ctx, cmd)
@@ -2328,8 +2312,6 @@ func TestExecutor_DdcPanelStatus_RetryDetectOnAnyError(t *testing.T) {
 	assert.Equal(t, 30, *st.Contrast)
 	require.NotNil(t, st.Volume)
 	assert.Equal(t, 15, *st.Volume)
-	require.NotNil(t, st.Mute)
-	assert.Equal(t, "on", *st.Mute)
 	require.NotNil(t, st.Power)
 	assert.Equal(t, "on", *st.Power)
 	require.NotNil(t, st.Monitor)
@@ -2358,7 +2340,7 @@ func TestExecutor_DdcPanelStatus_RetryWhenNoVcpLines(t *testing.T) {
 			CombinedOutput().
 			Return([]byte("Monitor: ASUS : ROG-Strix\n"), nil),
 		ts.mockExec.EXPECT().
-			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "8D", "D6").
+			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "D6").
 			Return(ts.mockExecCmd),
 		ts.mockExecCmd.EXPECT().
 			CombinedOutput().
@@ -2371,11 +2353,11 @@ func TestExecutor_DdcPanelStatus_RetryWhenNoVcpLines(t *testing.T) {
 			CombinedOutput().
 			Return([]byte(""), nil),
 		ts.mockExec.EXPECT().
-			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "8D", "D6").
+			CommandContext(ts.ctx, "ddcutil", "--noverify", "getvcp", "--brief", "10", "12", "62", "D6").
 			Return(ts.mockExecCmd),
 		ts.mockExecCmd.EXPECT().
 			CombinedOutput().
-			Return([]byte("VCP 10 C 50 100\nVCP 12 C 30 100\nVCP 62 C 15 100\nVCP 8D SNC x01\nVCP D6 SNC x01\n"), nil),
+			Return([]byte("VCP 10 C 50 100\nVCP 12 C 30 100\nVCP 62 C 15 100\nVCP D6 SNC x01\n"), nil),
 	)
 
 	result, err := ts.executor.Execute(ts.ctx, cmd)
@@ -2388,8 +2370,6 @@ func TestExecutor_DdcPanelStatus_RetryWhenNoVcpLines(t *testing.T) {
 	assert.Equal(t, 30, *st.Contrast)
 	require.NotNil(t, st.Volume)
 	assert.Equal(t, 15, *st.Volume)
-	require.NotNil(t, st.Mute)
-	assert.Equal(t, "on", *st.Mute)
 	require.NotNil(t, st.Power)
 	assert.Equal(t, "on", *st.Power)
 	require.NotNil(t, st.Monitor)
