@@ -1,5 +1,6 @@
 #include <json.hpp>
 #include "ff/cache_path.hpp"
+#include "ff/gamepads.hpp"
 #include <fstream>
 #include <set>
 #include <fcntl.h>
@@ -93,6 +94,15 @@ int launch_sandbox(int argc, char** argv) {
     int lease = -1;
     if (browser) {
       append(args, {"--bind", argv[2], "/profile", "--setenv", "AMD_DEBUG", "nodcc"});
+      // Gamepads connected when the work starts, and nothing else from
+      // /dev/input: only the nodes and udev records ff::gamepad_nodes admits.
+      // A pad connected later is seen by the next work.
+      auto pads = ff::gamepad_nodes("/sys/class/input", "/run/udev/data", "/dev/input");
+      for (const auto& pad : pads) {
+        append(args, {"--dev-bind", pad.node.string(), pad.node.string()});
+        bind_read_only(args, pad.record);
+      }
+      if (!pads.empty()) bind_read_only(args, "/sys/class/input");
       // Web works play sound through the session's PulseAudio server, like
       // the media worker below. The socket is the only path into the runtime
       // directory; capture stays denied by the browser's permission policy.
