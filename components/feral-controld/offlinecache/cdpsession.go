@@ -489,3 +489,26 @@ func (s *cdpSession) dispatchEvent(method, sessionID string, params json.RawMess
 		h(params)
 	}
 }
+
+// fetchEnablePatternAll is Fetch.enable's params: pattern "*" so every
+// request the target makes is paused and routed through the session's
+// Fetch.requestPaused handler. Shared by the capture and media-health
+// render sessions so both arm interception identically.
+func fetchEnablePatternAll() map[string]interface{} {
+	return map[string]interface{}{
+		"patterns": []map[string]interface{}{{"urlPattern": "*"}},
+	}
+}
+
+// targetAttachedEvent is the subset of Target.attachedToTarget we use. The
+// sessionId is the freshly-attached child's flat-mode routing id; the
+// nested targetInfo.type lets us ignore anything that slipped past the
+// auto-attach filter.
+type targetAttachedEvent struct {
+	SessionID  string `json:"sessionId"`
+	TargetInfo struct {
+		TargetID string `json:"targetId"`
+		URL      string `json:"url"`
+		Type     string `json:"type"`
+	} `json:"targetInfo"`
+}

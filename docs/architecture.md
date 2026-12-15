@@ -146,7 +146,8 @@ belongs to watchdog/systemd. Thermal/service warnings never navigate playback.
 `chromium-kiosk.service` retains its operational name but launches the native
 host under Cage. It does not require `feral-player.service`. The ready target
 observes the host socket; controld starts independently for headless provisioning.
-The old CDP client, session/readiness and boot page-recovery code is deleted.
+The old CDP client, session/readiness, boot page-recovery, kiosk Fetch replay
+and its loopback static server (`:8082`) are deleted.
 Historical CDP incident discussions elsewhere
 in this document do not authorize restoring that architecture. The isolated
 offline capture browser remains separate; native cache replay/onchfs bridging is

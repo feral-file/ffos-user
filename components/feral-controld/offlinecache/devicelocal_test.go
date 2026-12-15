@@ -3,7 +3,6 @@ package offlinecache_test
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -101,16 +100,15 @@ func newTestMaterializerWithWeb3(t *testing.T, store offlinecache.Store, onchfsR
 	return m
 }
 
-func TestOnchfsMaterializerWritesARecordReplayServes(t *testing.T) {
-	ts := setupReplay(t, offlinecache.MissPolicyFailClosed)
-	defer ts.ctrl.Finish()
+func TestOnchfsMaterializerWritesARecord(t *testing.T) {
+	store, _ := newTestStore(t)
 	source := onchfsSource(t, "onchfs://"+onchfsTestRoot+"/?fxhash=0x06ec&fxiteration=1")
 	resolver := &fakeOnchfsResolver{tree: onchfsTestTree()}
-	m := newTestMaterializer(t, ts.store, resolver, offlinecache.DeviceLocalMaterializerConfig{})
+	m := newTestMaterializer(t, store, resolver, offlinecache.DeviceLocalMaterializerConfig{})
 
 	items := []dp1playlist.PlaylistItem{{ID: "a", Source: source}, {ID: "b", Source: "https://cdn.example/x.png"}}
 	require.Equal(t, 1, m.Ensure(context.Background(), items, 5*time.Second))
-	rec, err := ts.store.LoadItem(offlinecache.SourceKey(source))
+	rec, err := store.LoadItem(offlinecache.SourceKey(source))
 	require.NoError(t, err)
 	assert.True(t, rec.Automatic, "kept out of the app's Downloads list")
 	assert.True(t, rec.Coverage.Complete)
@@ -119,51 +117,6 @@ func TestOnchfsMaterializerWritesARecordReplayServes(t *testing.T) {
 	// a second Ensure finds the record fresh and reads nothing from chain
 	require.Equal(t, 1, m.Ensure(context.Background(), items, time.Second))
 	assert.Equal(t, int32(1), resolver.calls.Load())
-
-	ts.stubFetchEnable()
-	require.NoError(t, ts.replayer.EnableForPlaylist(context.Background(), []string{source}, false))
-
-	origin := "https://cy46rsmjzxosyd46sunre2rbwglegcmfjqfi4cu3cgj2mvogoeva.onchfs.invalid"
-	serves := []struct {
-		url, method, body, contentType string
-	}{
-		{source, "", "<html>root</html>", "text/html"}, // the entry, seed query included
-		{origin + "/", "", "<html>root</html>", "text/html"},
-		{origin + "/sketch.js", "", "draw()", "application/javascript"},
-		{origin + "/lib/a%20b.js", "", "lib()", "application/javascript"},
-		{origin + "/sub/", "", "<html>sub</html>", "text/html"},
-		{origin + "/data.bin", "", "raw", ""},
-	}
-	for i, s := range serves {
-		done := ts.expectSend("Fetch.fulfillRequest")
-		ts.handler(requestPausedEventWithMethod(t, "r"+string(rune('a'+i)), s.url, s.method))
-		params := awaitSend(t, done)
-		assert.Equal(t, 200, params["responseCode"], s.url)
-		body, err := base64.StdEncoding.DecodeString(params["body"].(string))
-		require.NoError(t, err)
-		assert.Equal(t, s.body, string(body), s.url)
-		ct, has := headerValue(t, params, "Content-Type")
-		assert.Equal(t, s.contentType != "", has, "no Content-Type is invented for %s", s.url)
-		assert.Equal(t, s.contentType, ct, s.url)
-		_, encoded := headerValue(t, params, "Content-Encoding")
-		assert.False(t, encoded, "bodies are stored plain")
-	}
-
-	// the player's cross-origin HEAD probe, with its cache-busting params
-	done := ts.expectSend("Fetch.fulfillRequest")
-	ts.handler(requestPausedEventWithMethod(t, "head", source+"&v=1&x-request=xhr", "HEAD"))
-	params := awaitSend(t, done)
-	assert.Equal(t, 200, params["responseCode"])
-	acao, _ := headerValue(t, params, "Access-Control-Allow-Origin")
-	assert.Equal(t, "*", acao)
-
-	// Anything else on the origin is not part of the work. The record is
-	// Automatic, which makes the scope mixed (EnableForPlaylist), so the
-	// miss continues to the network, where a .invalid host never resolves
-	// (RFC 6761): it fails there, and nothing is fetched.
-	done = ts.expectSend("Fetch.continueRequest")
-	ts.handler(requestPausedEvent(t, "miss", origin+"/missing.js"))
-	awaitSend(t, done)
 }
 
 func TestOnchfsMaterializerEntryShapes(t *testing.T) {
@@ -325,9 +278,9 @@ func TestOnchfsMaterializerStandaloneKeepsItsBudget(t *testing.T) {
 // publication is in progress, so a GC cannot mark before a record is saved
 // and sweep after.
 func TestBootstrapCoreStoreExcludesGCDuringAPublication(t *testing.T) {
-	opts := offlinecache.OptionsFromConfig(nil, "http://127.0.0.1:9222")
+	opts := offlinecache.OptionsFromConfig(nil)
 	opts.RootDir, opts.MaxDiskPercent = t.TempDir(), 0
-	core, _ := offlinecache.BootstrapCore(opts, nil, nil, wrapper.NewOS(), wrapper.NewIO(), wrapper.NewJSON(), wrapper.NewClock(), zaptest.NewLogger(t), true)
+	core, _ := offlinecache.BootstrapCore(opts, wrapper.NewOS(), wrapper.NewJSON(), zaptest.NewLogger(t))
 	pub, ok := core.Store.(interface{ Publish(func() error) error })
 	require.True(t, ok, "the core store is the publish guard")
 
