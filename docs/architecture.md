@@ -146,8 +146,9 @@ belongs to watchdog/systemd. Thermal/service warnings never navigate playback.
 `chromium-kiosk.service` retains its operational name but launches the native
 host under Cage. It does not require `feral-player.service`. The ready target
 observes the host socket; controld starts independently for headless provisioning.
-The old CDP client, session/readiness, boot page-recovery, kiosk Fetch replay
-and its loopback static server (`:8082`) are deleted.
+The old CDP client, session/readiness, boot page-recovery, kiosk Fetch replay,
+its loopback static server (`:8082`), the kiosk User-Agent interceptor and the
+CDP screenshot backend are deleted.
 Historical CDP incident discussions elsewhere
 in this document do not authorize restoring that architecture. The isolated
 offline capture browser remains separate; native cache replay/onchfs bridging is
@@ -155,9 +156,9 @@ still an explicit acceptance gap, not a hidden kiosk CDP dependency.
 
 ### Local device control: LAN hub (port 1111)
 
-`feral-controld` exposes an HTTP server on `0.0.0.0:1111` (`hub` package). Unlike the earlier optional WebSocket hub, the listener now binds **unconditionally** at boot (gated only by the `enableHub` config flag, which defaults on): it is the BLE-replacement LAN recovery channel and must stay reachable whenever there is a link. It exposes `POST /api/cast` (relayer command envelope), `GET /api/status` (legacy, contract `"1"`), `GET /api/v2/status` (the LAN pairing surface, contract `"2"` — old firmware 404s here, which is how the app gates pairability), `GET /api/screenshot` (bounded PNG observation of Chromium), `GET → WS /api/notification`, and `GET /metrics`, all through one shared middleware. See `docs/api-design.md` for the wire surface and the open-LAN caveats above.
+`feral-controld` exposes an HTTP server on `0.0.0.0:1111` (`hub` package). Unlike the earlier optional WebSocket hub, the listener now binds **unconditionally** at boot (gated only by the `enableHub` config flag, which defaults on): it is the BLE-replacement LAN recovery channel and must stay reachable whenever there is a link. It exposes `POST /api/cast` (relayer command envelope), `GET /api/status` (legacy, contract `"1"`), `GET /api/v2/status` (the LAN pairing surface, contract `"2"` — old firmware 404s here, which is how the app gates pairability), `GET /api/screenshot` (bounded PNG of the active Cage output), `GET → WS /api/notification`, and `GET /metrics`, all through one shared middleware. See `docs/api-design.md` for the wire surface and the open-LAN caveats above.
 
-Screenshot capture uses a separate, short-lived CDP connection so it cannot monopolize the persistent command/status connection. The result proves only what Chromium rendered; it does not prove compositor, HDMI, or physical-panel output.
+Screenshot capture reads the active Cage output through `grim`, apart from the player command connection, so a slow capture cannot hold up commands or status. The result proves what the compositor presented; it does not prove HDMI or physical-panel output.
 
 ### Service discovery: mDNS
 
