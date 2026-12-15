@@ -67,5 +67,5 @@ A task in this component is done only when:
 ## Review flow
 1. Prepare a handoff that states what signal or metric behavior changed and who consumes it.
 2. Call out any contract changes, timing assumptions, or downstream compatibility risks.
-3. Run the reviewer loop using `prompts/code-review.md`.
-4. Only commit or ship after the review loop returns `Verdict: accept`.
+3. Run one fresh-context completion review using `prompts/code-review.md`.
+4. The verdict is observability, not a gate (repository `AGENTS.md`, "Shared review contract"): the human change owner decides what to do with each material finding.
