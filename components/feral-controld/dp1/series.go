@@ -148,8 +148,8 @@ const (
 )
 
 // CATALOG_HOSTS is the allowlist validateCatalogEndpoint checks the base URL
-// against, for the same reason FF_INDEXER_HOSTS exists: the answer decides
-// what the screen plays, so the set of servers that may give it is closed.
+// against: the answer decides what the screen plays, so the set of servers
+// that may give it is closed.
 // Both names front the same service and the same /api/v1 shape — production
 // and the Development deployment the app also points at — so the one request
 // buildCatalogEditionsURL builds is valid against either.

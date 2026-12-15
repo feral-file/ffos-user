@@ -22,6 +22,10 @@ import (
 //     characters. Item titles have no limit in the schema;
 //   - an address playlist is `items: []` with the legacy `dynamicQueries`,
 //     where the schema allows an empty list only beside `dynamicQuery`.
+//     Such a playlist still cannot play: the indexer its query names has
+//     been shut down. It is let through here only so resolution refuses it
+//     with ErrLegacyDynamicQueriesUnsupported, which tells the sender why,
+//     instead of a schema error about an empty list.
 //
 // Nothing else is tolerated, and documents fetched from a feed or catalog get
 // none of this.

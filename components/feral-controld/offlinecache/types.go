@@ -344,14 +344,14 @@ type Coverage struct {
 // remote resolver returned (dp1-go mints none), and in the field those
 // ids have been seen changing between resolutions of the same playlist —
 // which is what orphaned id-keyed records. Do not generalize that to
-// "dynamic playlists always regenerate ids": the legacy dynamicQueries/
-// FFIndexer path in dp1.go happens to mint a deterministic UUIDv5 over
-// (contract, chain, tokenNumber). That is an implementation detail of one
-// resolver, not a contract — and the spec above is why neither behavior
-// can be relied on.
+// "dynamic playlists always regenerate ids": the since-removed legacy
+// dynamicQueries/FFIndexer path minted a deterministic UUIDv5 over
+// (contract, chain, tokenNumber). That was an implementation detail of one
+// resolver, not a contract — and the spec above is why no resolver's id
+// behavior can be relied on.
 //
 // The trade-off this accepts, stated plainly: source is mutable where an
-// id may not be. An FFIndexer-resolved item's source is the token's
+// id may not be. A resolved item's source is typically the token's
 // animation_url/image_url, so a CDN migration or a re-rendered preview
 // changes it and orphans the cached record, costing a re-download. That
 // is the correct outcome rather than a regression — the captured bytes
