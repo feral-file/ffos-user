@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	goio "io"
-	"maps"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -19,11 +18,9 @@ import (
 	"github.com/display-protocol/dp1-go/extension/contentrating"
 	"github.com/display-protocol/dp1-go/extension/playlists"
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
-	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
-	ffindexer "github.com/feral-file/ffos-user/components/feral-controld/ff-indexer"
 	"github.com/feral-file/ffos-user/components/feral-controld/sigverify"
 	"github.com/feral-file/ffos-user/components/feral-controld/sleepschedule"
 	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
@@ -114,6 +111,13 @@ var ErrPlaylistInvalid = errors.New("playlistInvalid")
 // validate foreign nodes as DP-1 items and fail with validation noise.
 var ErrUnsupportedItemSchema = errors.New("dynamicQuery: unsupported itemSchema")
 
+// ErrLegacyDynamicQueriesUnsupported marks a playlist that asks for items
+// through the legacy `dynamicQueries` array. Every such query named the Feral
+// File indexer (ff-indexer-v2 GraphQL), which has been shut down, so the
+// playlist is refused by name before any request instead of failing on a
+// network error against a host that no longer answers.
+var ErrLegacyDynamicQueriesUnsupported = errors.New("dynamicQueries: indexer dynamic queries are no longer supported")
+
 const (
 	// MaxPlaylistBodyBytes bounds a playlist document fetched by URL. It is
 	// deliberately LARGER than hub.MAX_REQUEST_BODY_BYTES, which still caps
@@ -146,13 +150,9 @@ const (
 	// with every release is a bound that will be wrong on fielded devices.
 	MaxPlaylistBodyBytes = 16 << 20
 
-	DEFAULT_DURATION             = 300
 	MINIMAL_PLAYLIST_ITEMS_LIMIT = 50
 	MAX_PLAYLIST_ITEMS_LIMIT     = 255
 	CAST_PLAYLIST_ITEMS_LIMIT    = MAX_PLAYLIST_ITEMS_LIMIT
-	// Namespace UUID for generating deterministic UUIDs from token identifiers
-	//nolint:gosec
-	TOKEN_NAMESPACE_UUID = "8c95b1c2-4ef7-4ad9-a89a-84e410c1b4b1"
 
 	// hydrationKeyLimit and hydrationKeyOffset must match placeholder names in dynamicQuery.query
 	// (e.g. {{limit}}, {{offset}}) for spec-compliant playlists.
@@ -160,12 +160,13 @@ const (
 	hydrationKeyOffset = "offset"
 )
 
-// LegacyDynamicQuery is the pre-DP-1-extension shape: a single indexer endpoint plus flat string params.
+// LegacyDynamicQuery is the pre-DP-1-extension shape: a single Feral File
+// indexer endpoint plus flat string params (JSON field "dynamicQueries").
 //
-// --- LEGACY DYNAMIC QUERIES (remove when all playlists use dynamicQuery) ---
-// JSON field: "dynamicQueries" (array). Controld maps this to FFIndexer.QueryTokens (Feral GraphQL).
-// Delete this type, DynamicQueries on Playlist, processDynamicPlaylistLegacy, and the legacy branch
-// in ProcessDynamicPlaylist / ProcessPlaylistURL once migration is complete.
+// It is still decoded only so a playlist carrying it is recognized as dynamic
+// and refused with ErrLegacyDynamicQueriesUnsupported: the indexer it named
+// has been shut down. Decoding it as a plain static playlist instead would
+// show an empty wall with no reason given.
 type LegacyDynamicQuery struct {
 	Endpoint string            `json:"endpoint"`
 	Params   map[string]string `json:"params"`
@@ -174,7 +175,7 @@ type LegacyDynamicQuery struct {
 // Playlist is a DP-1 playlist plus optional dynamic resolution config.
 type Playlist struct {
 	dp1playlist.Playlist
-	// LEGACY: see LegacyDynamicQuery. Omit from JSON when using spec dynamicQuery only.
+	// LEGACY: see LegacyDynamicQuery. Never resolved; its presence is refused.
 	DynamicQueries []LegacyDynamicQuery `json:"dynamicQueries,omitempty"`
 	// Verification is the DP-1 signature verdict computed over the document
 	// bytes this playlist was decoded from (feral-file/ffos-user#307). nil
@@ -289,7 +290,9 @@ func (p Playlist) MarshalJSON() ([]byte, error) {
 	return marshalWithExtra(playlistJSON(p), p.Extra)
 }
 
-// HasDynamicContent returns true when the playlist requests dynamic item resolution (spec or legacy).
+// HasDynamicContent returns true when the playlist requests dynamic item
+// resolution (spec or legacy). A legacy request is reported too so the
+// resolution step refuses it explicitly (ErrLegacyDynamicQueriesUnsupported).
 func (p *Playlist) HasDynamicContent() bool {
 	if p == nil {
 		return false
@@ -384,7 +387,6 @@ type DP1 interface {
 }
 
 type dp1 struct {
-	ffIndexer  ffindexer.FFIndexer
 	httpClient wrapper.HTTPClient
 	json       wrapper.JSON
 	io         wrapper.IO
@@ -403,9 +405,8 @@ type dp1 struct {
 	verify bool
 }
 
-func New(ffIndexer ffindexer.FFIndexer, httpClient wrapper.HTTPClient, json wrapper.JSON, io wrapper.IO, logger *zap.Logger, debug, verify bool) DP1 {
+func New(httpClient wrapper.HTTPClient, json wrapper.JSON, io wrapper.IO, logger *zap.Logger, debug, verify bool) DP1 {
 	return &dp1{
-		ffIndexer:  ffIndexer,
 		httpClient: httpClient,
 		json:       json,
 		io:         io,
@@ -486,10 +487,9 @@ func (d *dp1) ProcessDynamicPlaylist(ctx context.Context, playlist Playlist, min
 	}
 
 	// A dynamically-resolved item can itself name a series: the core
-	// schema's dynamicQuery/legacy answer is not restricted to onChain
-	// items, only buildPlaylistItem's own legacy construction happens to
-	// always produce one. Expand it the same way the curated (non-dynamic)
-	// branch of ProcessPlaylistURL already does, rather than only there.
+	// schema's dynamicQuery answer is not restricted to onChain items.
+	// Expand it the same way the curated (non-dynamic) branch of
+	// ProcessPlaylistURL already does, rather than only there.
 	expanded := d.expandSeriesItems(ctx, *resolved, 0)
 	return &expanded, nil
 }
@@ -540,7 +540,7 @@ func (d *dp1) ProcessDynamicPlaylistForCast(ctx context.Context, playlist Playli
 
 // processDynamicPlaylist resolves the playlist's dynamic query. Every item it
 // returns already carries its device-local onchfs source (onchfs.go): DP-1
-// hydration and the legacy indexer both exit here.
+// hydration exits here.
 func (d *dp1) processDynamicPlaylist(ctx context.Context, playlist Playlist, minimal bool, maxItems int) (*Playlist, error) {
 	resolved, err := d.resolveDynamicPlaylist(ctx, playlist, minimal, maxItems)
 	if err != nil {
@@ -559,8 +559,10 @@ func (d *dp1) resolveDynamicPlaylist(ctx context.Context, playlist Playlist, min
 		return d.processDynamicPlaylistSpec(ctx, playlist, minimal, maxItems)
 	}
 
+	// The legacy array only ever named the Feral File indexer, which has been
+	// shut down. Refuse it by name; never make a request for it.
 	if len(playlist.DynamicQueries) > 0 {
-		return d.processDynamicPlaylistLegacy(ctx, playlist, minimal, maxItems)
+		return nil, ErrLegacyDynamicQueriesUnsupported
 	}
 
 	return nil, fmt.Errorf("playlist has no dynamic query configuration")
@@ -568,9 +570,9 @@ func (d *dp1) resolveDynamicPlaylist(ctx context.Context, playlist Playlist, min
 
 // processDynamicPlaylistSpec resolves items using DP-1 playlists extension dynamicQuery and
 // github.com/display-protocol/dp1-go PlaylistItemsFromDynamicQuery. Pagination uses {{limit}} and
-// {{offset}} placeholders in dynamicQuery.query, matching MINIMAL/MAX batch sizes used by legacy.
+// {{offset}} placeholders in dynamicQuery.query, in MINIMAL/MAX_PLAYLIST_ITEMS_LIMIT batches.
 //
-// Replacement behavior matches legacy: playlist.Items is replaced by resolved dynamic items only (no merge with static items).
+// playlist.Items is replaced by resolved dynamic items only (no merge with static items).
 //
 // Invalid items: dp1-go validates every hydrated item against the core
 // PlaylistItem schema plus the playlists and content-rating overlays (an
@@ -684,89 +686,6 @@ func (d *dp1) processDynamicPlaylistSpec(ctx context.Context, playlist Playlist,
 	return &playlist, nil
 }
 
-// processDynamicPlaylistLegacy uses FFIndexer.QueryTokens against the Feral indexer GraphQL tokens(...) API.
-//
-// --- LEGACY REMOVAL ---
-// Delete this function when "dynamicQueries" is no longer published. Depends on: LegacyDynamicQuery,
-// DynamicQueries field, ffIndexer.QueryTokens loop, buildPlaylistItems from Token.
-func (d *dp1) processDynamicPlaylistLegacy(ctx context.Context, playlist Playlist, minimal bool, maxItems int) (*Playlist, error) {
-	if len(playlist.DynamicQueries) != 1 {
-		return nil, fmt.Errorf("playlist should have exactly 1 dynamic queries, but has %d", len(playlist.DynamicQueries))
-	}
-
-	originalQuery := playlist.DynamicQueries[0]
-	dynamicQuery := LegacyDynamicQuery{
-		Endpoint: originalQuery.Endpoint,
-		Params:   make(map[string]string),
-	}
-	// Copy the original params
-	maps.Copy(dynamicQuery.Params, originalQuery.Params)
-
-	var ffTokens []ffindexer.Token
-	limit := MAX_PLAYLIST_ITEMS_LIMIT
-	if minimal {
-		limit = MINIMAL_PLAYLIST_ITEMS_LIMIT
-	}
-	dynamicQuery.Params["limit"] = fmt.Sprintf("%d", limit)
-	offset := 0
-
-	for {
-		dynamicQuery.Params["offset"] = fmt.Sprintf("%d", offset)
-		tokens, err := d.ffIndexer.QueryTokens(ctx, dynamicQuery.Endpoint, dynamicQuery.Params)
-		if err != nil {
-			return nil, err
-		}
-		ffTokens = append(ffTokens, tokens...)
-		if maxItems > 0 && len(ffTokens) >= maxItems {
-			ffTokens = ffTokens[:maxItems]
-			break
-		}
-
-		if len(tokens) < limit || (minimal && len(ffTokens) >= MINIMAL_PLAYLIST_ITEMS_LIMIT) {
-			break
-		}
-
-		offset += limit
-	}
-
-	duration := defaultDurationSeconds(playlist)
-	newItems := d.conformingItems(playlist.ID, buildPlaylistItems(duration, ffTokens))
-
-	// Always replace the new items to keep the playlist up to date.
-	// FIXME: This line will ignore the case that playlist has both curated and dynamic items.
-	playlist.Items = newItems
-
-	return &playlist, nil
-}
-
-// conformingItems drops the items built from indexer tokens that fail the
-// schema (a token with no preview URL has no `source`). Only the item goes:
-// the rest of the playlist plays.
-func (d *dp1) conformingItems(playlistID string, items []dp1playlist.PlaylistItem) []dp1playlist.PlaylistItem {
-	kept := make([]dp1playlist.PlaylistItem, 0, len(items))
-	for _, item := range items {
-		raw, err := json.Marshal(item)
-		if err == nil {
-			err = checkItem(raw)
-		}
-		if err != nil {
-			d.logger.Warn("dropping an indexer item that does not conform to the schema",
-				zap.String("playlist_id", playlistID), zap.String("item_id", item.ID), zap.Error(err))
-			continue
-		}
-		kept = append(kept, item)
-	}
-	return kept
-}
-
-func defaultDurationSeconds(playlist Playlist) float64 {
-	duration := float64(DEFAULT_DURATION)
-	if playlist.Defaults != nil && playlist.Defaults.Duration != nil && *playlist.Defaults.Duration > 0 {
-		duration = *playlist.Defaults.Duration
-	}
-	return duration
-}
-
 // fetchPlaylist also returns the exact bytes the document was decoded from
 // (nil on any error), the same way commandrouter/handler.go already keeps
 // command.RawArgument("dp1_call") for a static dp1_call display request: a fetched
@@ -834,60 +753,6 @@ func (d *dp1) fetchPlaylist(url string) (Playlist, json.RawMessage, error) {
 	playlist.BindOriginal(bytes, verdict)
 
 	return playlist, json.RawMessage(bytes), nil
-}
-
-func buildPlaylistItems(duration float64, tokens []ffindexer.Token) []dp1playlist.PlaylistItem {
-	items := make([]dp1playlist.PlaylistItem, 0, len(tokens))
-	for _, token := range tokens {
-		items = append(items, buildPlaylistItem(duration, token))
-	}
-	return items
-}
-
-func buildPlaylistItem(duration float64, token ffindexer.Token) dp1playlist.PlaylistItem {
-	title := token.GetName()
-	previewURL := token.GetPreviewURL()
-	chain := normalizeChain(token.Chain)
-
-	itemID := generateTokenUUID(token.ContractAddress, token.Chain, token.TokenNumber)
-	dur := duration
-
-	return dp1playlist.PlaylistItem{
-		ID:       itemID,
-		Title:    title,
-		Source:   previewURL,
-		Duration: &dur,
-		Provenance: &dp1playlist.ProvenanceBlock{
-			Type: dp1playlist.ProvenanceOnChain,
-			Contract: &dp1playlist.ProvenanceContract{
-				Chain:    chain,
-				Standard: token.Standard,
-				Address:  token.ContractAddress,
-				TokenID:  token.TokenNumber,
-			},
-		},
-	}
-}
-
-// generateTokenUUID creates a deterministic UUID from contractAddress, blockchain, and tokenNumber.
-// This ensures the same token always gets the same UUID.
-func generateTokenUUID(contractAddress, blockchain, tokenNumber string) string {
-	namespace := uuid.MustParse(TOKEN_NAMESPACE_UUID)
-	identifier := fmt.Sprintf("%s:%s:%s", contractAddress, blockchain, tokenNumber)
-	return uuid.NewSHA1(namespace, []byte(identifier)).String()
-}
-
-func normalizeChain(blockchain string) string {
-	b := strings.ToLower(strings.TrimSpace(blockchain))
-
-	// Support CAIP-2 format from ff-indexer-v2
-	if strings.HasPrefix(b, "eip155:") {
-		return "evm"
-	}
-	if strings.HasPrefix(b, "tezos:") {
-		return "tezos"
-	}
-	return "other"
 }
 
 // httpClientTransport adapts wrapper.HTTPClient to http.RoundTripper for *http.Client used by dp1-go.

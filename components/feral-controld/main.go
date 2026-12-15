@@ -32,7 +32,6 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/devicectl"
 	"github.com/feral-file/ffos-user/components/feral-controld/devicename"
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
-	ffindexer "github.com/feral-file/ffos-user/components/feral-controld/ff-indexer"
 	"github.com/feral-file/ffos-user/components/feral-controld/helper"
 	"github.com/feral-file/ffos-user/components/feral-controld/hub"
 	"github.com/feral-file/ffos-user/components/feral-controld/logger"
@@ -1061,9 +1060,6 @@ func initializeApp(
 	devicectl.SetInputPlayer(executor, nativeInput, logger)
 	go func() { <-context.Done(); _ = nativeInput.Close() }()
 
-	// FFIndexer
-	ffIndexer := ffindexer.New(httpClient, json, io, logger)
-
 	// DP1
 	// DP-1 signature verification (feral-file/ffos-user#307). Verdicts are
 	// computed on every fetched or inline playlist and reported on the display request
@@ -1075,7 +1071,7 @@ func initializeApp(
 	if !sigVerifyEnabled {
 		logger.Warn("DP-1 signature verification disabled by config; display requests carry no signature verdict")
 	}
-	dp1 := dp1.New(ffIndexer, httpClient, json, io, logger, debug, sigVerifyEnabled)
+	dp1 := dp1.New(httpClient, json, io, logger, debug, sigVerifyEnabled)
 	wireHostLimits(dp1)
 
 	// displayAt scheduler: filters playlists with displayAt items before CDP

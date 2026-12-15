@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/display-protocol/dp1-go/extension/playlists"
+	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -86,17 +88,28 @@ func TestDP1_ProcessPlaylistURL_VerdictSurvivesDynamicHydration(t *testing.T) {
 	defer ts.teardown()
 
 	url := "https://feed.example/dynamic.json"
-	body := []byte(createDynamicPlaylistJSON())
+	body := []byte(createPlaylistJSON())
 	expectFetch(ts, url, body, func(p *dp1.Playlist) {
-		p.DynamicQueries = []dp1.LegacyDynamicQuery{{
-			Endpoint: "https://indexer-v2.feralfile.com/graphql",
-			Params:   map[string]string{"limit": "50", "offset": "0"},
-		}}
+		p.DynamicQuery = &playlists.DynamicQuery{
+			Profile:  dp1playlist.ProfileGraphQLV1,
+			Endpoint: "https://example.com/graphql",
+			Query:    `query { items(limit: {{limit}}, offset: {{offset}}) { id title source } }`,
+			ResponseMapping: playlists.ResponseMapping{
+				ItemsPath:  "data.items",
+				ItemSchema: "dp1/1.0",
+			},
+		}
 	})
-	ts.mockFFIndexer.EXPECT().
-		QueryTokens(ts.ctx, "https://indexer-v2.feralfile.com/graphql",
-			map[string]string{"limit": strconv.Itoa(dp1.MAX_PLAYLIST_ITEMS_LIMIT), "offset": "0"}).
-		Return(createMockTokens(), nil)
+	resolved := `{"data":{"items":[
+		{"id":"385f79b6-a45f-4c1c-8080-e93a192adccc","title":"A","source":"https://media.example/a"},
+		{"id":"485f79b6-a45f-4c1c-8080-e93a192adccd","title":"B","source":"https://media.example/b"}
+	]}}`
+	ts.mockHTTP.EXPECT().
+		Do(gomock.Any()).
+		DoAndReturn(func(req *http.Request) (*http.Response, error) {
+			assertGraphQLHydration(t, req, strconv.Itoa(dp1.MAX_PLAYLIST_ITEMS_LIMIT), "0")
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(resolved))}, nil
+		})
 
 	result, err := ts.client.ProcessPlaylistURL(ts.ctx, url, false)
 
@@ -179,7 +192,7 @@ func TestDP1_ProcessPlaylistURL_VerificationDisabled_NoVerdict(t *testing.T) {
 	mockHTTP := mocks.NewMockHTTPClient(ctrl)
 	mockIO := mocks.NewMockIO(ctrl)
 	mockJSON := mocks.NewMockJSON(ctrl)
-	client := dp1.New(mocks.NewMockFFIndexer(ctrl), mockHTTP, mockJSON, mockIO, logger, false, false)
+	client := dp1.New(mockHTTP, mockJSON, mockIO, logger, false, false)
 
 	url := "https://feed.example/p.json"
 	body := signedFixture(t)

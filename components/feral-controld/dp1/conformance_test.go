@@ -13,8 +13,6 @@ import (
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
-
-	ffindexer "github.com/feral-file/ffos-user/components/feral-controld/ff-indexer"
 )
 
 func conformantFixture(t *testing.T) []byte {
@@ -140,13 +138,6 @@ func TestPlaylistKeepsUnknownTopLevelMembersOnReemit(t *testing.T) {
 		if _, ok := m[key]; ok {
 			t.Errorf("internal %s must not ride the payload: %s", key, out)
 		}
-	}
-}
-
-func TestBuildPlaylistItemInventsNoLicense(t *testing.T) {
-	item := buildPlaylistItem(10, ffindexer.Token{})
-	if item.License != "" {
-		t.Errorf("license %q was invented for an indexer token", item.License)
 	}
 }
 

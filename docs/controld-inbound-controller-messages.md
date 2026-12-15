@@ -687,8 +687,8 @@ source. One that does not is refused as `playlistInvalid`, naming JSON
 pointers only. One allowance: signatures are not judged (a missing or
 malformed one never blocks; see signature verification above). `items` may be
 empty only beside `dynamicQuery`, never beside the legacy `dynamicQueries`
-(inline documents aside, below). A series edition or a
-legacy indexer item that fails the schema is dropped on its own; if a series
+(inline documents aside, below). A series edition that fails the schema
+is dropped on its own; if a series
 has no conforming edition its representative item plays. Member names are
 matched exactly, so a case variant (`"Source"`) is an unknown member. A
 document that names a member twice in one object is refused.
@@ -867,7 +867,10 @@ Current error cases:
   `responseMapping.itemSchema` names a vendor shape this firmware has no
   mapper for, the error names the schema (`dynamicQuery: unsupported
   itemSchema "<schema>"`) and no request is made. This includes the
-  retired Raster wallet walk, `raster/tokensOwned/1.0`. A `dp1/*` response in
+  retired Raster wallet walk, `raster/tokensOwned/1.0`. A playlist carrying
+  the legacy `dynamicQueries` array (Feral File indexer queries) is refused
+  with `dynamicQueries: indexer dynamic queries are no longer supported` and
+  no request is made: the indexer has been shut down. A `dp1/*` response in
   which no item is a valid DP-1 item fails as `playlistInvalid`; when only
   some are invalid they are discarded and the command succeeds with the rest.
 - CDP send to Chromium fails.
