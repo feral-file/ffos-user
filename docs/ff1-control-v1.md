@@ -1156,8 +1156,9 @@ The OTA carry-forward (ffos `feral-system-update.sh`) MUST carry
   device. A `feral-controld` package built from a ref that contains
   `components/feral-controld/control/` provides `feral-controld-control-v1`.
   With control state present, the OTA refuses an image whose controld lacks
-  that marker (permanent refusal), and the package rail holds back a repo
-  controld that lacks it. The marker, not the version number, is the
+  that marker (permanent refusal); on images up to 3.2.5, which also update
+  packages between images, the package updater holds back a repo controld
+  that lacks it. The marker, not the version number, is the
   check: `pkgver` is an operator input and orders dev builds unreliably, so
   any rollback to another marker-carrying build stays possible.
 

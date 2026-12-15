@@ -1,21 +1,14 @@
-# Release-rail evidence ledger
+# Release ledger
 
-Consumed by `scripts/check-release-rail.sh`, which runs in the
-release-guardrail workflow on every PR into `staging`/`release`. A release whose
-diff touches BOTH shipping rails — component binaries (`components/**`, pacman
-package rail) AND user units/session scripts (`users/**`, full-image rsync
-rail built in the `ffos` repo) — must add an entry here declaring the
-full-image release, or the PR cannot merge. See AGENTS.md "Release guardrail:
-two shipping rails".
-
-An entry is the durable record that the release was cut on the full-image
-rail: it names the version and the exact `ffos` image-build dispatch that
-ships the units/scripts alongside the new binaries. Newest first.
+Every release is a full image built in the `ffos` repo; there is no
+package-only release (AGENTS.md "Release guardrail: one shipping path"). An
+entry names the version and the exact `ffos` image-build dispatch. Newest
+first. Entries up to 3.2.5 were written when a separate package rail existed
+and a CI check required an entry for a diff touching both `components/**` and
+`users/**`; their "why full-image" and "cross-rail" wording refers to that.
 
 The dispatch itself is a human step. Coding agents must never dispatch a
-`release`/Production run of any `ffos` publishing workflow (image builds,
-manual component/player package builds, pacman repo push) and may dispatch a
-`staging` one only after
+`release`/Production run of any `ffos` publishing workflow and may dispatch a `staging` one only after
 explicit user confirmation (AGENTS.md "Release guardrail: ISO image builds",
 enforced by `scripts/agent-iso-build-guard.sh`).
 

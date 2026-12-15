@@ -1,7 +1,7 @@
 # Post-release device health check
 
 The release owner starts this check after every app release and every FFOS
-release, including package-only releases. Start when the released app is
+release. Start when the released app is
 available on the intended store track or the FFOS update is available on the
 intended update channel. App release tags start the upload jobs, so confirm the
 build is available to testers before using it. Assign two house FF1s and one
@@ -20,9 +20,7 @@ and what an owner sees on the physical display.
 1. Record the app version and store build number from Settings. Match these to
    the full `ff-app` commit SHA in the platform upload or promotion record. Record
    the installed FFOS version from the FF1 settings and match it to the signed
-   image's SHA-256 in the build record. For a package-only release, verify the
-   updated component versions on the FF1 and use the package release version
-   and full `ffos-user` commit SHA from the package build. If a version was
+   image's SHA-256 in the build record. If a version was
    rebuilt, use the install or update record to identify the exact build.
    Enter `null` when the installed build cannot be tied to a release record.
 2. **Daily.** Relaunch the app and open Daily. Confirm that the current
