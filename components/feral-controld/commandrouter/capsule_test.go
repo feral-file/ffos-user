@@ -22,17 +22,17 @@ import (
 
 type capsuleImporter struct {
 	offlinecache.Service
-	importArchive func([]byte, json.RawMessage, string) (json.RawMessage, error)
+	importArchive func([]byte, json.RawMessage, string) (*offlinecache.ImportedCapsule, error)
 }
 
-func (c capsuleImporter) ImportCapsule(_ context.Context, b []byte, s json.RawMessage, k string) (json.RawMessage, error) {
+func (c capsuleImporter) ImportCapsule(_ context.Context, b []byte, s json.RawMessage, k string) (*offlinecache.ImportedCapsule, error) {
 	return c.importArchive(b, s, k)
 }
 
-type capsulePlayer struct{ sent []commands.Command }
+type recordingPlaylistPlayer struct{ sent []commands.Command }
 
-func (p *capsulePlayer) Ready(context.Context) bool { return true }
-func (p *capsulePlayer) Send(_ context.Context, cmd commands.Command) (any, error) {
+func (p *recordingPlaylistPlayer) Ready(context.Context) bool { return true }
+func (p *recordingPlaylistPlayer) Send(_ context.Context, cmd commands.Command) (any, error) {
 	p.sent = append(p.sent, cmd)
 	return playerOkResponse(), nil
 }
@@ -41,13 +41,14 @@ func TestOwnerCapsuleUsesPlaylistRouter(t *testing.T) {
 	ts := setup(t)
 	archive := []byte("signed fixture")
 	const signer = "publisher"
-	const raw = `{"dpVersion":"1.1.0","title":"Edition","items":[{"source":"https://example.org/work","license":"open"}]}`
-	p := &capsulePlayer{}
-	importer := capsuleImporter{importArchive: func(b []byte, s json.RawMessage, k string) (json.RawMessage, error) {
+	const original = `{"dpVersion":"1.1.0","title": "Edition & Art","items":[{"source":"ipfs://fixture","license":"open"}]}`
+	const raw = `{"dpVersion":"1.1.0","title": "Edition & Art","items":[{"source":"https://example.org/work","license":"open"}]}`
+	p := &recordingPlaylistPlayer{}
+	importer := capsuleImporter{importArchive: func(b []byte, s json.RawMessage, k string) (*offlinecache.ImportedCapsule, error) {
 		require.Equal(t, archive, b)
 		require.JSONEq(t, `{"id":"fixture"}`, string(s))
 		require.Equal(t, signer, k)
-		return json.RawMessage(raw), nil
+		return &offlinecache.ImportedCapsule{Playback: json.RawMessage(raw), Original: json.RawMessage(original)}, nil
 	}}
 	h := commandrouter.New(ts.mockExecutor, p, ts.mockDP1, ts.mockStatusPoller, nil, importer, nil, nil, wrapper.NewJSON(), ts.logger)
 	ctx := control.WithPrincipal(t.Context(), control.Principal{Role: control.RoleOwner, ControllerID: "owner"})
@@ -58,16 +59,18 @@ func TestOwnerCapsuleUsesPlaylistRouter(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, p.sent, 1)
 	require.Equal(t, commands.CMD_DISPLAY_PLAYLIST, p.sent[0].Type)
+	doc := sha256.Sum256([]byte(original))
+	require.Equal(t, &commands.OriginalDocument{SHA256: hex.EncodeToString(doc[:]), Verification: "unchecked"}, p.sent[0].Original)
 	hash := sha256.Sum256(archive)
 	require.Equal(t, hex.EncodeToString(hash[:]), p.sent[0].OfflineCapsuleID)
 }
 
 func TestRejectedCapsuleNeverReachesPlayer(t *testing.T) {
 	ts := setup(t)
-	p := &capsulePlayer{}
+	p := &recordingPlaylistPlayer{}
 	ctx := control.WithPrincipal(t.Context(), control.Principal{Role: control.RoleOwner, ControllerID: "owner"})
 	okArgs := map[string]any{"capsule": "YQ==", "signer": "publisher"}
-	importer := capsuleImporter{importArchive: func([]byte, json.RawMessage, string) (json.RawMessage, error) {
+	importer := capsuleImporter{importArchive: func([]byte, json.RawMessage, string) (*offlinecache.ImportedCapsule, error) {
 		return nil, errors.New("archive not admitted")
 	}}
 	for _, tc := range []struct {
@@ -84,7 +87,9 @@ func TestRejectedCapsuleNeverReachesPlayer(t *testing.T) {
 		{"invalid encoding", ctx, importer, map[string]any{"capsule": "!", "signer": "publisher"}, "base64"},
 		{"invalid sidecar", ctx, importer, map[string]any{"capsule": "YQ==", "signer": "publisher", "signature": make(chan int)}, "signature document"},
 		{"unverified archive", ctx, importer, okArgs, "archive not admitted"},
-		{"unreadable playlist", ctx, capsuleImporter{importArchive: func([]byte, json.RawMessage, string) (json.RawMessage, error) { return json.RawMessage("null?"), nil }}, okArgs, "invalid character"},
+		{"unreadable playlist", ctx, capsuleImporter{importArchive: func([]byte, json.RawMessage, string) (*offlinecache.ImportedCapsule, error) {
+			return &offlinecache.ImportedCapsule{Playback: json.RawMessage("null?")}, nil
+		}}, okArgs, "invalid character"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := commandrouter.New(ts.mockExecutor, p, ts.mockDP1, ts.mockStatusPoller, nil, tc.cache, nil, nil, wrapper.NewJSON(), ts.logger)

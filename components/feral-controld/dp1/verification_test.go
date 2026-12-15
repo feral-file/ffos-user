@@ -6,6 +6,8 @@ package dp1_test
 // playlist through hydration.
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -100,6 +102,9 @@ func TestDP1_ProcessPlaylistURL_VerdictSurvivesDynamicHydration(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Len(t, result.Items, 2, "hydration replaced the items")
+	require.NotNil(t, result.Original)
+	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256(body)), result.Original.SHA256)
+	require.Equal(t, "unsigned", result.Original.Verification)
 	require.NotNil(t, result.Verification, "verdict must survive hydration")
 	assert.Equal(t, sigverify.StatusUnsigned, result.Verification.Status)
 }
@@ -186,4 +191,22 @@ func TestDP1_ProcessPlaylistURL_VerificationDisabled_NoVerdict(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Nil(t, result.Verification)
+	require.NotNil(t, result.Original)
+	require.Equal(t, "unchecked", result.Original.Verification)
+}
+
+func TestCachedOriginalRequiresVerifiableBytes(t *testing.T) {
+	for _, raw := range [][]byte{[]byte(`{"items":[]}`), []byte(`{"signatures":[{}]}`)} {
+		var p dp1.Playlist
+		p.BindCachedOriginal(raw)
+		require.Nil(t, p.Original)
+		require.Nil(t, p.Verification)
+	}
+	var p dp1.Playlist
+	raw := signedFixture(t)
+	p.BindCachedOriginal(raw)
+	require.NotNil(t, p.Original)
+	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256(raw)), p.Original.SHA256)
+	require.Equal(t, "valid", p.Original.Verification)
+	require.Nil(t, p.Verification)
 }

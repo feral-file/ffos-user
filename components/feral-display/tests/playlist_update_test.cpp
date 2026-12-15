@@ -17,6 +17,58 @@ int main(){
  try {
   const ff::Json original={{"id","playlist"},{"title","Exhibition"},{"signature","old-signature"},
     {"items",ff::Json::array({item("a"),item("twin","same"),item("twin","same"),item("b")})}};
+  {
+   ff::Store store((directory/"legacy.sqlite").string());
+   auto state=ff::initial_state();
+   state["playlist"]=original;
+   state["order"]={0,1,2,3};
+   state["playlist"]["ffPlanV1"]={{"qrUrl","file:///ignore"}};
+   state["playlist"]["items"][0]["ffWorkV1"]={{"title",""}};
+   store.save(state);
+   ff::Playback restored(store);
+   check(restored.snapshot()["playlist"]==original,"Legacy publisher fields cannot impersonate resolved cards");
+  }
+  {
+   ff::Store store((directory/"plan.sqlite").string());
+   ff::Playback p(store);
+   auto planned=original;
+   planned["ffPlanV1"]={{"version",1},{"exhibition","Old"},{"qrUrl",""}};
+   for(auto& work:planned["items"]) {
+     work["ffWorkV1"]={{"duration",2},{"display",{{"scaling","fill"},{"userOverrides",false}}}};
+     work["display"]={{"scaling","fit"}};
+   }
+   auto bad = planned;
+   bad["items"][0]["metadata"]={{"title",std::string(4097,'x')}};
+   try {
+     p.command("playback.replace",{{"playlist",bad}});
+     check(false,"History must be readable after restart");
+   } catch(const ff::Error& error) { check(error.code=="playlist_invalid","Invalid history metadata rejected"); }
+   p.command("playback.replace",{{"playlist",planned}});
+   auto occurrence=show(p);
+   check(p.desired()->display["scaling"]=="fill","Execution uses the resolved policy");
+   p.command("playback.mode",{{"shuffle",true}});
+   auto order=p.state()["order"];
+   p.command("playback.select",{{"index",order.back()}});
+   occurrence=show(p);
+   planned["ffPlanV1"]["exhibition"]="Updated";
+   p.command("playback.update",{{"items",planned["items"]},{"ffPlanV1",planned["ffPlanV1"]}});
+   check(p.desired()->id==occurrence&&p.state()["order"]==order,"Shared plan changes preserve shuffle order");
+   for(auto& work:planned["items"]) work["ffWorkV1"]["duration"]=3;
+   p.command("playback.update",{{"items",planned["items"]},{"ffPlanV1",planned["ffPlanV1"]}});
+   check(p.state()["order"]==order && p.visible()->item["ffWorkV1"]["duration"]==3,
+         "Derived timing refresh retains last shuffled position and adopts timing");
+   for(auto& work:planned["items"]) work["ffWorkV1"]["duration"]=4;
+   p.command("playback.replace",{{"playlist",planned},{"index",order.back()}});
+   check(p.desired()->id==occurrence && p.visible()->item["ffWorkV1"]["duration"]==4,
+         "Derived timing recast reuses renderer and adopts timing");
+   check(p.visible()->playlist()["ffPlanV1"]["exhibition"]=="Updated","Retained work follows refreshed plan");
+  }
+  {
+   ff::Store store((directory/"plan.sqlite").string());
+   ff::Playback restored(store);
+   check(restored.desired() && restored.desired()->display["scaling"]=="fill","Reopen after presentation uses the saved policy");
+   check(restored.desired()->playlist()["ffPlanV1"]["exhibition"]=="Updated","Reopen keeps the refreshed heading");
+  }
   std::string update_id;
   {
    ff::Store store(path);ff::Playback p(store);p.tick(1000,1000);

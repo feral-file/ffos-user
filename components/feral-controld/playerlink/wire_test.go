@@ -492,3 +492,85 @@ func TestCommandClientRejectsInvalidHostReplies(t *testing.T) {
 		})
 	}
 }
+
+func TestCPPPlaybackPlanContract(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ff-card-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket, stop := launchCPPHost(t, dir)
+	client := New(socket)
+	defer func() { _ = client.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	work := map[string]any{"source": "https://example.org/work", "title": "Publisher"}
+	list := map[string]any{"items": []any{work, work}}
+	card := func(title string) map[string]any {
+		return map[string]any{"title": title, "artists": "", "showExhibition": false, "duration": 7, "display": map[string]any{"userOverrides": false, "overridePermissions": map[string]any{"margin": true}, "scaling": "fill"}}
+	}
+	original := map[string]any{"id": "original", "sha256": strings.Repeat("b", 64), "verification": "valid"}
+	plan := map[string]any{"version": 1, "original": original, "items": []any{card("First"), card("Second")}, "exhibition": "", "qrUrl": ""}
+	params := map[string]any{"playlist": list, "playbackPlan": plan}
+	require.NoError(t, client.Call(ctx, "playback.replace", params, nil, nil))
+	check := func() Snapshot {
+		state, err := client.SnapshotWithPlaylists(ctx)
+		require.NoError(t, err)
+		require.True(t, state.PlaybackPlanV1)
+		require.Equal(t, "fill", state.Selected.Display.Scaling)
+		require.False(t, state.Selected.Display.UserOverrides)
+		var saved struct {
+			Plan  json.RawMessage `json:"ffPlanV1"`
+			Items []struct {
+				Card struct{ Title string } `json:"ffWorkV1"`
+			}
+		}
+		require.NoError(t, json.Unmarshal(state.Playlist, &saved))
+		require.Equal(t, "valid", PlanOriginal(saved.Plan).Verification)
+		require.Len(t, saved.Items, 2)
+		require.Equal(t, "First", saved.Items[0].Card.Title)
+		require.Equal(t, "Second", saved.Items[1].Card.Title)
+		return state
+	}
+	before := check()
+	badPermission := card("bad")
+	badPermission["display"] = map[string]any{"userOverrides": false, "overridePermissions": map[string]any{"margin": 1}}
+	badDuration := card("bad")
+	badDuration["duration"] = -1
+	for _, bad := range []any{[]any{card("one")}, []any{nil, card("two")}, []any{badPermission, card("two")}, []any{badDuration, card("two")}} {
+		plan["items"] = bad
+		require.Error(t, client.Call(ctx, "playback.replace", params, nil, nil))
+		require.Equal(t, before.Generation, check().Generation)
+	}
+	stop()
+	launchCPPHost(t, dir)
+	require.NoError(t, client.Close())
+	check()
+}
+
+func TestLegacyHostOmitsPlaybackPlan(t *testing.T) {
+	client := New("")
+	c, server := net.Pipe()
+	client.connection = c
+	defer func() { _ = client.Close() }()
+	got := make(chan Request, 1)
+	go func() {
+		defer func() { _ = server.Close() }()
+		defer close(got)
+		hello := Hello{Version: 1, Instance: "host", Snapshot: Snapshot{Instance: "host", Generation: 3}}
+		for _, result := range []any{hello, Receipt{Outcome: "accepted"}} {
+			var request Request
+			if ReadFrame(server, &request) != nil {
+				return
+			}
+			if request.Method == "playback.replace" {
+				got <- request
+			}
+			if WriteFrame(server, map[string]any{"v": Version, "id": request.ID, "result": result}) != nil {
+				return
+			}
+		}
+	}()
+	params := map[string]any{"playlist": map[string]any{"title": "Work"}, "playbackPlan": map[string]any{"version": 1}}
+	require.NoError(t, client.Call(t.Context(), "playback.replace", params, nil, nil))
+	require.Equal(t, map[string]any{"playlist": params["playlist"]}, (<-got).Params)
+	require.Contains(t, params, "playbackPlan")
+}

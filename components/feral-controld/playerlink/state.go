@@ -40,6 +40,10 @@ type ProtectionStatus struct {
 }
 
 type Snapshot struct {
+	// Only a negotiated host strips publisher-supplied private plan fields.
+	// This bit must travel with this snapshot, even across a subsequent reconnect.
+	PlaybackPlanV1 bool `json:"-"`
+
 	// LiveObserved carries the network URLs a live online web artwork fetched,
 	// published once after load settles so controld can cache it offline without
 	// launching a second headless browser (feral-file#3635).

@@ -51,9 +51,19 @@ var deviceCtlCommands = map[Type]bool{
 	CMD_RUN_NETWORK_DIAGNOSTICS:    true,
 }
 
+// OriginalDocument identifies the DP-1 bytes admitted by controld. Verification
+// describes those bytes alone, never the resolved items or the capsule archive.
+type OriginalDocument struct {
+	ID           string `json:"id"`
+	SHA256       string `json:"sha256"`
+	Verification string `json:"verification"`
+}
+
 type Command struct {
-	Type      Type           `json:"command,omitempty"` // FIXME: rename json key after decouple the player and relayer concepts
-	Arguments map[string]any `json:"request,omitempty"` // FIXME: rename json key after decouple the player and relayer concepts
+	// Original is supplied only by local admission, outside the public request.
+	Original  *OriginalDocument `json:"-"`
+	Type      Type              `json:"command,omitempty"` // FIXME: rename json key after decouple the player and relayer concepts
+	Arguments map[string]any    `json:"request,omitempty"` // FIXME: rename json key after decouple the player and relayer concepts
 	// RawArguments is the `request` object exactly as it arrived on the
 	// wire, kept beside the decoded map (feral-file/ffos-user#307). The map
 	// is what handlers work with, but re-encoding it is not the caller's
@@ -153,6 +163,7 @@ func (c *Command) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &tokens); err != nil {
 		return err
 	}
+	c.Original = nil
 	c.Type = w.Type
 	c.Arguments = w.Arguments
 	c.Ambiguous = AmbiguousTopLevel(data)

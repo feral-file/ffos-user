@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/golang/mock/gomock"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
 
 	"github.com/display-protocol/dp1-go/extension/contentrating"
@@ -19,6 +20,7 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/contentpolicy"
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
 	"github.com/feral-file/ffos-user/components/feral-controld/mocks"
+	"github.com/feral-file/ffos-user/components/feral-controld/playerlink"
 	"github.com/feral-file/ffos-user/components/feral-controld/playlistschedule"
 	"github.com/feral-file/ffos-user/components/feral-controld/status"
 	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
@@ -800,4 +802,34 @@ func TestRecastedPlaylistRefreshesFromTheRetainedDynamicSource(t *testing.T) {
 	if *sent == "" {
 		t.Fatal("the retained dynamic source must drive a re-send, not a no-op")
 	}
+}
+
+// Capture the internal command before public JSON encoding strips provenance.
+type policyPlayer struct{ sent commands.Command }
+
+func (*policyPlayer) Ready(context.Context) bool { return true }
+func (p *policyPlayer) Send(_ context.Context, command commands.Command) (any, error) {
+	p.sent = command
+	return map[string]any{"message": map[string]any{"ok": true}}, nil
+}
+
+func TestStaticInlinePolicyRefreshRetainsNativeOriginal(t *testing.T) {
+	const digest = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+	snapshot := playerlink.Snapshot{
+		Instance: "host", Generation: 1, Revision: 1, Host: "responsive", Context: "curated", PlaybackPlanV1: true,
+		Playlist: json.RawMessage(`{"id":"p","items":[{"source":"https://example.org/safe"},{"source":"https://example.org/grown","contentRating":"mature"}],"ffPlanV1":{"version":1,"original":{"id":"p","sha256":"` + digest + `","verification":"valid"}}}`),
+	}
+	current, err := status.NativePlayerStatus(snapshot)
+	require.NoError(t, err)
+	store, err := contentpolicy.Open(filepath.Join(t.TempDir(), "policy.json"), false)
+	require.NoError(t, err)
+	r, _ := newInlineRefresher(t, "curated", store)
+	player := &policyPlayer{}
+	r.player = player
+	poller := mocks.NewMockStatusPoller(gomock.NewController(t))
+	poller.EXPECT().FetchPlayerStatus(gomock.Any()).Return(current, nil)
+	r.statusPoller = poller
+	require.NoError(t, r.processPlayingPlaylist(false))
+	require.Len(t, player.sent.Arguments["dp1_call"].(*dp1.Playlist).Items, 1)
+	require.Equal(t, &commands.OriginalDocument{ID: "p", SHA256: digest, Verification: "valid"}, player.sent.Original)
 }

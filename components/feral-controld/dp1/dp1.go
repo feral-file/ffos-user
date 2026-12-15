@@ -2,6 +2,8 @@ package dp1
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +22,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	ffindexer "github.com/feral-file/ffos-user/components/feral-controld/ff-indexer"
 	"github.com/feral-file/ffos-user/components/feral-controld/sigverify"
 	"github.com/feral-file/ffos-user/components/feral-controld/sleepschedule"
@@ -183,6 +186,9 @@ type Playlist struct {
 	// Hydration (ProcessDynamicPlaylist*) takes Playlist by value and copies
 	// the struct, so a verdict attached at decode time survives it.
 	Verification *sigverify.Verdict `json:"-"`
+	// Original follows by-value hydration and narrowing. Legacy downloaded
+	// records contain only the hydrated projection, so they leave this nil.
+	Original *commands.OriginalDocument `json:"-"`
 	// Extra holds top-level members the typed Playlist has no field for (a
 	// later DP-1 minor's additions, extensions this build does not model), so
 	// re-emitting the document does not strip them (DP-1 §12). Top level only:
@@ -190,6 +196,34 @@ type Playlist struct {
 	// items are rewritten (hydrated, narrowed, series-expanded) after decode and
 	// have no stable identity to splice them back onto.
 	Extra map[string]json.RawMessage `json:"-"`
+}
+
+// BindOriginal records the exact input to signature verification before
+// hydration. Disabled verification and separately verified capsules have no
+// DP-1 verdict, which differs from a checked document without signatures.
+func (p *Playlist) BindOriginal(raw []byte, verdict *sigverify.Verdict) {
+	p.Verification = verdict
+	p.Original = originalDocument(p.ID, raw, verdict)
+}
+
+// BindCachedOriginal recovers native provenance only if the stored document
+// still verifies. Static downloads can preserve publisher bytes, but older
+// records and dynamic downloads can be rewritten and cannot be distinguished
+// from unsigned or invalid originals. Keep public fallback replies verdict-free.
+func (p *Playlist) BindCachedOriginal(raw []byte) {
+	p.Original = nil
+	if verdict := sigverify.Verify(raw); verdict.Status == sigverify.StatusValid {
+		p.Original = originalDocument(p.ID, raw, &verdict)
+	}
+}
+
+func originalDocument(id string, raw []byte, verdict *sigverify.Verdict) *commands.OriginalDocument {
+	digest := sha256.Sum256(raw)
+	verification := "unchecked"
+	if verdict != nil {
+		verification = string(verdict.Status)
+	}
+	return &commands.OriginalDocument{ID: id, SHA256: hex.EncodeToString(digest[:]), Verification: verification}
 }
 
 // playlistJSON is Playlist without its methods, so UnmarshalJSON can lean on
@@ -212,6 +246,14 @@ type playlistJSON Playlist
 // `&` in a source raw where the old hook's inner json.Marshal escaped it.
 // Equivalent JSON either way; nothing compares those bytes.
 func (p *Playlist) UnmarshalJSON(data []byte) error {
+	_, err := p.DecodeWithPlan(data)
+	return err
+}
+
+// DecodeWithPlan returns the exact private plan member separately, without
+// scanning a large playlist twice. Only the negotiated native snapshot reader
+// may trust it. The public DP-1 decoder discards it unconditionally.
+func (p *Playlist) DecodeWithPlan(data []byte) (json.RawMessage, error) {
 	// dp1-go v0.8.0 added a typed Playlist.Satellites. encoding/json would
 	// match any case variant ("Satellites":123) to it and fail the whole
 	// decode on a document the schema accepts as an unknown property. The
@@ -231,14 +273,15 @@ func (p *Playlist) UnmarshalJSON(data []byte) error {
 	// Exact member names only: see stripCaseVariants.
 	exact := stripCaseVariants(data, reflect.TypeOf(playlistJSON{}))
 	if err := json.Unmarshal(exact, &decoded); err != nil {
-		return err
+		return nil, err
 	}
 	*p = Playlist(decoded.playlistJSON)
 	p.Satellites = decodeSatellitesExact(data)
 	p.Signature, p.Signatures = decodeSignaturesLenient(decoded.SignatureRaw, decoded.SignaturesRaw)
 	p.Items = mapDeviceLocalSources(p.Items) // see devicelocal.go
-	p.Extra = unknownPlaylistMembers(data)
-	return nil
+	var plan json.RawMessage
+	p.Extra, plan = unknownPlaylistMembers(data)
+	return plan, nil
 }
 
 // MarshalJSON is the typed encoding plus Extra.
@@ -783,10 +826,12 @@ func (d *dp1) fetchPlaylist(url string) (Playlist, json.RawMessage, error) {
 	// the typed unmarshal above may drop fields the signer covered, and the
 	// dynamic hydration every caller runs next rewrites items. Either would
 	// turn an honest signature into a payload_hash mismatch.
+	var verdict *sigverify.Verdict
 	if d.verify {
-		verdict := sigverify.Verify(bytes)
-		playlist.Verification = &verdict
+		v := sigverify.Verify(bytes)
+		verdict = &v
 	}
+	playlist.BindOriginal(bytes, verdict)
 
 	return playlist, json.RawMessage(bytes), nil
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"sync/atomic"
@@ -189,6 +190,12 @@ func (c *Client) exchangeAll(ctx context.Context, method string, all []any, resu
 	}
 	requests := make([]Request, 0, len(all))
 	for _, params := range all {
+		// Negotiate on this connection, including after a player restart.
+		if p, ok := params.(map[string]any); ok && p["playbackPlan"] != nil && !slices.Contains(c.capabilities, "playback.plan.v1") {
+			legacy := maps.Clone(p)
+			delete(legacy, "playbackPlan")
+			params = legacy
+		}
 		if method == "overlay.set" {
 			if p, ok := params.(map[string]any); ok && p["owner"] == "setup" && !slices.Contains(c.capabilities, "overlay.setup.v1") {
 				return &RemoteError{Code: "unsupported", Message: "native player lacks overlay.setup.v1"}
@@ -263,7 +270,13 @@ func (c *Client) exchangeAll(ctx context.Context, method string, all []any, resu
 	if result == nil {
 		return nil
 	}
-	return json.Unmarshal(raw, result)
+	if err := json.Unmarshal(raw, result); err != nil {
+		return err
+	}
+	if snapshot, ok := result.(*Snapshot); ok {
+		snapshot.PlaybackPlanV1 = slices.Contains(c.capabilities, "playback.plan.v1")
+	}
+	return nil
 }
 
 func (c *Client) offered() []int {

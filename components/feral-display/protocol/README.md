@@ -417,6 +417,11 @@ that occurrence ID, generation and error separately. The incoming occurrence and
 its retry budget are unchanged. A new presentation or explicit selection clears
 this failure. It must never be reported as the incoming work's failure.
 
+## Playback plan capability
+
+[Playback plan contract](playback-plan.md) defines
+`playback.plan.v1`, its update semantics and mixed-version behavior.
+
 ## Setup overlay capability
 
 `overlay.setup.v1` covers setup states `softap_qr`, `joining`, `join_failed`,

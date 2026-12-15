@@ -858,8 +858,10 @@ func TestCommandHandler_Process_DisplayPlaylist_WithPlaylistObject(t *testing.T)
 	// through ProcessDynamicPlaylistForCast. mockPlaylist has none, so the
 	// resolution is a no-op; returning plain segments unchanged is what the
 	// real resolveSeriesCastPlan would do too.
+	expected := *mockPlaylist
+	expected.BindOriginal(playlistBytes, nil)
 	ts.mockDP1.EXPECT().
-		ResolveSeriesCastPlan(ts.ctx, *mockPlaylist, gomock.Any(), gomock.Any(), dp1.CAST_PLAYLIST_ITEMS_LIMIT).
+		ResolveSeriesCastPlan(ts.ctx, expected, gomock.Any(), gomock.Any(), dp1.CAST_PLAYLIST_ITEMS_LIMIT).
 		DoAndReturn(passthroughCastPlan).
 		Times(1)
 
@@ -1146,8 +1148,10 @@ func TestCommandHandler_Process_DisplayPlaylist_WithDynamicQueries(t *testing.T)
 		}).
 		Times(1)
 
+	expected := *mockPlaylist
+	expected.BindOriginal(playlistBytes, nil)
 	ts.mockDP1.EXPECT().
-		ProcessDynamicPlaylistForCast(ts.ctx, *mockPlaylist, gomock.Any()).
+		ProcessDynamicPlaylistForCast(ts.ctx, expected, gomock.Any()).
 		Return(processedPlaylist, dp1.CastPlan{}, nil).
 		Times(1)
 
@@ -1237,8 +1241,10 @@ func TestCommandHandler_Process_DisplayPlaylist_WithSpecDynamicQuery(t *testing.
 		}).
 		Times(1)
 
+	expected := *mockPlaylist
+	expected.BindOriginal(playlistBytes, nil)
 	ts.mockDP1.EXPECT().
-		ProcessDynamicPlaylistForCast(ts.ctx, *mockPlaylist, gomock.Any()).
+		ProcessDynamicPlaylistForCast(ts.ctx, expected, gomock.Any()).
 		Return(processedPlaylist, dp1.CastPlan{}, nil).
 		Times(1)
 

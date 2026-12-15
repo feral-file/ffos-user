@@ -15,6 +15,150 @@
     }
   ],
   "$defs": {
+    "playbackPlan": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "original": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "maxLength": 4096,
+              "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "verification": {
+              "enum": [
+                "valid",
+                "invalid",
+                "unsigned",
+                "unchecked"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "sha256",
+            "verification"
+          ],
+          "additionalProperties": false
+        },
+        "exhibition": {
+          "type": "string",
+          "maxLength": 16777216,
+          "description": "Wire limit is 16777216 UTF-8 bytes, additionally enforced by peers."
+        },
+        "qrUrl": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Wire limit is 512 UTF-8 bytes, additionally enforced by peers."
+        },
+        "items": {
+          "type": "array",
+          "maxItems": 10000,
+          "items": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "maxLength": 65536,
+                "description": "Wire limit is 65536 UTF-8 bytes, additionally enforced by peers."
+              },
+              "artists": {
+                "type": "string",
+                "maxLength": 65536,
+                "description": "Wire limit is 65536 UTF-8 bytes, additionally enforced by peers."
+              },
+              "showExhibition": {
+                "type": "boolean"
+              },
+              "duration": {
+                "type": "number",
+                "minimum": 0
+              },
+              "display": {
+                "type": "object",
+                "properties": {
+                  "scaling": {
+                    "enum": [
+                      "fit",
+                      "fill",
+                      "stretch",
+                      "auto"
+                    ]
+                  },
+                  "margin": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 16384
+                      },
+                      {
+                        "type": "string",
+                        "maxLength": 96,
+                        "description": "One to four nonnegative CSS lengths, parsed and range-checked by the host."
+                      }
+                    ]
+                  },
+                  "background": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "description": "Wire limit is 64 UTF-8 bytes, additionally enforced by peers."
+                  },
+                  "autoplay": {
+                    "type": "boolean"
+                  },
+                  "loop": {
+                    "type": "boolean"
+                  },
+                  "imageRendering": {
+                    "enum": [
+                      "auto",
+                      "pixelated"
+                    ]
+                  },
+                  "userOverrides": {
+                    "type": "boolean"
+                  },
+                  "overridePermissions": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                "additionalProperties": true,
+                "required": [
+                  "userOverrides"
+                ]
+              }
+            },
+            "required": [
+              "title",
+              "artists",
+              "showExhibition",
+              "duration",
+              "display"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "version",
+        "exhibition",
+        "qrUrl",
+        "items"
+      ],
+      "additionalProperties": false
+    },
     "request": {
       "type": "object",
       "properties": {
@@ -404,6 +548,9 @@
                       }
                     ]
                   }
+                },
+                "playbackPlan": {
+                  "$ref": "#/$defs/playbackPlan"
                 }
               },
               "required": [
@@ -453,6 +600,9 @@
                       }
                     ]
                   }
+                },
+                "playbackPlan": {
+                  "$ref": "#/$defs/playbackPlan"
                 }
               },
               "required": [
@@ -1274,6 +1424,9 @@
                       }
                     ]
                   }
+                },
+                "playbackPlan": {
+                  "$ref": "#/$defs/playbackPlan"
                 }
               },
               "required": [],
@@ -1351,6 +1504,9 @@
                       }
                     ]
                   }
+                },
+                "playbackPlan": {
+                  "$ref": "#/$defs/playbackPlan"
                 }
               },
               "required": [],

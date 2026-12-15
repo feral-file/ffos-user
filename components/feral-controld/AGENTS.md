@@ -55,7 +55,11 @@ trust and device intent. Do not start the former CDP session, CDP health/OOM
 recovery or kiosk Fetch interception loops. They remain fixture/rollback code,
 not a fallback. Old CDP-specific incident notes below describe the legacy
 architecture and isolated capture only; do not restore product dependencies.
-Offline replay/onchfs bridging remains an explicit acceptance gap.
+`playercontrol` compiles playback plan v1 before socket dispatch. Keep DP-1
+publisher precedence, title card content, QR selection and source bindings
+here. Display owns rendering and applies allowed local settings. Preserve
+original identity across hydration and refresh. See
+`../feral-display/protocol/playback-plan.md` for the mixed-version contract.
 
 ## Architecture
 

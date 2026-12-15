@@ -337,7 +337,17 @@ UIRaster render_panel(const Json& overlay,int width,int height) {
       ? overlay.value("fields", Json::object()).value("version", "") : "";
   return panel(blocks(content.before_qr), content.qr, blocks(content.after_qr), width, height, version);
 }
+// Released saved rows and old controld peers have no projection. Never
+// fill an explicitly empty field in a resolved card from publisher metadata.
+static const Json* resolved_card(const Occurrence& o) {
+  auto card = o.item.find("ffWorkV1");
+  auto shared = o.playlist().find("ffPlanV1");
+  if (card == o.item.end() || !card->is_object() || shared == o.playlist().end() || !shared->is_object())
+    return nullptr;
+  return &*card;
+}
 bool has_tombstone(const Occurrence& o) {
+  if (auto card = resolved_card(o)) return text_field(*card, "title") != nullptr;
   return tombstone_label(o).title != nullptr;
 }
 UIRaster render_title_card(const Occurrence& o,int width,int height) {
@@ -346,9 +356,20 @@ UIRaster render_title_card(const Occurrence& o,int width,int height) {
   // short edge: docs/TITLE-CARD.md.
   const double unit=std::min(width,height)/720.0, padding=50*unit;
   const double ink=0xED/255.0, muted=0x8A/255.0;
-  const auto label = tombstone_label(o);
+  const auto card = resolved_card(o);
+  const auto label = card ? Label{text_field(*card, "title")} : tombstone_label(o);
   if (!label.title) return {};
-  std::string artists;
+  std::string artists, link, exhibition_title;
+  if (card) {
+    const auto& shared = o.playlist()["ffPlanV1"];
+    if (auto value = text_field(*card,"artists")) artists = *value;
+    if (auto value = text_field(shared,"qrUrl")) link = *value;
+    if (card->contains("showExhibition") && (*card)["showExhibition"] == true)
+      if (auto value = text_field(shared,"exhibition")) exhibition_title = *value;
+  } else {
+    link = title_card_link(o.playlist());
+    exhibition_title = exhibition_name(o, *label.title);
+  }
   if (label.artists) {
     for (const auto& person : *label.artists) {
       if (auto name = artist_name(person)) {
@@ -361,7 +382,6 @@ UIRaster render_title_card(const Occurrence& o,int width,int height) {
   cairo_set_source_rgb(canvas.cr,0,0,0);
   cairo_paint(canvas.cr);
   const int available=std::max(1,int(width-2*padding));
-  const auto link = title_card_link(o.playlist());
   std::unique_ptr<QRcode, decltype(&QRcode_free)> code(
       link.empty() ? nullptr : QRcode_encodeString(link.c_str(),0,QR_ECLEVEL_L,QR_MODE_8,1), QRcode_free);
   const double qr_size = 120*unit;
@@ -370,7 +390,6 @@ UIRaster render_title_card(const Occurrence& o,int width,int height) {
             44*unit,1.12,label_width,false);
   const double work_top=height-padding-work.css_height;
   double credit_area_top=padding;
-  const auto exhibition_title = exhibition_name(o, *label.title);
   if (!exhibition_title.empty()) {
     const double size=19*unit;
     Text exhibition(canvas.cr,escape(exhibition_title),size,1.4,available,false);

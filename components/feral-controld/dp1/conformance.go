@@ -154,7 +154,9 @@ func logMajorMismatch(logger *zap.Logger, source string, doc map[string]json.Raw
 // decodes, by exact name (stripCaseVariants keeps a case variant out of the
 // decode), plus the reserved internal names in lower case.
 var knownPlaylistKeys = func() map[string]bool {
-	keys := map[string]bool{}
+	// The native host stores resolved playback data next to publisher
+	// fields. Never re-emit it through status or a subsequent cast.
+	keys := map[string]bool{"ffPlanV1": true}
 	var walk func(t reflect.Type)
 	walk = func(t reflect.Type) {
 		for i := 0; i < t.NumField(); i++ {
@@ -165,7 +167,7 @@ var knownPlaylistKeys = func() map[string]bool {
 			}
 			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
 			if name == "-" {
-				// Reserved internal field (Verification, Extra): its wire
+				// Reserved internal field (Verification, Original, Extra): its wire
 				// name is claimed so a sender cannot smuggle content under it
 				// through the extras.
 				name = strings.ToLower(f.Name)
@@ -183,17 +185,17 @@ var knownPlaylistKeys = func() map[string]bool {
 // typed Playlist has no field for — what a later DP-1 minor, or an extension
 // this build does not model, may add. Kept so the re-emit does not strip them
 // (DP-1 §12 forward compatibility).
-func unknownPlaylistMembers(data []byte) map[string]json.RawMessage {
+func unknownPlaylistMembers(data []byte) (map[string]json.RawMessage, json.RawMessage) {
 	var all map[string]json.RawMessage
 	if err := json.Unmarshal(data, &all); err != nil {
-		return nil
+		return nil, nil
 	}
 	var extra map[string]json.RawMessage
 	for k, v := range all {
 		// A case variant of a modeled member is consumed by no field, so it is
 		// an unknown member like any other. The reserved names stay claimed
 		// under any case.
-		if knownPlaylistKeys[k] || strings.EqualFold(k, "verification") || strings.EqualFold(k, "extra") {
+		if knownPlaylistKeys[k] || strings.EqualFold(k, "verification") || strings.EqualFold(k, "original") || strings.EqualFold(k, "extra") {
 			continue
 		}
 		if extra == nil {
@@ -201,7 +203,7 @@ func unknownPlaylistMembers(data []byte) map[string]json.RawMessage {
 		}
 		extra[k] = v
 	}
-	return extra
+	return extra, all["ffPlanV1"]
 }
 
 // marshalWithExtra encodes the typed playlist and splices the preserved

@@ -154,12 +154,13 @@ extern "C" int ff_host(int argc, char** argv) {
     std::string bundle_root;
     struct SourceResolution {
       std::string id;
+      bool online;
       std::shared_ptr<ff::CacheInbox> inbox;
       std::optional<std::string> mode;
       std::chrono::steady_clock::time_point started;
       ff::Json streams;
       std::shared_ptr<const ff::CaptureSnapshot> capture;
-    } resolution;
+    } resolution{};
     // The occurrence whose response turned out to be a 3D model, and its type.
     std::pair<std::string, std::string> model_mime;
     auto resolve_source = [&](const ff::Occurrence& occurrence) -> std::optional<std::string> {
@@ -169,8 +170,11 @@ extern "C" int ff_host(int argc, char** argv) {
         ff::require(capsule_id.empty(), "bundle", "Capsule requires an offline capture");
         return "";
       }
-      if (resolution.id != occurrence.id) {
-        resolution = {occurrence.id, std::make_shared<ff::CacheInbox>(), std::nullopt,
+      // A resize can rebuild the same occurrence after reconnect. Discard
+      // pending replies too, without interrupting a healthy running renderer.
+      if (resolution.id != occurrence.id || resolution.online != playback.online()) {
+        if (resolution.inbox) resolution.inbox->active = false;
+        resolution = {occurrence.id, playback.online(), std::make_shared<ff::CacheInbox>(), std::nullopt,
                       std::chrono::steady_clock::now()};
         if (!ff::cache_request(resolution.inbox, bundle_root, "", occurrence.id,
                                {{"source", occurrence.item.at("source")},

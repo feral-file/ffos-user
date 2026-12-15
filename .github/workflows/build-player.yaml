@@ -2,9 +2,9 @@ name: Build feral-display
 on:
   push:
     branches: [develop, 'codex/**']
-    paths: ['components/feral-display/**', 'components/feral-controld/contentpath/**', 'components/feral-controld/playerlink/**', 'components/feral-controld/playercontrol/**', '!components/feral-display/docs/**', '!components/feral-display/README.md', '.github/workflows/build-player.yaml']
+    paths: ['components/feral-display/**', 'components/feral-controld/contentpath/**', 'components/feral-controld/offlinecache/**', 'components/feral-controld/playerlink/**', 'components/feral-controld/playercontrol/**', '!components/feral-display/docs/**', '!components/feral-display/README.md', '.github/workflows/build-player.yaml']
   pull_request:
-    paths: ['components/feral-display/**', 'components/feral-controld/contentpath/**', 'components/feral-controld/playerlink/**', 'components/feral-controld/playercontrol/**', '!components/feral-display/docs/**', '!components/feral-display/README.md', '.github/workflows/build-player.yaml']
+    paths: ['components/feral-display/**', 'components/feral-controld/contentpath/**', 'components/feral-controld/offlinecache/**', 'components/feral-controld/playerlink/**', 'components/feral-controld/playercontrol/**', '!components/feral-display/docs/**', '!components/feral-display/README.md', '.github/workflows/build-player.yaml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,7 +34,12 @@ jobs:
             -w /workspace/components/feral-controld \
             -e PATH=/opt/go/bin:/usr/local/sbin:/usr/local/bin:/usr/bin \
             -e FF_NATIVE_CORE=/workspace/components/feral-display/build-ff1/build/ff-player-core \
-            ff-native-build go test ./playerlink ./playercontrol
+            -e FF_REPLAY_FIXTURES=/tmp/replay-fixtures \
+            ff-native-build sh -ec '
+              go test ./playerlink ./playercontrol
+              go test -count=1 -run "^TestReplayManifest$" ./offlinecache
+              ../feral-display/build-ff1/build/bundle-reader-tests
+            '
       - uses: actions/upload-artifact@v4
         with:
           name: feral-display-linux-x86_64

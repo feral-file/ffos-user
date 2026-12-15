@@ -525,8 +525,10 @@ func TestCommandHandler_Process_DisplayPlaylist_InlineDP1Call_AllDead_RejectsCas
 	// Static dp1_call: Process resolves series items by hand before the
 	// source preflight runs (see handler.go). mockPlaylist has none, so echo
 	// it back as plain segments.
+	expected := *mockPlaylist
+	expected.BindOriginal(playlistBytes, nil)
 	ts.mockDP1.EXPECT().
-		ResolveSeriesCastPlan(ts.ctx, *mockPlaylist, gomock.Any(), gomock.Any(), dp1.CAST_PLAYLIST_ITEMS_LIMIT).
+		ResolveSeriesCastPlan(ts.ctx, expected, gomock.Any(), gomock.Any(), dp1.CAST_PLAYLIST_ITEMS_LIMIT).
 		DoAndReturn(passthroughCastPlan).
 		Times(1)
 	// No CDP Send / ForceRefresh expectations: the rejection precedes both.

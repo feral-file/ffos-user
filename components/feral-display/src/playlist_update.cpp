@@ -76,7 +76,7 @@ void Playback::update_order(Json& next,int index) const {
 }
 
 Json Playback::update_playlist(const Json& p,const Json& plan) {
-  fields(p,{"items","context","retireBlockedCurrent"});
+  fields(p,{"items","context","ffPlanV1","retireBlockedCurrent"});
   const Json no_plan=nullptr;
   const auto& previous_plan=state_.contains("cohortPlan")?state_["cohortPlan"]:no_plan;
   const bool timed_owner=!previous_plan.is_null();
@@ -88,7 +88,8 @@ Json Playback::update_playlist(const Json& p,const Json& plan) {
   const auto& old_items=state_["playlist"].is_null()?empty:doc(state_["playlist"])["items"];
   const auto& source_context=timed_owner?previous_plan["context"]:state_["context"];
   auto context=p.value("context",source_context.get<std::string>());
-  const bool unchanged=old_items==p["items"]&&state_["context"]==context;
+  const bool same_items = old_items == p["items"] && state_["context"] == context;
+  const bool unchanged = same_items && source.value("ffPlanV1",Json(nullptr)) == p.value("ffPlanV1",Json(nullptr));
   // The refreshed document: the source with the new items, and without its
   // signatures when the items changed. Built member by member, so the old
   // item list is never copied.
@@ -96,6 +97,8 @@ Json Playback::update_playlist(const Json& p,const Json& plan) {
   Json refreshed=Json::object();
   for(auto it=source.begin();it!=source.end();++it)
     if(it.key()!="items"&&!(unsigned_now&&(it.key()=="signature"||it.key()=="signatures")))refreshed[it.key()]=it.value();
+  refreshed.erase("ffPlanV1");
+  if (p.contains("ffPlanV1")) refreshed["ffPlanV1"]=p["ffPlanV1"];
   refreshed["items"]=p["items"];
   validate_playlist(refreshed);
   require(context=="curated"||context=="personal","invalid_params","Invalid content context");
@@ -142,7 +145,9 @@ Json Playback::update_playlist(const Json& p,const Json& plan) {
     if(!items.empty()&&!allowed(items[index],next)){
       for(size_t n=0;n<items.size();++n){auto at=(index+n)%items.size();if(allowed(items[at],next)){index=static_cast<int>(at);break;}}
     }
-    if(!unchanged)update_order(next,index);
+    if (state_["context"] != context || !std::equal(old_items.begin(), old_items.end(),
+                                                   items.begin(), items.end(), same_publisher_item))
+      update_order(next,index);
     if(items.empty())next["stopped"]=true;
     // An explicit stop cancels the plan. A surviving timed owner can resume
     // its automatically retired slot when a refresh advances activation.

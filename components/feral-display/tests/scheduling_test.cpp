@@ -15,6 +15,23 @@ int main(){
   std::filesystem::create_directory(directory);auto path=(directory/"state.sqlite").string();
   try{
     {
+      const auto db=(directory/"untrusted-import.sqlite").string();
+      auto untrusted = playlist();
+      untrusted["ffPlanV1"]={{"version",1},{"original",{{"verification","valid"}}}};
+      for (auto& item : untrusted["items"])
+        item["ffWorkV1"]={{"duration",999},{"display",{{"userOverrides",false}}}};
+      {
+        ff::Store store(db); ff::Playback p(store);
+        p.import_legacy({{"contentPolicy",nullptr},{"boot_playlist",{{"playlist",untrusted}}},
+                         {"castInfo",{{"playlist",untrusted}}},
+                         {"dp1_scheduled_tasks",{{"dp1CallData",untrusted},{"atMs",ff::wall_ms()+60000}}}});
+      }
+      ff::Store store(db); ff::Playback restored(store);
+      check(restored.snapshot()["playlist"]==playlist(),"Legacy cast cannot supply a playback plan");
+      for (auto key : {"boot","schedule"})
+        check(restored.document(restored.state()[key]["playlist"])==playlist(),"Legacy boot and schedule cannot supply plans");
+    }
+    {
       const auto db=(directory/"migrate.sqlite").string();
       {
         ff::Store store(db); ff::Playback p(store);

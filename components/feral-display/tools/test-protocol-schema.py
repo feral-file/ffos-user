@@ -104,11 +104,18 @@ with tempfile.TemporaryDirectory(prefix='ff-schema-') as directory:
                 assert state['version'] == 2 and 'playlist' not in state['snapshot']
                 # call() sends on `connection` and fences on `generation`.
                 connection, generation = second, state['snapshot']['generation']
-                call('playback.replace', {'playlist': playlist}, 'receipt')
+                assert 'playback.plan.v1' in state['capabilities']
+                work = {'title': 'Work', 'artists': '', 'showExhibition': False, 'duration': 10,
+                        'display': {'userOverrides': False, 'overridePermissions': {'margin': True}}}
+                plan = {'version': 1, 'exhibition': '', 'qrUrl': '', 'items': [work],
+                        'original': {'id': 'source', 'sha256': 'a' * 64, 'verification': 'unsigned'}}
+                call('playback.replace', {'playlist': playlist, 'playbackPlan': plan}, 'receipt')
                 named = call('state.get', {}, 'snapshot')
                 assert 'playlist' not in named and named['playlistRef']['itemCount'] == 1
                 document = call('playlist.get', {'digest': named['playlistRef']['digest']}, 'playlistDocument')
                 assert document['playlist']['title'] == playlist['title']
+                assert document['playlist']['items'][0]['ffWorkV1'] == work
+                assert document['playlist']['ffPlanV1']['original'] == plan['original']
                 call('state.subscribe', {}, 'subscription')
                 # A playlist too large to send inline to a version 1 reader
                 # (over 4 MiB in its snapshot): the version 2 connection casts

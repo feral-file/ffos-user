@@ -926,7 +926,8 @@ func (s *scheduler) push(ctx context.Context, playlist *dp1.Playlist, source Sou
 	// one exception is a retirement below: it needs refresh:true and never
 	// defers.
 	command := commands.Command{
-		Type: commands.CMD_DISPLAY_PLAYLIST,
+		Type:     commands.CMD_DISPLAY_PLAYLIST,
+		Original: playlist.Original,
 		Arguments: map[string]interface{}{
 			"intent": map[string]interface{}{
 				"action": "now_display",

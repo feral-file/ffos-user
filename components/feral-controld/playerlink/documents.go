@@ -6,7 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
+
+	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 )
 
 // documentCache holds playlist documents fetched with playlist.get, by digest.
@@ -140,4 +143,30 @@ func (c *Client) fetchDocument(ctx context.Context, digest string) (json.RawMess
 		return nil, errors.New("native player returned a playlist that does not match its digest")
 	}
 	return reply.Playlist, nil
+}
+
+// PlanOriginal reads only a playback.plan.v1 host's private projection.
+// Older hosts preserved arbitrary publisher extensions under the same name.
+func PlanOriginal(raw json.RawMessage) *commands.OriginalDocument {
+	var plan struct {
+		Version  int `json:"version"`
+		Original struct {
+			ID           *string `json:"id"`
+			SHA256       string  `json:"sha256"`
+			Verification string  `json:"verification"`
+		} `json:"original"`
+	}
+	if json.Unmarshal(raw, &plan) != nil || plan.Version != 1 {
+		return nil
+	}
+	original := plan.Original
+	if original.ID == nil || len(*original.ID) > 4096 || strings.ContainsRune(*original.ID, 0) || !validDigest(original.SHA256) {
+		return nil
+	}
+	switch original.Verification {
+	case "valid", "invalid", "unsigned", "unchecked":
+		return &commands.OriginalDocument{ID: *original.ID, SHA256: original.SHA256, Verification: original.Verification}
+	default:
+		return nil
+	}
 }

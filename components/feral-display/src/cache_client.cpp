@@ -3,6 +3,7 @@
 #include "ff/profile_gc.hpp"
 #include <sys/stat.h>
 #include <set>
+#include <optional>
 
 #include <glib.h>
 #include <filesystem>
@@ -110,6 +111,54 @@ std::string pin_blobs(const std::filesystem::path& store, const Json& record,
   }
   return lease.string();
 }
+struct Replay {
+  std::string online, offline, web;
+  int64_t until;
+};
+
+// Only pre-contract records need local interpretation. They can survive
+// upgrades indefinitely, including cold boot before controld starts.
+Replay legacy_replay(const Json& record, const std::string& source) {
+  const bool automatic = record.value("automatic", false);
+  Replay plan = automatic ? Replay{record.value("offlineFallback", false) ? "live" : "mixed",
+                                   "mixed", "allow", INT64_MAX}
+                          : Replay{"isolated", "isolated", "allow", 0};
+  bool known = true, ready = true;
+  for (const auto& resource : record.at("resources")) {
+    const auto method = resource.value("method", "GET");
+    if (method == "GET" || method == "HEAD" || method == "OPTIONS") {
+      const int version = resource.value("browserPolicyVersion", 0);
+      ready &= version == 2;
+      known &= version >= 0 && version <= 2;
+    }
+    if (automatic) {
+      auto expiry = g_date_time_new_from_iso8601(resource.value("freshUntil", "").c_str(), nullptr);
+      plan.until = std::min<int64_t>(plan.until, expiry ? g_date_time_to_unix(expiry) : 0);
+      if (expiry) g_date_time_unref(expiry);
+    }
+  }
+  if (!ready) {
+    const bool ordinary = known && !record.contains("capsule") && !virtual_cache_source(source) &&
+                          (source.starts_with("https://") || source.starts_with("http://"));
+    plan.web = automatic ? "live" : ordinary ? "needsRecapture" : "reject";
+  }
+  return plan;
+}
+
+Replay replay_contract(const Json& value, bool automatic) {
+  require(value.is_object() && value.size() == 4 && value.at("onlineUntil").is_number_integer(),
+          "bundle", "Invalid replayV1 fields");
+  Replay plan{value.at("online"), value.at("offline"), value.at("web"), value.at("onlineUntil")};
+  // Invalid data must never grant network access to a Keep or capsule.
+  const bool modes = automatic
+      ? (plan.online == "mixed" || plan.online == "live") && plan.offline == "mixed"
+      : plan.online == "isolated" && plan.offline == "isolated" && plan.until == 0;
+  require(modes && (plan.web == "allow" || plan.web == "reject" ||
+                    (automatic ? plan.web == "live" : plan.web == "needsRecapture")),
+          "bundle", "Invalid replayV1 instructions");
+  return plan;
+}
+
 struct Pool {
   std::mutex mutex;
   std::condition_variable ready;
@@ -139,6 +188,7 @@ struct Pool {
     const auto capsule_id = query.value("capsuleId", "");
     auto capture = job.capture;
     std::shared_ptr<CaptureSnapshot> loaded;
+    std::optional<Replay> instruction;
     if (!capture) {
       char* key = g_compute_checksum_for_string(G_CHECKSUM_SHA256, source.data(), source.size());
       auto path = root / "items" / (std::string(key) + ".json");
@@ -150,6 +200,8 @@ struct Pool {
       const bool wrapped = manifest.value("automaticCacheVersion", 0) != 0;
       if (wrapped) require(manifest.at("automaticCacheVersion") == 1 && manifest.contains("record") &&
                            manifest.at("record").value("automatic", false), "bundle", "Unsupported automatic capture");
+      if (manifest.contains("replayV1"))
+        instruction = replay_contract(manifest.at("replayV1"), wrapped);
       loaded = std::make_shared<CaptureSnapshot>();
       loaded->record = wrapped ? std::move(manifest.at("record")) : std::move(manifest);
       const auto& data = loaded->record;
@@ -166,18 +218,25 @@ struct Pool {
     const auto& record = capture->record;
     if (!capture->root.empty()) root = capture->root;
     require(record.at("item").at("source") == source, "bundle", "Capture identity mismatch");
-    const bool online = query.value("online", true);
+    // Media opens inherit the selected snapshot. Browser fetches explicitly
+    // report connectivity and cannot reuse an offline grant after reconnect.
+    const bool online = query.value("online", !capture->offline_only);
+    require(!online || !capture->offline_only, "bundle", "Offline capture requires a new online selection");
     if (job.policy) {
       if (!capsule_id.empty()) {
         require(record.contains("capsule") && record.at("capsule").at("archiveSHA256") == capsule_id,
                 "bundle", "Offline capture does not match the requested capsule");
       }
-      // Automatic offline-fallback captures stay live while online and replay
-      // from disk when offline (feral-file#3635).
-      if (online && record.value("automatic", false) && record.value("offlineFallback", false)) return;
+      const auto plan = instruction ? *instruction : legacy_replay(record, source);
+      const auto& mode = online ? plan.online : plan.offline;
+      if (mode == "live") return;
+      if (loaded) loaded->offline_only = !online && mode == "mixed";
+      if (online && mode == "mixed") {
+        if (plan.until <= std::time(nullptr)) return;
+        if (loaded) loaded->online_until = plan.until;
+      }
       const Json* entry = nullptr;
       bool browser_ready = true;
-      bool known_header_versions = true;
       for (const auto& resource : record.at("resources")) {
         if (resource.value("method", "GET") == "GET" &&
             (resource.value("url", "") == source || resource.value("url", "") == record.value("entry", source)))
@@ -188,16 +247,12 @@ struct Pool {
         if (method == "GET" || method == "HEAD" || method == "OPTIONS") {
           const int version = resource.value("browserPolicyVersion", 0);
           if (version != 2) browser_ready = false;
-          if (version < 0 || version > 2) known_header_versions = false;
-        }
-        if (online && record.value("automatic", false)) {
-          auto expiry = g_date_time_new_from_iso8601(resource.value("freshUntil", "").c_str(), nullptr);
-          bool fresh = expiry && g_date_time_to_unix(expiry) > std::time(nullptr);
-          if (expiry) g_date_time_unref(expiry);
-          if (!fresh) return;
         }
       }
-      if (!entry) return;
+      if (!entry) {
+        require(!instruction || mode == "mixed", "bundle", "Missing isolated replay entry");
+        return;
+      }
       auto response_mime = [&](const Json& resource) {
         auto type = resource.value("contentType", "");
         if (type.empty()) type = resource.value("sniffedContentType", "");
@@ -208,7 +263,7 @@ struct Pool {
         return type;
       };
       // The signed URL may redirect or carry a misleading file extension.
-      if (loaded && !record.value("automatic", false)) {
+      if (loaded && mode == "isolated") {
         for (int hop = 0; entry->contains("redirectTo"); ++hop) {
           require(hop < 15, "bundle", "Too many capture redirects");
           const auto target = redirect_url(entry->at("url"), *entry);
@@ -221,12 +276,12 @@ struct Pool {
         }
       }
       const auto type = response_mime(*entry);
-      if (loaded && !record.value("automatic", false)) loaded->entry_mime = type;
-      if (!browser_ready && !native_media(Json{{"source", source}, {"mimeType", type}})) {
-        if (record.value("automatic", false)) return;
+      if (loaded && mode == "isolated") loaded->entry_mime = type;
+      if ((!browser_ready || plan.web != "allow") && !native_media(Json{{"source", source}, {"mimeType", type}})) {
+        if (plan.web == "live") return;
         // An ordinary website can be fetched afresh, without exposing any bytes
         // or headers from the old download. A capsule or virtual origin cannot.
-        require(known_header_versions && capsule_id.empty() && !record.contains("capsule") &&
+        require(plan.web == "needsRecapture" && capsule_id.empty() && !record.contains("capsule") &&
                 (source.starts_with("https://") || source.starts_with("http://")) && !virtual_cache_source(source),
                 "bundle", "Downloaded browser capture needs recapture for original response headers");
         // An HTML or SVG document can have a media-looking URL or playlist
@@ -254,13 +309,7 @@ struct Pool {
           if (error || size <= body_limit) continue;
           auto target = resource.at("url").get<std::string>();
           require(!streams.contains(target), "bundle", "Ambiguous streamed resource");
-          int64_t until = 0;
-          if (online && record.value("automatic", false)) {
-            auto expiry = g_date_time_new_from_iso8601(resource.at("freshUntil").get_ref<const std::string&>().c_str(), nullptr);
-            if (!expiry) continue;
-            until = g_date_time_to_unix(expiry);
-            g_date_time_unref(expiry);
-          }
+          const auto until = capture->online_until;
           streams[target] = {{"hash", hash}, {"until", until}, {"status", resource.value("status", 200)},
                              {"mime", resource.value("contentType", "")}, {"headers", resource.value("headerFields", Json::array())}};
         }
@@ -269,7 +318,7 @@ struct Pool {
       // The occurrence keeps the manifest that authorized its read-only mounts.
       // A concurrent capture publishes a new representation for the next play.
       reply.capture = std::move(capture);
-      reply.metadata["replayMode"] = record.value("automatic", false) ? "mixed" : "isolated";
+      reply.metadata["replayMode"] = mode;
       return;
     }
     auto method = query.value("method", "");
@@ -310,7 +359,9 @@ struct Pool {
       }
       if (!found) found = head_fallback;
       require(found, "bundle", "Resource absent from capture");
-      if (online && record.value("automatic", false)) {
+      if (capture->online_until) {
+        require(capture->online_until > std::time(nullptr), "bundle", "Cached resource expired");
+      } else if (loaded && online && record.value("automatic", false)) {
         auto expiry = g_date_time_new_from_iso8601(found->value("freshUntil", "").c_str(), nullptr);
         bool fresh = expiry && g_date_time_to_unix(expiry) > std::time(nullptr);
         if (expiry) g_date_time_unref(expiry);
