@@ -738,14 +738,6 @@ type restoredScopeDropper interface {
 	DropRestoredScope(ctx context.Context)
 }
 
-// attachContext and restoredScopeNotifier name kiosk replay's optional
-// "remembered scope armed" seam, for the same reason.
-type attachContext = context.Context
-
-type restoredScopeNotifier interface {
-	SetOnScopeRestored(notify func(ctx context.Context))
-}
-
 func getConnectivityStatus(ctx context.Context, dc dbus.DBus, logger *zap.Logger) (bool, error) {
 	logger.Info("Getting connectivity status")
 
@@ -919,14 +911,8 @@ func forceRefreshAfterPolicySync(store *contentpolicy.Store, refresher policyRef
 	refresher.ForceRefresh()
 }
 
-func bootRecoveryRetryReconciler(executor devicectl.Executor, logger *zap.Logger) func(context.Context) {
-	return func(context.Context) {
-	}
-}
-
-// onAwakeHook composes the displayAt recompute with the boot recovery
-// early-re-entry accelerator — see its call site's doc for why this must be
-// a named file-scope function.
+// onAwakeHook runs the displayAt recompute — see its call site's doc for why
+// this must be a named file-scope function.
 func onAwakeHook(scheduler playlistschedule.Scheduler, executor devicectl.Executor, logger *zap.Logger) func(context.Context) {
 	return func(ctx context.Context) {
 		scheduler.RecomputeNow(ctx)
@@ -1081,11 +1067,7 @@ func initializeApp(
 	playlistScheduler := playlistschedule.NewWithStore(context, nativeCommands, clock, nil,
 		playlistschedule.NewFileStore(os, json), logger)
 	// Claim fallback enters the router, which owns the cast serialization lock.
-	// onAwake composes the displayAt recompute with the boot recovery
-	// early-re-entry accelerator (design doc §5.1: the sleep tracker's
-	// onAwake is one of the two accelerators, alongside a generation bump,
-	// that let a Deferred round re-enter before its backoff timer — which
-	// stays the PRIMARY trigger — fires). A named file-scope function, not an
+	// onAwake runs the displayAt recompute. A named file-scope function, not an
 	// inline closure: initializeApp's own local `context` variable shadows
 	// the context PACKAGE for the rest of this function (see
 	// sleepInvalidateReconciler's doc), so a func literal written here
@@ -1400,17 +1382,6 @@ func initializeApp(
 		// after the verdict above is recorded so no later attach restores
 		// it again. Off the mediator's goroutine: it waits for the playback
 		// lock and sends to the kiosk.
-		// The kiosk's first load of the work on a no-network start runs
-		// before replay can be armed, and fails; once the remembered scope
-		// is in force, ask the player to load it again rather than leave
-		// the screen black until the player's own retry 15s later.
-		// The callback's context ends at the next kiosk attach, so a
-		// refresh still waiting on the player never reaches a later page.
-		if notifier, ok := kioskReplay.(restoredScopeNotifier); ok {
-			notifier.SetOnScopeRestored(func(attachCtx attachContext) {
-				go devicectl.RefreshArtworkAfterReplayRestore(attachCtx, executor, logger)
-			})
-		}
 		if dropper, ok := kioskReplay.(restoredScopeDropper); ok {
 			internetObservers = append(internetObservers, func(connected bool) {
 				if connected {

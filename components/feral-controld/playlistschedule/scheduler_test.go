@@ -15,7 +15,6 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
 	"github.com/feral-file/ffos-user/components/feral-controld/mocks"
 	"github.com/feral-file/ffos-user/components/feral-controld/playlistschedule"
@@ -500,7 +499,7 @@ func TestRestore_ReArmsPushRetryWhenRestoredActiveSetWasNeverPushed(t *testing.T
 
 	pushed := make(chan struct{}, 1)
 	cdpMock.EXPECT().Initialized().Return(true).AnyTimes()
-	cdpMock.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	cdpMock.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr := params["expression"].(string)
 			assert.Contains(t, expr, "tomorrow")
@@ -642,7 +641,7 @@ func TestTimerFires_RecomputesAndPushesActiveSet(t *testing.T) {
 
 	pushed := make(chan struct{}, 1)
 	cdpMock.EXPECT().Initialized().Return(true).AnyTimes()
-	cdpMock.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	cdpMock.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, _ := params["expression"].(string)
 			assert.Contains(t, expr, `"action":"now_display"`)
@@ -695,7 +694,7 @@ func TestRecomputeNow_WakePathForceCastsNowDisplay(t *testing.T) {
 	).AnyTimes()
 
 	cdpMock.EXPECT().Initialized().Return(true).Times(1)
-	cdpMock.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	cdpMock.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, _ := params["expression"].(string)
 			// displayAt cutover must force-display: now_display without refresh so
@@ -888,7 +887,7 @@ func TestRecomputeNow_PushesNewerCacheWhenPrepareWinsPushLockRace(t *testing.T) 
 	cdpMock.EXPECT().Initialized().Return(true).AnyTimes()
 	// After the display request releases pushMu, recompute must push the *new* cache, not
 	// the superseded "old" snapshot.
-	cdpMock.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	cdpMock.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr := params["expression"].(string)
 			assert.Contains(t, expr, `"id":"new"`)
@@ -970,7 +969,7 @@ func TestRecomputeNow_SnapshotsSourceWithActiveSet(t *testing.T) {
 	}).AnyTimes()
 
 	var sends int
-	cdpMock.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	cdpMock.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			sends++
 			expr := params["expression"].(string)
@@ -1014,7 +1013,7 @@ func TestRecompute_RetriesAfterFailedFinalBoundaryPush(t *testing.T) {
 
 	cdpMock.EXPECT().Initialized().Return(true).AnyTimes()
 	var sends int32
-	cdpMock.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	cdpMock.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, _ map[string]interface{}) (interface{}, error) {
 			if atomic.AddInt32(&sends, 1) == 1 {
 				return map[string]interface{}{"ok": false}, nil
@@ -1068,7 +1067,7 @@ func TestClear_CancelsPendingPushRetry(t *testing.T) {
 	).Times(1)
 
 	cdpMock.EXPECT().Initialized().Return(true).Times(1)
-	cdpMock.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(
+	cdpMock.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(
 		map[string]interface{}{"ok": false}, nil,
 	).Times(1)
 
@@ -1114,7 +1113,7 @@ func TestPrepare_ResetsPushRetryStateForNewSchedule(t *testing.T) {
 	).Times(2)
 
 	cdpMock.EXPECT().Initialized().Return(true).AnyTimes()
-	cdpMock.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(
+	cdpMock.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(
 		map[string]interface{}{"ok": false}, nil,
 	).Times(2)
 
@@ -1230,7 +1229,7 @@ func TestClearThenWithPlayerPush_BlocksInFlightRecomputeFromOverwriting(t *testi
 	var pushedIDs []string
 
 	cdpMock.EXPECT().Initialized().Return(true).AnyTimes()
-	cdpMock.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	cdpMock.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr := params["expression"].(string)
 			mu.Lock()
@@ -1268,7 +1267,7 @@ func TestClearThenWithPlayerPush_BlocksInFlightRecomputeFromOverwriting(t *testi
 	go func() {
 		sched.ClearThenWithPlayerPush(func() bool {
 			// Simulate a scheduler-owned replacement CDP send under the same lock.
-			_, _ = cdpMock.Send(cdp.METHOD_EVALUATE, map[string]interface{}{
+			_, _ = cdpMock.Send(mocks.METHOD_EVALUATE, map[string]interface{}{
 				"expression": `window.handleCDPRequest({"command":"displayPlaylist","request":{"dp1_call":{"items":[{"id":"replacement"}]}}})`,
 			})
 			return true
@@ -1318,7 +1317,7 @@ func TestPush_OmitsContentContextWhenTheRestoredSourceHasNone(t *testing.T) {
 	).AnyTimes()
 
 	cdpMock.EXPECT().Initialized().Return(true).Times(1)
-	cdpMock.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	cdpMock.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, _ := params["expression"].(string)
 			assert.NotContains(t, expr, "contentContext")
@@ -1359,7 +1358,7 @@ func TestPush_ReappliesTheContentPolicyProjectionAtCutover(t *testing.T) {
 	).AnyTimes()
 
 	cdpMock.EXPECT().Initialized().Return(true).Times(1)
-	cdpMock.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	cdpMock.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, _ := params["expression"].(string)
 			assert.NotContains(t, expr, "day22", "the projection's removal must reach the player")
@@ -1407,7 +1406,7 @@ func TestPush_RetiresACutoverTheContentPolicyEmpties(t *testing.T) {
 	).AnyTimes()
 
 	cdpMock.EXPECT().Initialized().Return(true).Times(1)
-	cdpMock.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	cdpMock.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, _ := params["expression"].(string)
 			assert.Contains(t, expr, "retireBlockedCurrent",
@@ -1455,7 +1454,7 @@ func TestRecompute_PushesWhenOnlyTheProjectionChanged(t *testing.T) {
 
 	sends := 0
 	cdpMock.EXPECT().Initialized().Return(true).AnyTimes()
-	cdpMock.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	cdpMock.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, _ map[string]interface{}) (interface{}, error) {
 			sends++
 			return map[string]interface{}{"ok": true}, nil
@@ -1562,7 +1561,7 @@ func TestRestore_DoesNotArmARetryWhenOnlyTheProjectionHidItems(t *testing.T) {
 
 	sent := make(chan struct{}, 16)
 	cdpMock.EXPECT().Initialized().Return(true).AnyTimes()
-	cdpMock.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	cdpMock.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, _ map[string]interface{}) (interface{}, error) {
 			sent <- struct{}{}
 			return map[string]interface{}{"ok": true}, nil

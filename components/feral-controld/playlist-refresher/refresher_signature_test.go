@@ -24,7 +24,6 @@ import (
 
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
 	"github.com/feral-file/ffos-user/components/feral-controld/mocks"
@@ -68,7 +67,7 @@ func TestRefresher_SoftRefresh_ReconcilesWithoutAttestingOnAcceptance(t *testing
 		Return(createMockPlayerStatus(string(commands.CMD_DISPLAY_PLAYLIST), &playlistURL, nil), nil).
 		AnyTimes()
 	ts.mockDP1.EXPECT().FetchPlaylist(ts.ctx, playlistURL).Return(playlist, json.RawMessage(nil), nil).AnyTimes()
-	ts.mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(func(_ string, params map[string]any) (any, error) {
+	ts.mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(func(_ string, params map[string]any) (any, error) {
 		assert.Contains(t, params["expression"].(string), `"refresh":true`, "this pass must be a soft refresh")
 		if _, stillAttested := active.Lookup("", playlistURL); stillAttested {
 			t.Error("the slot must be reconciled BEFORE the send goes out")
@@ -116,7 +115,7 @@ func TestRefresher_SoftRefresh_SameVerdictKeepsAnnotation(t *testing.T) {
 		Return(createMockPlayerStatus(string(commands.CMD_DISPLAY_PLAYLIST), &playlistURL, nil), nil).
 		AnyTimes()
 	ts.mockDP1.EXPECT().FetchPlaylist(ts.ctx, playlistURL).Return(playlist, json.RawMessage(nil), nil).AnyTimes()
-	ts.mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(playerOKResponse(), nil).AnyTimes()
+	ts.mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(playerOKResponse(), nil).AnyTimes()
 
 	ts.refresher.Start()
 	require.Eventually(t, func() bool {
@@ -185,7 +184,7 @@ func futureOnlyRefresher(t *testing.T, ts *testSetup, offlineCache *mocks.MockOf
 	t.Helper()
 	r, active := scheduledRefresher(t, ts, offlineCache)
 	// A future-only schedule is never sent by the refresher itself.
-	ts.mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Times(0)
+	ts.mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Times(0)
 	return r, active
 }
 
@@ -248,7 +247,7 @@ func TestRefresher_ActiveCohortRefresh_RestagesPending(t *testing.T) {
 		Return(createMockPlayerStatus(string(commands.CMD_DISPLAY_PLAYLIST), &playlistURL, nil), nil).
 		AnyTimes()
 	ts.mockDP1.EXPECT().FetchPlaylist(ts.ctx, playlistURL).Return(v2, json.RawMessage(nil), nil).AnyTimes()
-	ts.mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(func(string, map[string]any) (any, error) {
+	ts.mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(func(string, map[string]any) (any, error) {
 		select {
 		case sent <- struct{}{}:
 		default:
@@ -407,7 +406,7 @@ func TestRefresher_ForceCast_UnpublishedAcrossGenerationBump(t *testing.T) {
 		Return(createMockPlayerStatus(string(commands.CMD_DISPLAY_PLAYLIST), &playlistURL, nil), nil).
 		AnyTimes()
 	ts.mockDP1.EXPECT().FetchPlaylist(ts.ctx, playlistURL).Return(v2, json.RawMessage(nil), nil).AnyTimes()
-	ts.mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(func(_ string, params map[string]any) (any, error) {
+	ts.mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(func(_ string, params map[string]any) (any, error) {
 		assert.Contains(t, params["expression"].(string), `"now_display"`, "cold-cache reconstruction is a force display")
 		gen++ // the page reloads while the send is in flight
 		select {
@@ -501,7 +500,7 @@ func TestRefresher_InlineDynamicUsesRetainedVerifiedSource(t *testing.T) {
 
 	// The refreshed document reaches CDP.
 	pushed := make(chan struct{}, 1)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(string, map[string]interface{}) (interface{}, error) {
 			select {
 			case pushed <- struct{}{}:

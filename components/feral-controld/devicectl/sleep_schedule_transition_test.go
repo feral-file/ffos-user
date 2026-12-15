@@ -12,7 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/ddc"
 	"github.com/feral-file/ffos-user/components/feral-controld/mocks"
 	"github.com/feral-file/ffos-user/components/feral-controld/sleepschedule"
@@ -54,14 +53,14 @@ func (s *slowBlockingPanelDDC) ApplyControl(ctx context.Context, action ddc.DdcP
 func TestApplySleepTransition_DoesNotBlockOnFfpPowerDDC(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockCDP := mocks.NewMockCDP(ctrl)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil)
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil)
 
 	applyStarted := make(chan struct{}, 1)
 	unblock := make(chan struct{})
 	panel := &slowBlockingPanelDDC{applyStarted: applyStarted, unblock: unblock}
 
 	e := &executor{
-		cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP},
+		player:   mocks.CommandSender{CDP: mockCDP},
 		panelDDC: panel,
 		logger:   zaptest.NewLogger(t),
 	}
@@ -95,10 +94,10 @@ func TestInvalidatePlayerSleepState_ForcesRedriveAfterCDPReconnect(t *testing.T)
 	mockCDP.EXPECT().Initialized().Return(true).AnyTimes()
 	// Exactly two player round-trips: the initial drive and the post-invalidation
 	// re-drive. The aligned tick in between must not send.
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil).Times(2)
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil).Times(2)
 
 	e := &executor{
-		cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP},
+		player: mocks.CommandSender{CDP: mockCDP},
 		logger: zaptest.NewLogger(t),
 	}
 	ctx := context.Background()
@@ -145,10 +144,10 @@ func TestCurrentGeneration_NilSeamReadsZero(t *testing.T) {
 func TestApplySleepTransitionLocked_GenerationStable_RecordsApplied(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockCDP := mocks.NewMockCDP(ctrl)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil)
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil)
 
 	e := &executor{
-		cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP},
+		player:            mocks.CommandSender{CDP: mockCDP},
 		logger:            zaptest.NewLogger(t),
 		sessionGeneration: func() uint64 { return 7 },
 	}
@@ -170,14 +169,14 @@ func TestApplySleepTransitionLocked_GenerationMovedDuringSend_NotRecordedApplied
 	ctrl := gomock.NewController(t)
 	mockCDP := mocks.NewMockCDP(ctrl)
 	gen := uint64(1)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(string, map[string]interface{}) (interface{}, error) {
 			gen = 2 // the page changed generation while the send was in flight
 			return map[string]any{"message": map[string]any{"ok": true}}, nil
 		})
 
 	e := &executor{
-		cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP},
+		player:            mocks.CommandSender{CDP: mockCDP},
 		logger:            zaptest.NewLogger(t),
 		sessionGeneration: func() uint64 { return gen },
 	}
@@ -208,16 +207,16 @@ func TestApplySleepTransition_GenerationRace_SwallowsErrorAndSuppressesOnAwake(t
 	mockCDP.EXPECT().Initialized().Return(true).AnyTimes()
 
 	gen := uint64(1)
-	firstSend := mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).
+	firstSend := mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(map[string]any{"message": map[string]any{"ok": true}}, nil).Times(1)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(string, map[string]interface{}) (interface{}, error) {
 			gen = 2 // the page changed generation while THIS (wake) send was in flight
 			return map[string]any{"message": map[string]any{"ok": true}}, nil
 		}).Times(1).After(firstSend)
 
 	e := &executor{
-		cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP},
+		player:            mocks.CommandSender{CDP: mockCDP},
 		logger:            zaptest.NewLogger(t),
 		sessionGeneration: func() uint64 { return gen },
 	}
@@ -281,14 +280,14 @@ func (s *stagedPanelDDC) appliedPowers() []string {
 func TestApplySleepTransition_SerializesRapidFfpPowerChanges(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockCDP := mocks.NewMockCDP(ctrl)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil).Times(2)
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil).Times(2)
 
 	release := make(chan struct{})
 	entered := make(chan struct{}, 2)
 	panel := &stagedPanelDDC{release: release, entered: entered}
 
 	e := &executor{
-		cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP},
+		player:   mocks.CommandSender{CDP: mockCDP},
 		panelDDC: panel,
 		logger:   zaptest.NewLogger(t),
 	}
@@ -340,10 +339,10 @@ func (t *tinyDelayPanelDDC) ApplyControl(ctx context.Context, action ddc.DdcPane
 func TestApplyFfpPowerStateAsyncConcurrentEnqueue(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockCDP := mocks.NewMockCDP(ctrl)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).AnyTimes().Return(map[string]any{"message": map[string]any{"ok": true}}, nil)
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).AnyTimes().Return(map[string]any{"message": map[string]any{"ok": true}}, nil)
 
 	e := &executor{
-		cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP},
+		player:   mocks.CommandSender{CDP: mockCDP},
 		panelDDC: &tinyDelayPanelDDC{delay: time.Millisecond},
 		logger:   zaptest.NewLogger(t),
 	}
@@ -371,10 +370,10 @@ func TestSetOnAwake_FiresAfterSuccessfulWakeOutsideSleepLock(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockCDP := mocks.NewMockCDP(ctrl)
 	mockCDP.EXPECT().Initialized().Return(true).AnyTimes()
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil).AnyTimes()
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil).AnyTimes()
 
 	e := &executor{
-		cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP},
+		player: mocks.CommandSender{CDP: mockCDP},
 		logger: zaptest.NewLogger(t),
 	}
 	ctx := context.Background()
@@ -417,10 +416,10 @@ func TestSetOnAwake_NotCalledOnSleep(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockCDP := mocks.NewMockCDP(ctrl)
 	mockCDP.EXPECT().Initialized().Return(true).AnyTimes()
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil).AnyTimes()
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil).AnyTimes()
 
 	e := &executor{
-		cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP},
+		player: mocks.CommandSender{CDP: mockCDP},
 		logger: zaptest.NewLogger(t),
 	}
 	called := 0
@@ -439,10 +438,10 @@ func TestSetOnAwake_NotCalledWithoutSleepEdge(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockCDP := mocks.NewMockCDP(ctrl)
 	mockCDP.EXPECT().Initialized().Return(true).AnyTimes()
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil).AnyTimes()
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil).AnyTimes()
 
 	e := &executor{
-		cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP},
+		player: mocks.CommandSender{CDP: mockCDP},
 		logger: zaptest.NewLogger(t),
 	}
 	ctx := context.Background()
@@ -479,7 +478,7 @@ func TestSetOnAwake_FiresAfterFailedSleepApply(t *testing.T) {
 	mockCDP := mocks.NewMockCDP(ctrl)
 	mockCDP.EXPECT().Initialized().Return(true).AnyTimes()
 	failNext := true
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(string, map[string]interface{}) (interface{}, error) {
 			if failNext {
 				failNext = false
@@ -489,7 +488,7 @@ func TestSetOnAwake_FiresAfterFailedSleepApply(t *testing.T) {
 		}).AnyTimes()
 
 	e := &executor{
-		cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP},
+		player: mocks.CommandSender{CDP: mockCDP},
 		logger: zaptest.NewLogger(t),
 	}
 	ctx := context.Background()
@@ -512,7 +511,7 @@ func TestSetOnAwake_FailedWakeThenRetryFiresOnce(t *testing.T) {
 	mockCDP := mocks.NewMockCDP(ctrl)
 	mockCDP.EXPECT().Initialized().Return(true).AnyTimes()
 	failNext := false
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(string, map[string]interface{}) (interface{}, error) {
 			if failNext {
 				failNext = false
@@ -521,7 +520,7 @@ func TestSetOnAwake_FailedWakeThenRetryFiresOnce(t *testing.T) {
 			return map[string]any{"message": map[string]any{"ok": true}}, nil
 		}).AnyTimes()
 
-	e := &executor{cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP}, logger: zaptest.NewLogger(t)}
+	e := &executor{player: mocks.CommandSender{CDP: mockCDP}, logger: zaptest.NewLogger(t)}
 	ctx := context.Background()
 	called := 0
 	SetOnAwake(e, func(context.Context) { called++ }, zaptest.NewLogger(t))
@@ -546,9 +545,9 @@ func TestSetOnAwake_InvalidateDuringAwakeHoursFiresZero(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockCDP := mocks.NewMockCDP(ctrl)
 	mockCDP.EXPECT().Initialized().Return(true).AnyTimes()
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil).AnyTimes()
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil).AnyTimes()
 
-	e := &executor{cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP}, logger: zaptest.NewLogger(t)}
+	e := &executor{player: mocks.CommandSender{CDP: mockCDP}, logger: zaptest.NewLogger(t)}
 	ctx := context.Background()
 	called := 0
 	SetOnAwake(e, func(context.Context) { called++ }, zaptest.NewLogger(t))
@@ -577,9 +576,9 @@ func TestSetOnAwake_RestartWhileSleepingWakeBoundaryFiresOnce(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockCDP := mocks.NewMockCDP(ctrl)
 	mockCDP.EXPECT().Initialized().Return(true).AnyTimes()
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil).AnyTimes()
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(map[string]any{"message": map[string]any{"ok": true}}, nil).AnyTimes()
 
-	e := &executor{cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP}, logger: zaptest.NewLogger(t)}
+	e := &executor{player: mocks.CommandSender{CDP: mockCDP}, logger: zaptest.NewLogger(t)}
 	ctx := context.Background()
 	called := 0
 	SetOnAwake(e, func(context.Context) { called++ }, zaptest.NewLogger(t))

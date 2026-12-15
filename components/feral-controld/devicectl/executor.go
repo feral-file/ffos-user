@@ -13,7 +13,6 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	constants "github.com/feral-file/ffos-user/components/feral-controld/constant"
 	"github.com/feral-file/ffos-user/components/feral-controld/control"
@@ -109,7 +108,6 @@ type Executor interface {
 
 type executor struct {
 	sync.Mutex
-	cdp          cdp.CDP // Retired boot-recovery tests only; never wired by the runtime.
 	player       playercontrol.Sender
 	deviceStatus status.DeviceStatus
 	logger       *zap.Logger
@@ -307,81 +305,12 @@ type executor struct {
 	// no server-side override; manual UpdateToLatestVersion still runs.
 	autoUpdateEnabled func() bool
 
-	// bootRecoveryMu serializes EVERY boot player recovery state-machine
-	// transition (design doc §5): state, executed-attempt count, the
-	// backoff-ladder index, the conservative-mode capability-fuse latch, the
-	// preview_update_failed one-shot-tolerance flag, and the pending backoff
-	// timer's cancel func. See boot_recovery.go.
-	bootRecoveryMu sync.Mutex
-	// bootRecoveryState is the machine's resting state (Idle/Armed/Attempting/
-	// Deferred/Succeeded/Expired/Exhausted). Idle is the zero value, so a bare
-	// executor starts un-armed exactly like the old bootPlayerRecoveryDone==false.
-	bootRecoveryState bootRecoveryState
-	// bootRecoveryAttempts counts EXECUTED attempts only (a refreshArtwork
-	// evaluate, or a NavigateHome call that reached NavExecuted) — no-connection
-	// deferrals and NavSuperseded/NavEvicted/NavSkipped* outcomes don't count.
-	// Exhausted(bootRecoveryMaxExecuted) fires once this would otherwise defer
-	// again.
-	bootRecoveryAttempts int
-	// bootRecoveryAttemptRecordedThisRound latches once
-	// recordBootRecoveryAttemptExecuted has counted an attempt for the
-	// CURRENT round, so a round that reaches both an
-	// evaluateRefreshArtwork refusal AND an escalated navigateForRecovery
-	// call only ever consumes one budget slot. Cleared at the start of every
-	// new round (enterBootRecoveryRound).
-	bootRecoveryAttemptRecordedThisRound bool
-	// bootRecoveryDeferCount indexes bootRecoveryBackoffLadder for the NEXT
-	// scheduled backoff; separate from bootRecoveryAttempts because a deferral
-	// still backs off even when it doesn't count as an attempt.
-	bootRecoveryDeferCount int
-	// bootRecoveryConservative latches once the player contract manifest is
-	// READ but lacks contracts.playerStatus (§5.3 capability fuse): from
-	// then on an unclassifiable refusal is logged and deferred, never escalated
-	// to NavigateHome. A read FAILURE (unreadable manifest) never latches this —
-	// see checkPlayerStatusCapability.
-	bootRecoveryConservative bool
-	// bootRecoveryPreviewUpdateFailedSeen tracks the "once" in code=
-	// preview_update_failed → Deferred once, then attempt: NavigateHome (§5.2
-	// row). Scoped to one Arm→terminal cycle (the machine only Arms once per
-	// boot), so it never needs resetting.
-	bootRecoveryPreviewUpdateFailedSeen bool
-	// bootRecoveryBackoffCancel cancels the currently-scheduled backoff timer,
-	// if any. Canceled and cleared whenever a round is entered (Armed/Deferred
-	// -> Attempting) so a superseding trigger (CDP connect, generation bump,
-	// onAwake) cannot leave a stale timer that later double-fires a round.
-	bootRecoveryBackoffCancel context.CancelFunc
-	// bootRecoverySession, when set (devicectl.SetBootRecoverySession), is the
-	// playersession.Session the state machine escalates dead-page classification
-	// to via NavigateHome (§5). nil (tests, builds that predate the session)
-	// makes every escalation degrade to a counted, deferred attempt instead of
-	// navigating — never panics.
-	bootRecoverySession BootRecoverySession
-	// bootRecoveryContractPath overrides the player contract manifest path the
-	// capability fuse reads (zero means setupui.DefaultContractPath). Test seam
-	// only; production never sets it.
-	bootRecoveryContractPath string
-	// bootRecoveryDaemonCtx, when set (SetBootRecoveryDaemonContext), roots the
-	// backoff timer's sleep so process shutdown cancels a pending
-	// sleep instead of leaking the goroutine until it naturally elapses (up to
-	// 240s). nil (tests, builds that predate the wiring) falls back to
-	// context.Background() — the timer is then only ever canceled by a newer
-	// trigger superseding it, exactly as before this seam existed.
-	bootRecoveryDaemonCtx context.Context
-
 	// bootLifecycleProbe reports whether the kernel is still within the boot
-	// window (main wires it to re-read /proc/uptime). It scopes the two
-	// boot-hook paths whose late execution would be a mid-exhibition
-	// disturbance, and deliberately NOT the one whose late execution is the
-	// repair itself:
-	//   - the startup OTA gate's ENTRY: a device that booted offline and
-	//     gains WAN hours later must not launch a Required-mode update (and
-	//     reboot) mid-exhibition — that update belongs to the nightly timer;
-	//   - the parked player recovery's DEFERRED completion: a CDP connection
-	//     arriving hours after boot means Chromium just started (display
-	//     plugged in) and its page loaded with the network already up;
-	//   - but NOT the player recovery's INLINE path: however late WAN
-	//     arrives, the page it repairs loaded broken at boot and stays
-	//     broken until repaired.
+	// window (main wires it to re-read /proc/uptime). It scopes the startup
+	// OTA gate's ENTRY, whose late execution would be a mid-exhibition
+	// disturbance: a device that booted offline and gains WAN hours later
+	// must not launch a Required-mode update (and reboot) mid-exhibition —
+	// that update belongs to the nightly timer.
 	// nil (tests, doubles) means no expiry.
 	bootLifecycleProbe func() bool
 
@@ -443,12 +372,6 @@ type executor struct {
 	// force the boot OTA. nil falls back to bootLifecycleProbe (older wiring,
 	// test doubles), preserving the tighter gating rather than none.
 	otaGateEntryProbe func() bool
-
-	// playerReadyPoll{Interval,Timeout} pace awaitPlayerCommandHandlerReady;
-	// zero means the package defaults. Overridable in tests so the
-	// handler-never-appears path needn't wait out the real timeout.
-	playerReadyPollInterval time.Duration
-	playerReadyPollTimeout  time.Duration
 
 	// logUploaderFactory builds the in-process log uploader. Overridable in tests
 	// to avoid a real network transfer; nil in production, where newLogUploader
@@ -1796,12 +1719,6 @@ func (e *executor) MaybeRunStartupOTAGateOnOnline(ctx context.Context) {
 	}
 }
 
-// MaybeRecoverPlayerOnBootOnline, CompletePendingBootPlayerRecovery, and the
-// boot player recovery state machine itself (design doc §5) live in
-// boot_recovery.go. This split keeps the boot-lifecycle probe setters here,
-// beside bootLifecycleProbe/otaGateEntryProbe, since both are shared wiring
-// seams (SetStartupOTAGateEntryProbe is not boot-recovery-specific).
-
 // SetAutoUpdateEnabled wires the owner's automatic-updates predicate into
 // exec so automatic startup updates respect it (feral-file#3657). Manual
 // UpdateToLatestVersion calls are unaffected.
@@ -1811,12 +1728,11 @@ func SetAutoUpdateEnabled(exec Executor, fn func() bool) {
 	}
 }
 
-// SetBootLifecycleProbe injects the still-within-boot-window check used to
-// expire a parked recovery at the deferred completion (see bootLifecycleProbe).
-// Wired by wireBootLifecycleHooks alongside the hook itself. The field is a
-// plain (non-atomic) func on purpose, which makes call ORDER the safety
-// invariant: this must run during initializeApp wiring, before run() calls
-// CDP.Start and spawns the connect loop that reads it — never afterwards.
+// SetBootLifecycleProbe injects the still-within-boot-window check (see
+// bootLifecycleProbe). Wired by wireBootLifecycleHooks. The field is a plain
+// (non-atomic) func on purpose, which makes call ORDER the safety invariant:
+// this must run during initializeApp wiring, before run() starts the
+// goroutines that read it — never afterwards.
 func (e *executor) SetBootLifecycleProbe(probe func() bool) {
 	e.bootLifecycleProbe = probe
 }
@@ -1872,64 +1788,6 @@ func (e *executor) RefreshOrRunClaimQR(ctx context.Context) {
 		return
 	}
 	e.MaybeShowClaimQROnOnline(ctx)
-}
-
-// Defaults for awaitPlayerCommandHandlerReady. The timeout is shorter than the
-// connectivity re-seed's: on timeout this path still proceeds (and escalates
-// to the reload), so it only delays the dead-page repair, never skips it.
-const (
-	defaultPlayerReadyPollInterval = 500 * time.Millisecond
-	defaultPlayerReadyPollTimeout  = 20 * time.Second
-)
-
-// awaitPlayerCommandHandlerReady polls the page until the player app has
-// installed window.handleCDPRequest, bounding the wait with the executor's
-// poll seams (package defaults when zero). Returns whether the handler was
-// observed; callers treat a timeout as the dead page it indicates. The probe
-// evaluates to a JSON STRING because the cdp client decodes only string and
-// object evaluate results (the constraint setupui.awaitPageReady pins), and
-// typeof never throws, so polling a still-hydrating page is error-free.
-// Blocking is safe: both callers run on dedicated goroutines (the notifier's
-// hook spawn and main's on-connect spawn), never on the CDP connect loop.
-//
-// Uses e.clock — the same seam every other retry loop in this package uses
-// (scheduleBootRecoveryBackoffLocked, the sleep power-align worker) —
-// instead of the raw time package, and observes ctx (the one
-// attemptBootRecovery already threads through runBootRecoveryRound): a ctx
-// cancellation (process shutdown) must interrupt this wait instead of
-// running out its own up-to-20s timeout regardless.
-func (e *executor) awaitPlayerCommandHandlerReady(ctx context.Context) bool {
-	interval := e.playerReadyPollInterval
-	if interval <= 0 {
-		interval = defaultPlayerReadyPollInterval
-	}
-	timeout := e.playerReadyPollTimeout
-	if timeout <= 0 {
-		timeout = defaultPlayerReadyPollTimeout
-	}
-	const probe = `JSON.stringify({ready: typeof window.handleCDPRequest === 'function'})`
-	deadline := e.clock.Now().Add(timeout)
-	for {
-		result, err := e.cdp.NoLogSend(cdp.METHOD_EVALUATE, map[string]interface{}{
-			"expression":    probe,
-			"returnByValue": true,
-		})
-		if err == nil {
-			if m, ok := result.(map[string]interface{}); ok {
-				if ready, _ := m["ready"].(bool); ready {
-					return true
-				}
-			}
-		}
-		if e.clock.Now().After(deadline) {
-			return false
-		}
-		if err := e.clock.SleepContext(ctx, interval); err != nil {
-			// ctx done (shutdown, or a caller-scoped cancellation): treat as
-			// not-ready, the same outcome as a plain timeout.
-			return false
-		}
-	}
 }
 
 // claimSettled reports whether the claim journey is over for this device —

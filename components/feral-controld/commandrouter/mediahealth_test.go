@@ -18,11 +18,11 @@ import (
 
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/commandrouter"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
 	"github.com/feral-file/ffos-user/components/feral-controld/mediahealth"
+	"github.com/feral-file/ffos-user/components/feral-controld/mocks"
 	"github.com/feral-file/ffos-user/components/feral-controld/status"
 )
 
@@ -37,7 +37,7 @@ func TestDisplayPlaylist_CarriesHintsForTheFinalItemList(t *testing.T) {
 		Times(1)
 	var expr string
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, _ = params["expression"].(string)
 			return playerOkResponse(), nil
@@ -81,7 +81,7 @@ func TestDisplayPlaylist_NoHintsLeavesTheFieldAbsent(t *testing.T) {
 		Times(1)
 	var expr string
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, _ = params["expression"].(string)
 			return playerOkResponse(), nil

@@ -14,7 +14,6 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/commandrouter"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
@@ -63,7 +62,7 @@ func TestCommandHandler_Process_DisplayPlaylist_FiltersDisplayAt(t *testing.T) {
 	}
 
 	mockDP1.EXPECT().ProcessPlaylistURLForCast(ctx, playlistURL, gomock.Any()).Return(full, dp1.CastPlan{}, nil)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, ok := params["expression"].(string)
 			require.True(t, ok)
@@ -123,7 +122,7 @@ func TestCommandHandler_Process_DisplayPlaylist_DefersFutureOnlySchedule(t *test
 		Items: []dp1playlist.PlaylistItem{{ID: "future", Source: "https://example.com/future.html", DisplayAt: strPtr("2026-07-22T00:00:00Z")}},
 	}}, dp1.CastPlan{}, nil)
 	// An empty active set must not be sent to the player.
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Times(0)
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Times(0)
 	mockStatusPoller.EXPECT().ForceRefresh().Times(1)
 
 	result, err := handler.Process(ctx, commands.Command{Type: commands.CMD_DISPLAY_PLAYLIST, Arguments: map[string]interface{}{"playlistUrl": playlistURL}})
@@ -176,7 +175,7 @@ func TestCommandHandler_Process_DisplayPlaylist_DeferredCastLeavesReplayScopeUnt
 		Items: []dp1playlist.PlaylistItem{{ID: "future", Source: "https://example.com/future.html", DisplayAt: strPtr("2026-07-22T00:00:00Z")}},
 	}}, dp1.CastPlan{}, nil)
 	// No CDP write for an empty active set, and no scope change either.
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Times(0)
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Times(0)
 	mockStatusPoller.EXPECT().ForceRefresh().Times(1)
 
 	result, err := handler.Process(ctx, commands.Command{Type: commands.CMD_DISPLAY_PLAYLIST, Arguments: map[string]interface{}{"playlistUrl": playlistURL}})
@@ -240,7 +239,7 @@ func TestCommandHandler_Process_DisplayPlaylist_ScopesFullPlaylistBeforeActiveSe
 	syncCall := mockKioskReplay.EXPECT().
 		SyncPlaylist(ctx, []string{"https://example.com/21.html", "https://example.com/22.html", "https://example.com/23.html"}).
 		Return(1, nil).Times(1)
-	sendCall := mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	sendCall := mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, ok := params["expression"].(string)
 			require.True(t, ok)
@@ -304,7 +303,7 @@ func TestCommandHandler_Process_DisplayPlaylist_PreservesExplicitIntent(t *testi
 		},
 	}
 	mockDP1.EXPECT().ProcessPlaylistURLForCast(ctx, playlistURL, gomock.Any()).Return(full, dp1.CastPlan{}, nil)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr := params["expression"].(string)
 			const prefix = "window.handleCDPRequest("
@@ -368,7 +367,7 @@ func TestCommandHandler_Process_DisplayPlaylist_DefaultsIntentOnPlainPlaylist(t 
 		},
 	}
 	mockDP1.EXPECT().ProcessPlaylistURLForCast(ctx, playlistURL, gomock.Any()).Return(full, dp1.CastPlan{}, nil)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr := params["expression"].(string)
 			const prefix = "window.handleCDPRequest("
@@ -482,7 +481,7 @@ func TestCommandHandler_Process_DisplayPlaylist_UsesWithPlayerPush(t *testing.T)
 		},
 	}
 	mockDP1.EXPECT().ProcessPlaylistURLForCast(ctx, playlistURL, gomock.Any()).Return(full, dp1.CastPlan{}, nil)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(playerOkResponse(), nil)
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(playerOkResponse(), nil)
 	mockStatusPoller.EXPECT().ForceRefresh().Times(1)
 
 	_, err := handler.Process(ctx, commands.Command{
@@ -535,7 +534,7 @@ func TestCommandHandler_Process_DisplayPlaylist_RecomputePreservesPlaylistURL(t 
 	var payloads []commands.Command
 	mockDP1.EXPECT().ProcessPlaylistURLForCast(ctx, playlistURL, gomock.Any()).Return(full, dp1.CastPlan{}, nil)
 	mockCDP.EXPECT().Initialized().Return(true).AnyTimes()
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, ok := params["expression"].(string)
 			require.True(t, ok)
@@ -604,7 +603,7 @@ func TestCommandHandler_Process_DisplayDefaultPlaylist_DoesNotClearDisplayAtCach
 	})
 	require.True(t, track.HasCache())
 
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(playerOkResponse(), nil)
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(playerOkResponse(), nil)
 	mockStatusPoller.EXPECT().ForceRefresh().Times(1)
 
 	_, err := handler.Process(ctx, commands.Command{
@@ -616,7 +615,7 @@ func TestCommandHandler_Process_DisplayDefaultPlaylist_DoesNotClearDisplayAtCach
 	assert.True(t, track.HasCache())
 
 	mockCDP.EXPECT().Initialized().Return(true)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr := params["expression"].(string)
 			assert.Contains(t, expr, `"id":"day22"`)
@@ -663,7 +662,7 @@ func TestCommandHandler_Process_DisplayDefaultPlaylist_PlayerRejectLeavesCache(t
 	})
 	require.True(t, track.HasCache())
 
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(map[string]interface{}{
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(map[string]interface{}{
 		"message": map[string]interface{}{"ok": false},
 	}, nil)
 	mockStatusPoller.EXPECT().ForceRefresh().Times(1)
@@ -677,7 +676,7 @@ func TestCommandHandler_Process_DisplayDefaultPlaylist_PlayerRejectLeavesCache(t
 	assert.True(t, track.HasCache(), "default rejection must leave previous displayAt cache intact")
 
 	mockCDP.EXPECT().Initialized().Return(true)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr := params["expression"].(string)
 			assert.Contains(t, expr, `"id":"day22"`)
@@ -714,7 +713,7 @@ func TestCommandHandler_Process_DisplayDefaultPlaylist_WaitsForInFlightRecompute
 	writes := make(chan string, 2)
 
 	mockCDP.EXPECT().Initialized().Return(true).AnyTimes()
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr := params["expression"].(string)
 			switch {
@@ -834,7 +833,7 @@ func TestCommandHandler_Process_DisplayPlaylist_SendFailureRestoresPreviousCache
 		},
 	}}
 	mockDP1.EXPECT().ProcessPlaylistURLForCast(ctx, newURL, gomock.Any()).Return(newPlaylist, dp1.CastPlan{}, nil)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(nil, assert.AnError)
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(nil, assert.AnError)
 
 	_, err := handler.Process(ctx, commands.Command{
 		Type:      commands.CMD_DISPLAY_PLAYLIST,
@@ -843,7 +842,7 @@ func TestCommandHandler_Process_DisplayPlaylist_SendFailureRestoresPreviousCache
 	require.Error(t, err)
 
 	mockCDP.EXPECT().Initialized().Return(true)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr := params["expression"].(string)
 			assert.Contains(t, expr, `"id":"old"`)
@@ -898,7 +897,7 @@ func TestCommandHandler_Process_DisplayPlaylist_PlayerRejectRestoresPreviousCach
 		},
 	}}
 	mockDP1.EXPECT().ProcessPlaylistURLForCast(ctx, newURL, gomock.Any()).Return(newPlaylist, dp1.CastPlan{}, nil)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(map[string]interface{}{
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(map[string]interface{}{
 		"message": map[string]interface{}{"ok": false},
 	}, nil)
 	mockStatusPoller.EXPECT().ForceRefresh().Times(1)
@@ -910,7 +909,7 @@ func TestCommandHandler_Process_DisplayPlaylist_PlayerRejectRestoresPreviousCach
 	require.NoError(t, err)
 
 	mockCDP.EXPECT().Initialized().Return(true)
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr := params["expression"].(string)
 			assert.Contains(t, expr, `"id":"old"`)

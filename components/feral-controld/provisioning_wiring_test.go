@@ -241,67 +241,18 @@ func TestSetupNotifierStartupGateContextObservesShutdown(t *testing.T) {
 	}
 }
 
-// TestSetupNotifierTriggersPlayerRecoveryWhenReachable: the boot-online
-// player recovery fires on the same reachable transitions as the other two
-// hooks and never on AP states (no route to anything worth recovering for).
-func TestSetupNotifierTriggersPlayerRecoveryWhenReachable(t *testing.T) {
-	spy := &spyNarrationUI{}
-	fired := make(chan struct{}, 2)
-	n := &setupNotifier{
-		ui:             spy,
-		claimCtx:       context.Background(),
-		playerRecovery: func(context.Context) { fired <- struct{}{} },
-	}
-
-	n.OnStateChange(provisioning.StateOnline, provisioning.Detail{})
-	select {
-	case <-fired:
-	case <-time.After(2 * time.Second):
-		t.Fatal("player recovery not triggered on StateOnline")
-	}
-
-	n.OnStateChange(provisioning.StateUnprovisioned, provisioning.Detail{Reason: provisioning.ReasonUnprovisioned})
-	select {
-	case <-fired:
-	case <-time.After(2 * time.Second):
-		t.Fatal("player recovery not triggered on StateUnprovisioned")
-	}
-
-	n.OnStateChange(provisioning.StateAPActive, provisioning.Detail{Reason: "scanning"})
-	select {
-	case <-fired:
-		t.Fatal("player recovery must not fire on StateAPActive")
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	// The OFFLINE legs of StateUnprovisioned must not fire it: a recovery
-	// there burns the one-shot latch on fetches that cannot succeed, and the
-	// real online transition then finds nothing left to recover with (the
-	// Ethernet-only boot regression the positive-match guard prevents).
-	for _, reason := range []string{"link-present", "link-unknown", "link-lost"} {
-		n.OnStateChange(provisioning.StateUnprovisioned, provisioning.Detail{Reason: reason})
-		select {
-		case <-fired:
-			t.Fatalf("player recovery must not fire on the offline %s leg", reason)
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-}
-
-// fakeBootFlows satisfies both boot-scoped flow interfaces for wiring tests.
+// fakeBootFlows satisfies the boot-scoped flow interface and both probe sinks.
 type fakeBootFlows struct {
 	probe      func() bool
 	entryProbe func() bool
 }
 
 func (f *fakeBootFlows) MaybeRunStartupOTAGateOnOnline(context.Context) {}
-func (f *fakeBootFlows) MaybeRecoverPlayerOnBootOnline(context.Context) {}
-func (f *fakeBootFlows) CompletePendingBootPlayerRecovery()             {}
 func (f *fakeBootFlows) SetBootLifecycleProbe(probe func() bool)        { f.probe = probe }
 func (f *fakeBootFlows) SetStartupOTAGateEntryProbe(probe func() bool)  { f.entryProbe = probe }
 
-// TestWireBootLifecycleHooksGatesOnBootWindow: BOTH boot-scoped hooks — the
-// startup OTA gate and the player recovery — must stay unwired for a process
+// TestWireBootLifecycleHooksGatesOnBootWindow: the boot-scoped hook — the
+// startup OTA gate — must stay unwired for a process
 // that started outside the kernel boot window. feral-controld.service is
 // Restart=always, so a mid-exhibition crash-restart re-delivers the initial
 // online state; an ungated OTA hook would let that restart spring a required
@@ -313,18 +264,12 @@ func TestWireBootLifecycleHooksGatesOnBootWindow(t *testing.T) {
 	if midLife.startupGate != nil {
 		t.Fatal("startup OTA gate must not be wired on a mid-life (non-boot) restart")
 	}
-	if midLife.playerRecovery != nil {
-		t.Fatal("player recovery must not be wired on a mid-life (non-boot) restart")
-	}
 
 	boot := &setupNotifier{ui: &spyNarrationUI{}, claimCtx: context.Background()}
 	flows := &fakeBootFlows{}
 	wireBootLifecycleHooks(boot, flows, func() bool { return true }, func() bool { return true })
 	if boot.startupGate == nil {
 		t.Fatal("startup OTA gate must be wired on a boot-window start")
-	}
-	if boot.playerRecovery != nil {
-		t.Fatal("legacy page recovery must not be wired for a native host")
 	}
 	if flows.probe == nil {
 		t.Fatal("the boot-window probe must be handed to the recovery flow so a parked recovery can expire")
@@ -466,8 +411,8 @@ func TestExternalLinkProbeExcludesOwnHotspot(t *testing.T) {
 	}
 }
 
-// fakeOTAOnlyFlow satisfies the startup-OTA interface and the probe sink but
-// NOT bootPlayerRecoveryFlow, discriminating where fakeBootFlows cannot.
+// fakeOTAOnlyFlow satisfies the startup-OTA interface and the boot-lifecycle
+// probe sink only.
 type fakeOTAOnlyFlow struct {
 	probe func() bool
 }
@@ -475,12 +420,10 @@ type fakeOTAOnlyFlow struct {
 func (f *fakeOTAOnlyFlow) MaybeRunStartupOTAGateOnOnline(context.Context) {}
 func (f *fakeOTAOnlyFlow) SetBootLifecycleProbe(p func() bool)            { f.probe = p }
 
-// TestWireBootLifecycleHooksProbeInjectionIsIndependent enforces the "neither
-// hook can end up wired but unguarded" invariant structurally: a flow that
-// implements only the OTA gate (no player recovery) must still receive the
-// boot-window probe. Regression: injecting the probe inside the
-// bootPlayerRecoveryFlow assertion would leave exactly this shape wired with
-// a nil probe — an OTA hook that never expires, finding 2 all over again.
+// TestWireBootLifecycleHooksProbeInjectionIsIndependent enforces the "the
+// hook cannot end up wired but unguarded" invariant structurally: a flow that
+// implements only the OTA gate must still receive the boot-window probe, or
+// the OTA hook never expires.
 func TestWireBootLifecycleHooksProbeInjectionIsIndependent(t *testing.T) {
 	n := &setupNotifier{ui: &spyNarrationUI{}, claimCtx: context.Background()}
 	flow := &fakeOTAOnlyFlow{}
@@ -490,9 +433,6 @@ func TestWireBootLifecycleHooksProbeInjectionIsIndependent(t *testing.T) {
 	}
 	if flow.probe == nil {
 		t.Fatal("the OTA gate must never be wired without its boot-window guard")
-	}
-	if n.playerRecovery != nil {
-		t.Fatal("an OTA-only flow must not have a player recovery wired")
 	}
 }
 

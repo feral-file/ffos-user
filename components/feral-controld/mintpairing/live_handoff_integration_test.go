@@ -24,7 +24,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/relayer"
 	"github.com/feral-file/ffos-user/components/feral-controld/state"
 	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
@@ -446,7 +445,7 @@ func (c *liveNoopCDP) Close()            {}
 func (c *liveNoopCDP) Initialized() bool { return true }
 
 func (c *liveNoopCDP) NoLogSend(method string, params map[string]interface{}) (interface{}, error) {
-	if method != cdp.METHOD_EVALUATE {
+	if method != mocks.METHOD_EVALUATE {
 		return nil, fmt.Errorf("unexpected CDP method %q", method)
 	}
 	expression, ok := params["expression"].(string)
@@ -467,4 +466,4 @@ func (c *liveNoopCDP) NoLogSend(method string, params map[string]interface{}) (i
 	}, nil
 }
 
-var _ cdp.CDP = (*liveNoopCDP)(nil)
+var _ mocks.CDP = (*liveNoopCDP)(nil)

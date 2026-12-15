@@ -15,7 +15,6 @@ import (
 
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/mocks"
 	refresher "github.com/feral-file/ffos-user/components/feral-controld/playlist-refresher"
@@ -66,7 +65,7 @@ func TestRefresher_SoftRefreshCarriesMediaHealthHints(t *testing.T) {
 	var mu sync.Mutex
 	var expressions []string
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, _ := params["expression"].(string)
 			mu.Lock()

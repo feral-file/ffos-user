@@ -140,17 +140,6 @@ type startupOTAGateFlow interface {
 	MaybeRunStartupOTAGateOnOnline(ctx context.Context)
 }
 
-// bootPlayerRecoveryFlow is the narrow slice of the executor the boot-online
-// player recovery needs. Asserted at wiring time like the other two flows.
-// The completion half is called from the CDP on-connect callback: provisioning
-// starts before the CDP supervisor, so the boot online transition can precede
-// the first DevTools connection, and the recovery is parked until it arrives.
-type bootPlayerRecoveryFlow interface {
-	MaybeRecoverPlayerOnBootOnline(ctx context.Context)
-	CompletePendingBootPlayerRecovery()
-	SetBootLifecycleProbe(probe func() bool)
-}
-
 // bootLifecycleWindow bounds how long after kernel boot a controld start still
 // counts as part of the boot. The boot-online player recovery is only wired
 // inside this window: outside it, a controld (re)start coexists with a player
@@ -160,10 +149,8 @@ const bootLifecycleWindow = 2 * time.Minute
 
 // startupOTAGateEntryWindow bounds how long after kernel boot a WAN arrival may
 // still trigger the startup OTA gate. Deliberately much wider than
-// bootLifecycleWindow, whose 2 minutes fit its own consumers (the wiring
-// decision runs moments after process start, and the parked player recovery
-// expiry guards a page that loaded with the network already up) but not this
-// one: WAN routinely trails boot by several minutes on a site-wide power
+// bootLifecycleWindow, whose 2 minutes fit its own consumer (the wiring
+// decision runs moments after process start) but not this one: WAN routinely trails boot by several minutes on a site-wide power
 // restore — the FF1 is up in under a minute while the building's router is
 // still converging — and gating entry on the 2-minute window silently skipped
 // the boot force-OTA in exactly the scenario reboots most often happen. Thirty
@@ -173,28 +160,25 @@ const bootLifecycleWindow = 2 * time.Minute
 const startupOTAGateEntryWindow = 30 * time.Minute
 
 // wireBootLifecycleHooks attaches the executor's boot-scoped online hooks to
-// the notifier — the startup OTA gate and the boot player recovery — and ONLY
-// when this process started within the kernel boot window. Both restore
-// boot-time behaviors, and the gate matters beyond taste: feral-controld.service
+// the notifier — the startup OTA gate — and ONLY when this process started
+// within the kernel boot window. It restores a boot-time behavior, and the
+// gate matters beyond taste: feral-controld.service
 // is Restart=always, so a mid-exhibition daemon crash-restart re-delivers the
 // initial online state, and an ungated OTA hook would let that restart spring a
 // required update — and its reboot — on a healthy playing device whose
-// mid-life updates belong to the nightly updater timer (the same disturbance
-// class the player-recovery gate exists to prevent). The absent hooks are what
-// encode "this is a boot, not a mid-life restart". Type assertions keep test
+// mid-life updates belong to the nightly updater timer. The absent hook is what
+// encodes "this is a boot, not a mid-life restart". Type assertions keep test
 // doubles without the methods harmlessly unwired, as with the claim flow.
 //
 // stillWithinBootWindow is consulted two ways: once here for the wiring
 // decision (moments after process start, so it doubles as "the process
 // started within the window"), and later — via SetBootLifecycleProbe — as the
-// continuing boot-window predicate for the player recovery's deferred
-// CDP-connect completion (a display-plugged-in-later Chromium's page loaded
-// with the network up). The OTA gate's ENTRY check (a device that booted
+// continuing boot-window predicate. The OTA gate's ENTRY check (a device that booted
 // offline and only gains WAN hours later must defer to the nightly updater
 // timer, not reboot mid-exhibition) gets its own, wider probe —
 // otaGateEntryOpen, cut to startupOTAGateEntryWindow — because WAN routinely
 // trails boot past bootLifecycleWindow on a power restore. Both probes are
-// injected independently of the hook assertions so neither hook can end up
+// injected independently of the hook assertion so the hook cannot end up
 // wired but unguarded.
 func wireBootLifecycleHooks(n *setupNotifier, ex any, stillWithinBootWindow, otaGateEntryOpen func() bool) {
 	if stillWithinBootWindow == nil || !stillWithinBootWindow() {
@@ -283,13 +267,6 @@ type setupNotifier struct {
 	// on network state (version check, possibly an update ladder) and the
 	// Notifier must not block. Shares claimCtx (both are daemon-lifetime).
 	startupGate func(context.Context)
-
-	// playerRecovery, when set, is the executor's one-shot boot-online player
-	// recovery (MaybeRecoverPlayerOnBootOnline). Only wired when the daemon
-	// started inside the boot window (uptimeWithin) — the trigger
-	// existing at all is what encodes "this is a boot, not a mid-life
-	// restart". Same goroutine/ctx contract as the other two hooks.
-	playerRecovery func(context.Context)
 }
 
 // withIdentity appends the device identity to trouble-state prose (the §4.6
@@ -408,16 +385,6 @@ func (n *setupNotifier) OnStateChange(s provisioning.State, d provisioning.Detai
 		// settled this boot, and while a run is in flight.
 		if n.startupGate != nil && wanConfirmed {
 			go n.startupGate(n.claimCtx)
-		}
-		// A player page that loaded before the network was up gets one
-		// recovery pass (in-app artwork refresh, page reload as fallback) now
-		// that WAN reachability is confirmed (monitord's probe drives this
-		// transition). One-shot; nil outside the boot lifecycle. Settled
-		// devices only, and when DevTools is not attached yet the recovery
-		// parks until the CDP supervisor's first connection — see
-		// MaybeRecoverPlayerOnBootOnline.
-		if n.playerRecovery != nil && wanConfirmed {
-			go n.playerRecovery(n.claimCtx)
 		}
 	case provisioning.StateOfflineRetrying:
 		switch d.Reason {

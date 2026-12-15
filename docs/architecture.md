@@ -97,19 +97,10 @@ feral-sys-monitord  --[sysmetrics]-----------> feral-controld
                     --[connectivity_change]--> feral-controld
                     --[connectivity_change]--> feral-watchdog
                     --[sysevent]-------------> feral-watchdog
-
-feral-controld      --[cdp_stuck]------------> feral-watchdog
 ```
 
-`cdp_stuck` (ffos-user#356) is report-only: `feral-controld`'s `cdp_stuck`
-fires when its own CDP client has failed to (re)dial Chromium's page target
-for a sustained period — a failure mode `feral-watchdog`'s `/json/version`
-polling cannot see on its own, since Chromium can keep answering
-`/json/version` while exposing zero or more than one devtools page target.
-`feral-controld` never acts on this itself; `feral-watchdog`'s
-`ChromiumMonitor` is still the only place that decides to restart
-`chromium-kiosk.service` or reboot — see invariant 12 below, added for this
-signal the same way invariant 1 already binds `feral-sys-monitord`.
+`feral-controld` emits no D-Bus signal. Its former `cdp_stuck` report
+(ffos-user#356) was removed with the CDP client that produced it.
 
 **RPC direction** (request/response):
 
@@ -155,8 +146,8 @@ belongs to watchdog/systemd. Thermal/service warnings never navigate playback.
 `chromium-kiosk.service` retains its operational name but launches the native
 host under Cage. It does not require `feral-player.service`. The ready target
 observes the host socket; controld starts independently for headless provisioning.
-Old CDP session/readiness/static-server paths are explicit rollback/fixture code,
-not normal playback dependencies. Historical CDP incident discussions elsewhere
+The old CDP client, session/readiness and boot page-recovery code is deleted.
+Historical CDP incident discussions elsewhere
 in this document do not authorize restoring that architecture. The isolated
 offline capture browser remains separate; native cache replay/onchfs bridging is
 still an explicit acceptance gap, not a hidden kiosk CDP dependency.
@@ -283,4 +274,4 @@ be removed or repurposed in isolation.
 9. `feral-controld`'s startup brings the hub, mDNS, and provisioning up before the relayer/CDP init, and the relayer connect is never fatal. Do not reorder so that a relayer or CDP failure can abort setup.
 10. `feral-sys-monitord` exposes D-Bus RPC (`GetConnectivityStatus`, `GetSysMetrics`), relied on by `feral-controld`. Do not remove without a coordinated update to all callers.
 11. The `:1111` command API's open LAN-open set (feral-file#3551: the controller tier, local sources only, while the owner's switch is open), `:1111/metrics`, and the system-wide `ip_unprivileged_port_start=80` sysctl are accepted, release-scoped surfaces ("Deliberately-open LAN surface" above). A command joins the controller tier, and so the LAN-open set, only if the next command can undo it. Add LAN authorization at the hub's shared middleware chokepoint (the local-source check lives there) or in the §7.2 policy, not by diverging individual routes.
-12. `feral-controld` may REPORT a health condition to `feral-watchdog` over D-Bus (today: `cdp_stuck`, ffos-user#356), but must never itself call `systemctl restart`/`reboot` on Chromium's behalf or decide to. `feral-watchdog`'s `ChromiumMonitor` remains the sole owner of that decision, folding any such report into its existing restart/fallback-hold/reboot-cap ladder and suppression gates rather than acting on it directly.
+12. `feral-controld` may REPORT a health condition to `feral-watchdog` over D-Bus (none today; the former `cdp_stuck` report, ffos-user#356, went with the CDP client), but must never itself call `systemctl restart`/`reboot` on Chromium's behalf or decide to. `feral-watchdog`'s `ChromiumMonitor` remains the sole owner of that decision, folding any such report into its existing restart/fallback-hold/reboot-cap ladder and suppression gates rather than acting on it directly.

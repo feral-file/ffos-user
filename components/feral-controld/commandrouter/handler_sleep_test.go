@@ -10,10 +10,10 @@ import (
 
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/commandrouter"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
+	"github.com/feral-file/ffos-user/components/feral-controld/mocks"
 )
 
 func sleepTestPlaylist() *dp1.Playlist {
@@ -43,7 +43,7 @@ func TestCommandHandler_Process_DisplayPlaylist_ControllerCastWakesSleepingPlaye
 		Return(map[string]any{"ok": true}, nil).
 		Times(1)
 	send := ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(playerOkResponse(), nil).
 		Times(1)
 	gomock.InOrder(wake, send)
@@ -89,7 +89,7 @@ func TestCommandHandler_Process_DisplayPlaylist_ControllerCastWhileAwakeDoesNotW
 		Return(sleepTestPlaylist(), dp1.CastPlan{}, nil).
 		Times(1)
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(playerOkResponse(), nil).
 		Times(1)
 	ts.mockStatusPoller.EXPECT().ForceRefresh().Times(1)

@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	constants "github.com/feral-file/ffos-user/components/feral-controld/constant"
 	"github.com/feral-file/ffos-user/components/feral-controld/mocks"
 	"github.com/feral-file/ffos-user/components/feral-controld/sleepschedule"
@@ -64,12 +63,12 @@ func TestSetSleepSchedule_ReenableClearsStaleManualOverride(t *testing.T) {
 		Times(1)
 
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(map[string]any{"message": map[string]any{"ok": true}}, nil).
 		Times(1)
 
 	e := &executor{
-		cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP},
+		player: mocks.CommandSender{CDP: mockCDP},
 		os:     mockOS,
 		json:   mockJSON,
 		clock:  mockClock,
@@ -150,12 +149,12 @@ func TestSetSleepSchedule_SetsDays(t *testing.T) {
 	})
 
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(map[string]any{"message": map[string]any{"ok": true}}, nil).
 		Times(1)
 
 	e := &executor{
-		cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP},
+		player: mocks.CommandSender{CDP: mockCDP},
 		os:     mockOS,
 		json:   wrapper.NewJSON(),
 		clock:  mockClock,
@@ -197,12 +196,12 @@ func TestSetSleepSchedule_DaysAbsentPreservesExisting(t *testing.T) {
 	})
 
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(map[string]any{"message": map[string]any{"ok": true}}, nil).
 		Times(1)
 
 	e := &executor{
-		cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP},
+		player: mocks.CommandSender{CDP: mockCDP},
 		os:     mockOS,
 		json:   wrapper.NewJSON(),
 		clock:  mockClock,
