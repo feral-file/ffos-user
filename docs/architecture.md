@@ -181,7 +181,7 @@ The FF1 native player uses CEF for web works and libmpv for standalone media acr
 The boundary between kiosk/UI code and daemon logic:
 
 - **Daemons own all state, policy, and side effects.** Daemons decide what to show, when to update, and what to do on errors.
-- **The native host renders the UI.** `feral-display` shows artwork (CEF for web works, libmpv for standalone media) and the setup and pairing overlays. Daemons drive it through `playercontrol.Native` over the host socket, not by modifying files on disk at runtime. Setup progress is pushed through the `setupDisplay` contract; there is no separate setup web page.
+- **The native host renders the UI.** `feral-display` shows artwork (CEF for web works, libmpv for standalone media) and the setup and pairing overlays. `feral-controld` drives it over the host socket (`playerlink.Client`), not by modifying files on disk at runtime: playback commands go through `playercontrol.Native`, and setup narration is sent by `setupui` directly as `overlay.set` with owner `setup` (`SetOverlay`). There is no separate setup web page.
 - **Mint pairing display belongs to the player UI.** `feral-controld` owns broker/session state and sends the `mintPairingDisplay` command, which `playercontrol.Native` delivers to the host as a pairing overlay above active artwork playback; `ffos-user` does not ship a separate mint-pairing QR page.
 - **The kiosk is a one-shot launcher script.** `users/feralfile/scripts/start-kiosk.sh` waits for a display (failing open) and launches `feral-display` under Cage. It contains no business logic and no daemon lifecycle.
 - **The kiosk deliberately does not gate on the network** (a blocked kiosk is a black screen). Retrying a work that failed to load is the native player's job (`components/feral-display/docs/BEHAVIOR.md`); `feral-controld` has no boot-time player recovery. The state machine that reloaded the Chromium page on the boot's first online transition (`devicectl/boot_recovery.go`, `playersession`) is deleted.
@@ -189,7 +189,7 @@ The boundary between kiosk/UI code and daemon logic:
 
 When adding new behavior that spans UI and daemon logic:
 1. The state and decision logic goes in a daemon (usually `feral-controld`).
-2. The daemon sends a command through `playercontrol.Native` to narrate, show an overlay, or change playback in the native host.
+2. The daemon sends it to the native host over the socket: a playback command through `playercontrol.Native`, or an overlay it owns through `playerlink.Client.SetOverlay` (as `setupui` does).
 3. The UI renders what it is told.
 
 ---
