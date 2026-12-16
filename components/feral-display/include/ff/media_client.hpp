@@ -52,6 +52,13 @@ class MediaClient {
   bool mixed_cache_ = false;
   std::string bundle_root_;
   bool fallback_live();
+  // Gateway fallback (feral-file#3661): which load of a content-addressed
+  // source this is (artwork_route's attempt), and whether it was opened
+  // from the network, the only kind another gateway can rescue.
+  size_t gateway_attempt_ = 0;
+  bool live_ = false;
+  bool next_gateway(const std::string& reason);
+  void reset();
   std::shared_ptr<CacheInbox> cache_;
 };
 }  // namespace ff

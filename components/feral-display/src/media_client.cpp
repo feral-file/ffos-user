@@ -96,7 +96,9 @@ MediaClient::MediaClient(Playback& playback, Presentation& presentation, Occurre
 }
 void MediaClient::start_live() {
   int fd = -1;
-  auto route = artwork_route(playback_.artwork_sources(), occurrence_.item, occurrence_.item.at("source"));
+  live_ = true;
+  auto route = artwork_route(playback_.artwork_sources(), occurrence_.item, occurrence_.item.at("source"),
+                             gateway_attempt_);
   source_override_ = route.url;
   if (!route.user_agent.empty()) user_agent_ = route.user_agent;
   const auto& url = route.url;
@@ -312,14 +314,7 @@ void MediaClient::fail(const std::string& message) {
     ArtworkCache::discard_media(local_media_key_);
     local_media_key_.clear();
     if (playback_.online()) {
-      presentation_.destroy(frames.capture);
-      presentation_.destroy(frames.shown);
-      frames = {};
-      loaded_ = false;
-      controls_.clear();
-      status = Json::object();
-      presented_sequence_ = received_sequence_ = 0;
-      received_ = std::chrono::steady_clock::now();
+      reset();
       try {
         start();
         return;
@@ -330,8 +325,41 @@ void MediaClient::fail(const std::string& message) {
       }
     }
   }
+  if (next_gateway(message)) return;
   failed_ = true;
   playback_.failed(id, message);
+}
+void MediaClient::reset() {
+  presentation_.destroy(frames.capture);
+  presentation_.destroy(frames.shown);
+  frames = {};
+  loaded_ = false;
+  controls_.clear();
+  status = Json::object();
+  presented_sequence_ = received_sequence_ = 0;
+  received_ = std::chrono::steady_clock::now();
+}
+// A content-addressed source that failed before it loaded (mpv reports a
+// gateway's 403 or 429 only as a failed open) is opened again on the next
+// configured gateway (feral-file#3661). One occurrence walks the list once;
+// a source no gateway serves still fails and Playback's recovery takes over.
+bool MediaClient::next_gateway(const std::string& reason) {
+  if (!live_ || loaded_ || !playback_.online()) return false;
+  const auto& sources = playback_.artwork_sources();
+  if (gateway_attempt_ + 1 >= artwork_route_attempts(sources, occurrence_.item)) return false;
+  const auto refused = gateway_host(source_override_);
+  ++gateway_attempt_;
+  reset();
+  try {
+    start_live();
+  } catch (const std::exception& error) {
+    failed_ = true;
+    playback_.failed(id, error.what());
+    return true;
+  }
+  std::cerr << "media: " << id << ": " << reason << " from " << refused << "; opening it from "
+            << gateway_host(source_override_) << '\n';
+  return true;
 }
 void MediaClient::controls(bool hold, const Json* stage,bool allow_direct) {
   if (playback_.desired() && playback_.desired()->id == id) {

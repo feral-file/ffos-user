@@ -22,7 +22,10 @@ type ArtworkSources struct {
 	BundleRoot   string   `json:"bundleRoot"`
 	GatewayHosts []string `json:"gatewayHosts,omitempty"`
 	UserAgent    string   `json:"userAgent,omitempty"`
-	Gateway      string   `json:"gateway,omitempty"`
+	// Gateways are the ordered IPFS gateways (uarewrite.Policy.Gateways):
+	// GatewayHosts' CID paths go to the first, and the player falls back
+	// through the rest when one refuses a work.
+	Gateways []string `json:"gateways,omitempty"`
 }
 
 type Client struct {

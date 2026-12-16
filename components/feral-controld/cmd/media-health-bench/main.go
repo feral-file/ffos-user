@@ -74,10 +74,10 @@ func main() {
 	defer func() { _ = store.Close() }()
 
 	// The default kiosk gateway policy, so the bench dials the wire the wall
-	// would (a retired gateway's CID path goes to the replacement gateway),
+	// would (a retired gateway's CID path goes to the first gateway),
 	// as the daemon's prober does; without it a work the wall renders can
 	// read inconclusive here on the retired gateway's 429.
-	rewriter, err := uarewrite.New(nil, "", "")
+	rewriter, err := uarewrite.New(nil, "", nil)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gateway policy:", err)
 		os.Exit(1)

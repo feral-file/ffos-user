@@ -39,8 +39,8 @@ var (
 )
 
 // maxConfirmGateways bounds the extra requests one probe may spend on a
-// gateway 404: the item deadline is the real bound, this keeps the request
-// budget predictable.
+// gateway 404 or refusal: the item deadline is the real bound, this keeps
+// the request budget predictable.
 const maxConfirmGateways = 2
 
 // Gateways is the ordered fallback list per network, as origins

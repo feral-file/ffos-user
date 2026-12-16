@@ -4,6 +4,7 @@
 #include <sys/types.h>
 
 #include <deque>
+#include <set>
 #include <functional>
 
 #include "ff/browser_surface.h"
@@ -79,6 +80,15 @@ class PublicBrowser {
   uint64_t document_generation_ = 0;
   bool check_sketch_startup_ = false, checking_bootstrap_ = false;
   void check_sketch_startup();
+  // Gateway fallback (feral-file#3661): which load of a content-addressed
+  // work this is (artwork_route's attempt), how many it has, the URL every
+  // load navigates to, and the loaders of loads abandoned for the next
+  // gateway, whose late events must not count as the work loading.
+  size_t gateway_attempt_ = 0, gateway_attempts_ = 1;
+  std::string first_navigation_url_;
+  std::set<std::string> abandoned_loaders_;
+  bool next_gateway(const std::string& reason, const std::string& loader = "");
+  void navigate();
   struct Pending {
     std::string data;
     size_t offset = 0;

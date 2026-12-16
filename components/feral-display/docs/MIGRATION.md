@@ -28,7 +28,7 @@ to the web player means installing an older image.
 | Status, playlist history, playback outcomes and device UA | Snapshots, history reads and unsolicited events on the same socket. A new player instance triggers reconciliation of device-owned intent. |
 | Pairing and setup narration | Host-owned overlays survive artist document navigation. |
 | Liveness and recovery | Socket handshake and health reads serve readiness and watchdog. Systemd owns process restarts. |
-| Routing and request headers | Controld sends operator gateway settings over the socket and attaches the media-health store's observed fallback to a cast. The player applies routing inside browser and standalone media playback. |
+| Routing and request headers | Controld sends operator gateway settings, including the ordered gateway list, over the socket and attaches the media-health store's observed fallback to a cast. The player applies routing inside browser and standalone media playback, and moves a refused content-addressed work to the next gateway. |
 | Offline capture and replay | Controld retains its independent headless capture browser and capture store. The host reads local manifests and verified blobs. Older HTML captures without original response headers need recapture. |
 | Screenshots and wall observations | The existing screenshot service captures compositor output. The LAN hub applies the device enrollment gate. |
 | Page navigation and JavaScript handler readiness | Player instance and occurrence identifiers replace page generations. The player manages CEF through private pipes within the artwork process tree. |

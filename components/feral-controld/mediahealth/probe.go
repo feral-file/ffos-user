@@ -78,17 +78,25 @@ type ProbeResult struct {
 	// UnreachableDeadAfter).
 	Unreachable    Unreachable
 	NetworkHealthy bool
-	// GatewayFailed marks a gateway's 404 on an arweave transaction that a
-	// second gateway SERVED (confirmAbsence): the work exists and one
-	// gateway failed to retrieve it. Reported as issue server_error, but it
+	// GatewayFailed marks a gateway's 404, or its refusal (401/403/429/5xx,
+	// routeAroundRefusal), on content a second gateway SERVED while the
+	// kiosk override is off: the work exists and one gateway failed to
+	// retrieve it. Reported as issue server_error, but it
 	// is an answer — the transaction is there — so it never advances, and
 	// in fact ends, the unreachable streak (PR #438 review, F24).
 	GatewayFailed bool
 	// ServedBy is the gateway origin that served a content-addressed source
-	// after the source's own gateway answered 404/410 (confirmAbsence, only
-	// when the kiosk override is active). The store records it and the
-	// kiosk interceptor loads the source through it.
+	// after the source's own gateway answered 404/410 (confirmAbsence) or
+	// refused it (routeAroundRefusal), only when the kiosk override is
+	// active. The store records it and the kiosk interceptor loads the
+	// source through it.
 	ServedBy string
+	// RefusedHost and RefusedStatus are the source's own gateway and the
+	// refusal it answered when ServedBy came from routeAroundRefusal. A
+	// 429/503 there still cools that host (Prober, cooledHost) for
+	// RetryAfter, exactly as it would have without the fallback.
+	RefusedHost   string
+	RefusedStatus int
 	// Recorded is set by the Prober: the result changed the store. False
 	// for results the store never records (guard and length refusals,
 	// skipped hosts) AND for writes the store refused (the low-disk guard,
@@ -204,13 +212,33 @@ func (p *Probe) ProbeOneWithin(ctx context.Context, source string, timeout time.
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res := p.probeOnce(ctx, source)
-	if res.Verdict == VerdictDead && res.Reason == ReasonHTTPStatus &&
-		(res.Status == http.StatusNotFound || res.Status == http.StatusGone) {
+	switch {
+	case res.Verdict == VerdictDead && res.Reason == ReasonHTTPStatus &&
+		(res.Status == http.StatusNotFound || res.Status == http.StatusGone):
 		if ref, ok := p.gateways().Ref(source); ok {
 			return p.confirmAbsence(ctx, res, ref)
 		}
+	case refused(res):
+		if ref, ok := p.gateways().Ref(source); ok {
+			return p.routeAroundRefusal(ctx, res, ref)
+		}
 	}
 	return res
+}
+
+// refused reports a gateway answer that is about the asker or the gateway,
+// never the content: an auth wall or block (401/403), a rate limit (429),
+// or a server error (5xx). Rarible's gateway answering every device request
+// with 403 is the case that made this matter (feral-file#3661).
+func refused(res ProbeResult) bool {
+	if res.Verdict != VerdictInconclusive || res.Reason != ReasonHTTPStatus {
+		return false
+	}
+	switch res.Status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+		return true
+	}
+	return res.Status >= 500 && res.Status < 600
 }
 
 // probeOnce is one source's probe under the caller's deadline.
@@ -635,6 +663,64 @@ func (p *Probe) gateways() *Gateways {
 }
 
 var defaultGateways = NewGateways(nil, nil)
+
+// routeAroundRefusal asks the network's other gateways, in order, at most
+// maxConfirmGateways, inside the caller's deadline, for content-addressed
+// content the source's own gateway refused (refused). The answers are read
+// as in confirmAbsence, with one difference: no answer elsewhere is a
+// verdict on the content, so when no other gateway serves it the refusal
+// stands exactly as probed — its status, Retry-After and unreachable
+// classification unchanged.
+//
+//   - A gateway serves it: valid media is `ok` with ServedBy = that origin,
+//     so the kiosk loads it there (Record.ServedBy). The refusing host is
+//     carried along (RefusedHost/RefusedStatus) so a 429/503 still cools it
+//     for its Retry-After. Without the kiosk override it is a gateway
+//     failure (GatewayFailed), as in confirmAbsence.
+//   - A gateway's content rule fails: a verdict about the content; it
+//     stands.
+//   - Anything else (404, another refusal, a timeout): the refusal stands.
+func (p *Probe) routeAroundRefusal(ctx context.Context, res ProbeResult, ref ContentRef) ProbeResult {
+	refusedHost := hostOf(res.WireURL)
+	for _, origin := range p.gateways().candidates(ref, refusedHost) {
+		alt := p.probeWhole(ctx, ref.URLOn(origin))
+		altHost := hostOf(origin)
+		switch {
+		case alt.Verdict == VerdictAlive:
+			if !p.OverrideActive {
+				res.Unreachable = ""
+				res.GatewayFailed = true
+				res.Detail = fmt.Sprintf("HTTP %d from the gateway; %s serves it", res.Status, altHost)
+				return res
+			}
+			alt.ServedBy = origin
+			alt.Detail = fmt.Sprintf("HTTP %d from %s; served by %s", res.Status, refusedHost, altHost)
+			alt.RefusedHost, alt.RefusedStatus, alt.RetryAfter = refusedHost, res.Status, res.RetryAfter
+			return alt
+		case alt.Verdict == VerdictDead && alt.Reason != ReasonHTTPStatus:
+			alt.Detail = fmt.Sprintf("%s (served by %s after HTTP %d from the gateway)", alt.Detail, altHost, res.Status)
+			return alt
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return res
+}
+
+// cooledHost is the host that asked for a pause in this result, and the
+// status it asked with: the host that answered a 429/503 the probe could not
+// get past, or the source's own gateway when another gateway served the
+// content after it answered one (routeAroundRefusal).
+func (r ProbeResult) cooledHost() (string, int, bool) {
+	switch {
+	case coolsHost(r.Status) && r.Verdict == VerdictInconclusive:
+		return hostOf(r.WireURL), r.Status, true
+	case r.RefusedHost != "" && coolsHost(r.RefusedStatus):
+		return r.RefusedHost, r.RefusedStatus, true
+	}
+	return "", 0, false
+}
 
 // confirmAbsence re-checks a gateway's 404/410 on a content-addressed path
 // against the network's other gateways, in order, at most

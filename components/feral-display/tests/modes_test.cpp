@@ -137,6 +137,16 @@ int main(){
    check(p.online()&&p.desired()->id==shown,"The first real report keeps a healthy work");
    p.command("connectivity.set",{{"online",true},{"sources",{{"bundleRoot","/tmp/other"}}}});
    check(p.desired()->id!=shown,"A later source change still reloads");
+   // The ordered gateway list is part of the sources (feral-file#3661).
+   const ff::Json gateways={"https://ipfs.feralfile.com","https://ipfs.filebase.io"};
+   p.command("connectivity.set",{{"online",true},{"sources",{{"bundleRoot","/tmp/other"},{"gatewayHosts",{"ipfs.io"}},{"gateways",gateways}}}});
+   check(p.artwork_sources().at("gateways")==gateways,"The gateway list is kept in order");
+   for(const ff::Json bad:{ff::Json("https://ipfs.feralfile.com"),ff::Json::array({1}),ff::Json(std::vector<std::string>(17,"https://gw.example"))}){
+     bool refused=false;
+     try{p.command("connectivity.set",{{"online",true},{"sources",{{"bundleRoot","/tmp/other"},{"gateways",bad}}}});}catch(const std::exception&){refused=true;}
+     check(refused,"A malformed gateway list is refused");
+   }
+   check(p.artwork_sources().at("gateways")==gateways,"A refused report keeps the last sources");
    ff::Playback q(store);q.tick(1000,1000);q.tick(16000,16000);
    q.command("playback.replace",{{"playlist",playlist}});auto live=q.desired()->id;q.committed(live);q.presented(live);
    q.command("connectivity.set",{{"online",false}});

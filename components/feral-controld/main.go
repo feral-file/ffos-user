@@ -1202,13 +1202,14 @@ func initializeApp(
 	var uaPolicy *uarewrite.Policy
 	if gatewayUserAgentConfig.IsEnabled() {
 		var uaHosts []string
-		var uaAgent, uaGateway string
+		var uaAgent string
+		var uaGateways []string
 		if gatewayUserAgentConfig != nil {
 			uaHosts = gatewayUserAgentConfig.Hosts
 			uaAgent = gatewayUserAgentConfig.UserAgent
-			uaGateway = gatewayUserAgentConfig.ReplacementGateway
+			uaGateways = gatewayUserAgentConfig.Gateways
 		}
-		policy, rejected, err := uarewrite.NewFromOperatorHosts(uaHosts, uaAgent, uaGateway)
+		policy, rejected, err := uarewrite.NewFromOperatorHosts(uaHosts, uaAgent, uaGateways)
 		if len(rejected) > 0 {
 			logger.Error("Ignoring unusable gatewayUserAgent entries; the rest of the block still applies",
 				zap.Strings("rejected", rejected))
@@ -1690,7 +1691,7 @@ func initializeApp(
 	if uaPolicy != nil {
 		sources.GatewayHosts = uaPolicy.Hosts()
 		sources.UserAgent = uaPolicy.UserAgent()
-		sources.Gateway = uaPolicy.ReplacementGateway()
+		sources.Gateways = uaPolicy.Gateways()
 	}
 	nativePlayer.Sources = sources
 	// Generation re-check seams (§4): a moved generation across an

@@ -77,8 +77,11 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
     auto source = occurrence_.item.at("source").get<std::string>();
     capture_ = std::move(capture);
     if (!offline_ && !capture_) {
-      const auto route = artwork_route(playback_.artwork_sources(), occurrence_.item, source, true);
-      routed_document_ = route.url != source;
+      const auto route = artwork_route(playback_.artwork_sources(), occurrence_.item, source);
+      gateway_attempts_ = artwork_route_attempts(playback_.artwork_sources(), occurrence_.item);
+      // A document a gateway may serve has its edition bootstrap checked: a
+      // gateway's CSP can block it, and another gateway may serve it intact.
+      routed_document_ = route.url != source || gateway_attempts_ > 1;
       navigation_url_ = gateway_document_url(source);
     }
     if (capture_ && !capture_->file_entry.empty())
@@ -107,6 +110,7 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
       // A request URL carries no fragment; compare and look up without it.
       hinted_request_ = navigation_url_.substr(0, navigation_url_.find('#'));
     }
+    first_navigation_url_ = navigation_url_;
     if (!streams_.empty()) {
       // The launcher reads this file before entering the fresh sandbox. The
       // worker's stream handler matches the request URL exactly, and a large
@@ -223,6 +227,54 @@ void PublicBrowser::send(const std::string& method, Json params, const std::stri
   writes_.push_back({std::move(data), 0, method == "Page.getLayoutMetrics"});
   replies_.emplace(sequence_,
                    Reply{method, session, reply ? std::move(reply) : [](const Json&) {}});
+}
+void PublicBrowser::navigate() {
+  send("Page.navigate",
+       {{"url", bundled_ ? Json(bundle_prefix_ + (decoration_ ? "setup-artwork/index.html" : "index.html"))
+                         : Json(navigation_url_)}},
+       session_, [this, attempt = gateway_attempt_](const Json& result) {
+         // A reply about a load abandoned for the next gateway is stale.
+         if (attempt != gateway_attempt_) return;
+         const auto error = result.value("errorText", "");
+         if (!error.empty() && resolved_native_mime.empty() && resolved_model_mime.empty() &&
+             next_gateway(error))
+           return;
+         navigation_error_ = error;
+       });
+}
+// A content-addressed work whose gateway refused it (an HTTP error, a failed
+// load, a bootstrap the gateway's CSP blocked) loads again on the next
+// configured gateway instead of failing (feral-file#3661). The page keeps
+// its URL; only the routing of its requests changes (artwork_route). One
+// occurrence walks the list once, so a work no gateway serves still fails
+// after gateway_attempts_ loads and Playback's recovery takes over.
+bool PublicBrowser::next_gateway(const std::string& reason, const std::string& loader) {
+  if (failed_ || bundled_ || decoration_ || offline_ || capture_ || session_.empty() ||
+      gateway_attempt_ + 1 >= gateway_attempts_)
+    return false;
+  const auto& sources = playback_.artwork_sources();
+  const auto& source = occurrence_.item.at("source").get_ref<const std::string&>();
+  const auto refused = gateway_host(artwork_route(sources, occurrence_.item, source, gateway_attempt_).url);
+  ++gateway_attempt_;
+  std::cerr << "browser: " << id << ": " << reason << " from " << refused << "; loading it from "
+            << gateway_host(artwork_route(sources, occurrence_.item, source, gateway_attempt_).url)
+            << " (gateway " << gateway_attempt_ + 1 << " of " << gateway_attempts_ << ")\n";
+  if (!loader.empty()) abandoned_loaders_.insert(loader);
+  routed_document_ = true;
+  main_document_request_.clear();
+  navigation_error_.clear();
+  initial_response_seen_ = loaded_ = checking_bootstrap_ = check_sketch_startup_ = false;
+  started_ = std::chrono::steady_clock::now();
+  navigation_url_ = first_navigation_url_;
+  // What the refused load observed is not the work's resource set.
+  observed_in_flight_.clear();
+  observed_index_.clear();
+  observed_resources_ = Json::array();
+  observed_payload_bytes_ = 0;
+  observed_incomplete_ = false;
+  observed_entry_.clear();
+  navigate();
+  return true;
 }
 void PublicBrowser::fail(const std::string& error) {
   if (failed_) return;
@@ -357,7 +409,7 @@ void PublicBrowser::record_observed_resource(const std::string& raw_url, const s
 }
 void PublicBrowser::continue_live(const std::string& request, const std::string& session, const Json& network) {
   auto url = network.at("url").get<std::string>();
-  auto route = artwork_route(playback_.artwork_sources(), occurrence_.item, url, true);
+  auto route = artwork_route(playback_.artwork_sources(), occurrence_.item, url, gateway_attempt_);
   Json params = {{"requestId", request}};
   if (route.url != url) params["url"] = route.url;
   if (!route.user_agent.empty()) {
@@ -414,7 +466,9 @@ void PublicBrowser::message(const Json& m) {
       patterns.push_back({{"urlPattern", "*"}});
     } else {
       auto hosts = playback_.artwork_sources().value("gatewayHosts", Json::array());
-      if (occurrence_.item.contains("ffObservedGateway")) {
+      // The work's own host is routed when the probe saw another gateway
+      // serve it, and whenever a later load may move it to another gateway.
+      if (occurrence_.item.contains("ffObservedGateway") || gateway_attempts_ > 1) {
         auto source = occurrence_.item.at("source").get<std::string>();
         auto uri = g_uri_parse(source.c_str(), G_URI_FLAGS_ENCODED, nullptr);
         if (uri && g_uri_get_host(uri)) hosts.push_back(g_uri_get_host(uri));
@@ -469,13 +523,7 @@ void PublicBrowser::message(const Json& m) {
       }
       send("Page.getFrameTree", {}, child, [this, child](const Json& tree) {
         main_frame_ = tree.at("frameTree").at("frame").at("id").get<std::string>();
-        send("Page.navigate",
-             {{"url", bundled_ ? Json(bundle_prefix_ +
-                                     (decoration_ ? "setup-artwork/index.html" : "index.html"))
-                              : Json(navigation_url_)}},
-             child, [this](const Json& result) {
-               navigation_error_ = result.value("errorText", "");
-             });
+        navigate();
       });
     } else if (type == "page") {
       // Popups never become device windows, including script-created blank tabs.
@@ -556,7 +604,7 @@ void PublicBrowser::message(const Json& m) {
     }
   } else if (method == "Page.frameNavigated" && session == session_) {
     const auto& frame = p.at("frame");
-    if (!frame.contains("parentId")) {
+    if (!frame.contains("parentId") && !abandoned_loaders_.contains(frame.value("loaderId", ""))) {
       ++document_generation_;
       checking_bootstrap_ = false;
       loaded_ = false;
@@ -649,8 +697,12 @@ void PublicBrowser::message(const Json& m) {
       }
     }
     if (session == session_ && p.value("type", "") == "Document" && !main_document_request_.empty() &&
-        p.value("requestId", "") == main_document_request_ && !p.value("canceled", false))
-      fail("Artwork navigation failed: " + p.value("errorText", "network error"));
+        p.value("requestId", "") == main_document_request_ && !p.value("canceled", false)) {
+      const auto error = p.value("errorText", "network error");
+      // Only the work's own first load moves gateways; a page that later
+      // navigates itself somewhere that fails has failed.
+      if (initial_response_seen_ || !next_gateway(error)) fail("Artwork navigation failed: " + error);
+    }
   } else if (method == "Network.responseReceived") {
     const auto& response = p.value("response", Json::object());
     if (!offline_ && !capture_ && !bundled_ && !decoration_ && !live_observed_emitted_) {
@@ -677,7 +729,10 @@ void PublicBrowser::message(const Json& m) {
     // Validate each top-level response, but classify the original source once.
     const auto status = response.value("status", 0);
     if (status >= 400) {
-      fail("Artwork HTTP " + std::to_string(status));
+      // A gateway's 4xx/5xx for a CID is that gateway's answer (a block, a
+      // rate limit, a node that does not hold it), not the content's.
+      if (initial_response_seen_ || !next_gateway("HTTP " + std::to_string(status), p.value("loaderId", "")))
+        fail("Artwork HTTP " + std::to_string(status));
       return;
     }
     if (main_document && status >= 200 && status < 400) {
@@ -696,7 +751,8 @@ void PublicBrowser::message(const Json& m) {
     // here. The host restarts it in the bundled model renderer.
     else if (!bundled_ && !occurrence_.item.value("mimeType", "").starts_with("model/") && (mime.starts_with("model/gltf") || mime == "model/vnd.gltf.binary")) resolved_model_mime = mime;
   } else if (method == "Page.lifecycleEvent" && (!bundled_ || decoration_) && session == session_ &&
-             p.value("name", "") == "load" && p.value("frameId", "") == main_frame_) {
+             p.value("name", "") == "load" && p.value("frameId", "") == main_frame_ &&
+             !abandoned_loaders_.contains(p.value("loaderId", ""))) {
     if(document_url_.empty() || document_url_=="about:blank")return;
     loaded_ = true;
     if (routed_document_) {
@@ -709,9 +765,14 @@ void PublicBrowser::message(const Json& m) {
              if (generation != document_generation_) return;
              checking_bootstrap_ = false;
              if (result.value("result", Json::object()).value("value", false) ||
-                 (result.contains("exceptionDetails") && blocked_init_script_ && missing_init_binding_))
-               fail(blocked_init_script_ ? "Artwork bootstrap blocked by gateway Content-Security-Policy"
-                                         : "Artwork edition bootstrap did not initialize");
+                 (result.contains("exceptionDetails") && blocked_init_script_ && missing_init_binding_)) {
+               // Filebase's `default-src 'self'` blocks fxhash's inline
+               // bootstrap; another gateway serves the same edition intact.
+               const std::string reason = blocked_init_script_
+                   ? "Artwork bootstrap blocked by gateway Content-Security-Policy"
+                   : "Artwork edition bootstrap did not initialize";
+               if (!next_gateway(reason)) fail(reason);
+             }
            });
     }
     loaded_at_=std::chrono::steady_clock::now();

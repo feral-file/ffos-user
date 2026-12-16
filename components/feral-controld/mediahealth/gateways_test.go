@@ -2,6 +2,7 @@ package mediahealth
 
 import (
 	"context"
+	"net/http"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -798,4 +799,84 @@ func TestGateways_UnconfiguredFallbackIsRetiredAtOpen(t *testing.T) {
 	assert.True(t, rec.Due(clock.Now()), "and the source is probed again now")
 	_, ok = st.GatewayOverride(keep, "")
 	assert.True(t, ok, "a configured fallback is untouched")
+}
+
+// A gateway that refuses the device (Rarible's Cloudflare answering every
+// request with 403, feral-file#3661) is routed around like a 404: the next
+// gateway that serves the content becomes the work's route, so the kiosk
+// loads it there.
+func TestGateways_RefusalIsRoutedAround(t *testing.T) {
+	for _, status := range []int{401, 403, 429, 500, 502, 503} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			f := newTableFetcher()
+			src := "https://ipfs.raribleuserdata.com/ipfs/" + cidA
+			f.answers[src] = ok(status, "text/html", []byte("Sorry, you have been blocked"), -1)
+			f.answers["https://ipfs.filebase.io/ipfs/"+cidA] = mp4(200)
+			p := newGatewayProber(t, f, true)
+
+			res := p.ProbeAndRecord(context.Background(), src)
+			assert.Equal(t, VerdictAlive, res.Verdict)
+			assert.Equal(t, "https://ipfs.filebase.io", res.ServedBy)
+			target, found := p.Store.GatewayOverride(src, "")
+			require.True(t, found, "the kiosk loads it through the gateway that served it")
+			assert.Equal(t, "https://ipfs.filebase.io/ipfs/"+cidA, target)
+		})
+	}
+}
+
+// When no other gateway serves it, the refusal stands exactly as probed:
+// inconclusive, never a verdict, and a 404 elsewhere does not turn a
+// refusal into a confirmed absence.
+func TestGateways_RefusalNobodyRoutesAroundStands(t *testing.T) {
+	f := newTableFetcher()
+	src := "https://ipfs.raribleuserdata.com/ipfs/" + cidA
+	f.answers[src] = ok(403, "", nil, -1)
+	f.answers["https://ipfs.filebase.io/ipfs/"+cidA] = ok(404, "", nil, -1)
+	f.answers["https://gateway.pinata.cloud/ipfs/"+cidA] = ok(403, "", nil, -1)
+	p := newGatewayProber(t, f, true)
+
+	res := p.ProbeAndRecord(context.Background(), src)
+	assert.Equal(t, VerdictInconclusive, res.Verdict)
+	assert.Equal(t, 403, res.Status)
+	assert.Empty(t, res.ServedBy)
+	assert.Equal(t, 1, f.count("https://ipfs.filebase.io/ipfs/"+cidA))
+	assert.Equal(t, 1, f.count("https://gateway.pinata.cloud/ipfs/"+cidA))
+}
+
+// Without the kiosk override the wall would still load the refusing gateway.
+func TestGateways_RefusalWithoutOverrideIsAGatewayFailure(t *testing.T) {
+	f := newTableFetcher()
+	src := "https://ipfs.raribleuserdata.com/ipfs/" + cidA
+	f.answers[src] = ok(403, "", nil, -1)
+	f.answers["https://ipfs.filebase.io/ipfs/"+cidA] = mp4(200)
+	p := newGatewayProber(t, f, false)
+
+	res := p.ProbeAndRecord(context.Background(), src)
+	assert.Equal(t, VerdictInconclusive, res.Verdict)
+	assert.True(t, res.GatewayFailed)
+	assert.Empty(t, res.ServedBy)
+	_, found := p.Store.GatewayOverride(src, "")
+	assert.False(t, found)
+}
+
+// A 429 that another gateway routed around still cools the host that sent
+// it for its Retry-After: the pacing a rate limit asks for is unchanged.
+func TestGateways_RoutedAround429StillCoolsItsHost(t *testing.T) {
+	clock := &testClock{t: time.Now()}
+	f := newTableFetcher()
+	src := "https://limited.example/ipfs/" + cidA
+	f.answers[src] = ok(429, "", nil, -1, "Retry-After", "30")
+	f.answers["https://ipfs.filebase.io/ipfs/"+cidA] = mp4(200)
+	p := newGatewayProber(t, f, true)
+	p.Now = clock.Now
+	p.Hosts = &HostLimiter{Now: clock.Now}
+
+	res := p.ProbeAndRecord(context.Background(), src)
+	assert.Equal(t, VerdictAlive, res.Verdict)
+	assert.Equal(t, "https://ipfs.filebase.io", res.ServedBy)
+	until, cooled := p.Hosts.Cooled("limited.example")
+	require.True(t, cooled, "the rate-limited host is still left alone")
+	assert.Equal(t, clock.t.Add(30*time.Second), until)
+	_, cooled = p.Hosts.Cooled("ipfs.filebase.io")
+	assert.False(t, cooled, "the gateway that served is not")
 }

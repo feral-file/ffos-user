@@ -412,16 +412,17 @@ func (p *Prober) probeOne(ctx context.Context, source string, timeout time.Durat
 		return ProbeResult{Source: redactForLog(source), Verdict: VerdictInconclusive, Err: ctx.Err()}, false
 	}
 	p.noteNetwork(&res)
-	if p.Hosts != nil && coolsHost(res.Status) && res.Verdict == VerdictInconclusive {
+	if host, status, ok := res.cooledHost(); p.Hosts != nil && ok {
 		// Keyed by the host that actually answered (post-redirect), which
 		// is the one asking for the pause; the pre-dial check above keys
 		// by the pre-redirect host, so a 429 at the end of a redirect
 		// chain cools the answering host and not the source's — accepted,
-		// the chain is the uncommon case.
-		p.Hosts.Cooldown(hostOf(res.WireURL), res.RetryAfter)
+		// the chain is the uncommon case. A 429 another gateway routed
+		// around still cools the host that sent it.
+		p.Hosts.Cooldown(host, res.RetryAfter)
 		logger.Info("media health: origin asked for a pause; host cooled",
-			zap.String("host", hostOf(res.WireURL)),
-			zap.Int("status", res.Status),
+			zap.String("host", host),
+			zap.Int("status", status),
 			zap.Duration("retry_after", res.RetryAfter))
 	}
 	res.Recorded = p.record(source, res, logger)

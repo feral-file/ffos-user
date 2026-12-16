@@ -28,10 +28,11 @@
 // <video>, or iframe navigation can never run. No header can fix that, so
 // for a matching host whose path is a content-addressed `/ipfs/<cid>...` the
 // policy instead hands Chromium a REPLACEMENT URL on a working gateway (see
-// RewriteURL). The DP-1 item source stays byte-for-byte what the app sent:
-// `Fetch.continueRequest`'s `url` override is invisible to the page, so
-// ff-player, the offline-cache identity (`sha256(item.source)`), and every
-// log still see the original URL. Slash runs and repeated `ipfs` segments
+// RewriteURL and DefaultGateways). The DP-1 item source stays
+// byte-for-byte what the app sent: `Fetch.continueRequest`'s `url`
+// override is invisible to the page, so ff-player, the offline-cache
+// identity (`sha256(item.source)`), and every log still see the original
+// URL. Slash runs and repeated `ipfs` segments
 // before the CID (`/ipfs//<cid>`, `/ipfs/ipfs/<cid>`: common tokenURI
 // mistakes the gateways redirect or refuse) are collapsed first, so those
 // are rewritten too (contentpath.IPFS, the parser the media-health probe
@@ -80,13 +81,42 @@ var DefaultHosts = []string{
 	"dweb.link",
 }
 
-// DefaultReplacementGateway is where `/ipfs/<cid>` requests bound for a
-// retired host are sent instead.
+// DefaultGateways are the gateways a content-addressed request is sent to,
+// in order. The first is where `/ipfs/<cid>` requests bound for a retired
+// host are sent (RewriteURL); the native player tries the rest, in order,
+// when a gateway refuses a work's document or media (feral-file#3661), so
+// one gateway that blocks the device no longer blanks every IPFS work.
 //
-// The playback gateway must serve executable artwork documents as well as
-// assets. A successful byte probe does not check whether the page can start.
-// Filebase's shared gateway blocks the inline edition bootstrap in fxhash works.
-const DefaultReplacementGateway = "https://ipfs.raribleuserdata.com"
+// The order is a trade-off measured on 2026-12-16, not a ranking of
+// gateways:
+//
+//   - ipfs.feralfile.com is first. It is Feral File's own node with
+//     `Gateway.NoFetch=true`: it serves only what Feral File pinned
+//     (feral-file#3500) and answers anything else with a fast 404, which the
+//     player takes as "try the next gateway". What it does serve it serves
+//     without a Content-Security-Policy, so a pinned fxhash edition starts.
+//   - ipfs.filebase.io fetches from the network and served every image and
+//     HTML probe, but it sends `Content-Security-Policy: default-src 'self'`.
+//     That blocks the inline `<script id="fxhash-snippet">` bootstrap of an
+//     fxhash edition (and any other inline script a web work carries). The
+//     player detects the blocked fxhash bootstrap and moves on to the next
+//     gateway; a web work whose inline script is blocked in other ways is not
+//     detected. It is therefore second: the first gateway that reaches
+//     unpinned content, safe for images and video, a last resort for
+//     documents.
+//   - gateway.pinata.cloud serves images and refuses HTML documents (403).
+//
+// ipfs.raribleuserdata.com was the single replacement until Rarible's
+// Cloudflare began answering every device request with 403 (feral-file
+// #3661); it must not come back without a fresh measurement from a device.
+// ipfs.io, dweb.link and w3s.link are retired or redirect to them. An
+// operator edit (gatewayUserAgent.gateways in controld.json) replaces this
+// list without a release.
+var DefaultGateways = []string{
+	"https://ipfs.feralfile.com",
+	"https://ipfs.filebase.io",
+	"https://gateway.pinata.cloud",
+}
 
 // Policy answers "does this URL need its User-Agent replaced, and with
 // what". It is immutable after construction and safe for concurrent use;
@@ -98,11 +128,13 @@ type Policy struct {
 	// userAgent is the replacement token. Never empty for a Policy
 	// returned by New.
 	userAgent string
-	// replacement is the gateway RewriteURL sends CID paths to, reduced to
-	// scheme and host. nil means the URL rule is OFF and every matching
-	// request takes the header rule; New never produces that, only
-	// NewFromOperatorHosts's last-resort salvage does (see there).
-	replacement *url.URL
+	// gateways are the ordered gateways for content-addressed requests,
+	// each reduced to scheme and host. RewriteURL sends CID paths to the
+	// first; the player falls back through the rest. Empty means the URL
+	// rule is OFF and every matching request takes the header rule; New
+	// never produces that, only NewFromOperatorHosts's last-resort salvage
+	// does (see there).
+	gateways []*url.URL
 }
 
 // New builds a Policy from an operator-supplied host list and User-Agent.
@@ -121,16 +153,37 @@ type Policy struct {
 // entry that still cannot yield a bare host after normalization is a
 // configuration error and is reported, not dropped — see the returned error.
 //
-// replacementGateway is where CID paths on a matching host are sent (see
-// RewriteURL); empty uses DefaultReplacementGateway. It must parse as an
-// http(s) URL whose host passes the same literal-host check as hosts, and
-// that host must NOT be in hosts: a listed host is by definition one that
-// does not serve content, so redirecting dweb.link's CIDs onto ipfs.io would
-// restore the black artwork this rule exists to fix. New reports that as an
-// error (the strict contract); the operator path salvages it instead — see
+// gateways are where CID paths go (see RewriteURL and DefaultGateways); an
+// empty list uses DefaultGateways. Each entry must parse as an http(s) URL
+// whose host passes the same literal-host check as hosts, and no entry's
+// host may be in hosts: a listed host is by definition one that does not
+// serve content, so redirecting dweb.link's CIDs onto ipfs.io would restore
+// the black artwork this rule exists to fix. New reports either as an error
+// (the strict contract); the operator path salvages it instead — see
 // NewFromOperatorHosts for why a construction error is the wrong outcome
-// for a hand-edited value.
-func New(hosts []string, userAgent string, replacementGateway string) (*Policy, error) {
+// for a hand-edited value. Duplicate gateways are kept once, first place.
+func New(hosts []string, userAgent string, gateways []string) (*Policy, error) {
+	set, ua, err := hostSet(hosts, userAgent)
+	if err != nil {
+		return nil, err
+	}
+	if len(gateways) == 0 {
+		gateways = DefaultGateways
+	}
+	var routes []*url.URL
+	for _, raw := range gateways {
+		gateway, err := usableGateway(raw, set)
+		if err != nil {
+			return nil, fmt.Errorf("uarewrite: invalid gateway %q: %w", raw, err)
+		}
+		routes = appendGateway(routes, gateway)
+	}
+	return &Policy{hosts: set, userAgent: ua, gateways: routes}, nil
+}
+
+// hostSet normalizes a host list (empty uses DefaultHosts) and a User-Agent
+// (empty uses DefaultUserAgent), failing on the first unusable host.
+func hostSet(hosts []string, userAgent string) (map[string]struct{}, string, error) {
 	if len(hosts) == 0 {
 		hosts = DefaultHosts
 	}
@@ -138,27 +191,40 @@ func New(hosts []string, userAgent string, replacementGateway string) (*Policy, 
 	if ua == "" {
 		ua = DefaultUserAgent
 	}
-	replacement, err := normalizeReplacementGateway(replacementGateway)
-	if err != nil {
-		return nil, fmt.Errorf("uarewrite: invalid replacement gateway %q: %w", replacementGateway, err)
-	}
-
 	set := make(map[string]struct{}, len(hosts))
 	for _, raw := range hosts {
 		host, err := normalizeHost(raw)
 		if err != nil {
-			return nil, fmt.Errorf("uarewrite: invalid host %q: %w", raw, err)
+			return nil, "", fmt.Errorf("uarewrite: invalid host %q: %w", raw, err)
 		}
 		set[host] = struct{}{}
 	}
 	if len(set) == 0 {
-		return nil, fmt.Errorf("uarewrite: host list resolved to no usable entries")
+		return nil, "", fmt.Errorf("uarewrite: host list resolved to no usable entries")
 	}
-	if _, listed := set[strings.ToLower(replacement.Hostname())]; listed {
-		return nil, fmt.Errorf("uarewrite: replacement gateway %q is itself a listed host", replacementGateway)
-	}
+	return set, ua, nil
+}
 
-	return &Policy{hosts: set, userAgent: ua, replacement: replacement}, nil
+// usableGateway normalizes one gateway and refuses one whose host is a
+// listed (retired) host.
+func usableGateway(raw string, listed map[string]struct{}) (*url.URL, error) {
+	gateway, err := normalizeGateway(raw)
+	if err != nil {
+		return nil, err
+	}
+	if _, retired := listed[strings.ToLower(gateway.Hostname())]; retired {
+		return nil, fmt.Errorf("is itself a listed host")
+	}
+	return gateway, nil
+}
+
+func appendGateway(routes []*url.URL, gateway *url.URL) []*url.URL {
+	for _, have := range routes {
+		if *have == *gateway {
+			return routes
+		}
+	}
+	return append(routes, gateway)
 }
 
 // NewFromOperatorHosts builds a Policy from a HAND-EDITED host list,
@@ -185,19 +251,17 @@ func New(hosts []string, userAgent string, replacementGateway string) (*Policy, 
 // policy tests pin, and the tolerance belongs here where "what a host is" is
 // already decided, not scattered across the wiring.
 //
-// The replacement gateway gets the same tolerance for the same reason: a
-// mistyped gateway, or one that names a listed (retired) host, must not
-// switch the CID rewrite off with only a log line to say why. An unusable
-// value is reported in the rejected list, spelled "replacementGateway=<raw>",
-// and the built-in default is used instead. If the DEFAULT is itself a
-// listed host (an operator who had listed Filebase for the header rule
-// before this rule existed), there is no gateway left to send CIDs to, so
-// the URL rule is turned off for this policy and that is reported the same
-// way — the interceptor stays up and the header rule keeps working for
-// every listed host, which is exactly what that config asked for before
-// the URL rule was born. Disabling the whole interceptor over it was the
-// previous behavior and the worse one.
-func NewFromOperatorHosts(hosts []string, userAgent string, replacementGateway string) (*Policy, []string, error) {
+// The gateway list gets the same tolerance for the same reason: a mistyped
+// gateway, or one that names a listed (retired) host, must not switch the
+// CID rewrite off with only a log line to say why. Each unusable entry is
+// reported in the rejected list, spelled "gateways=<raw>", and the rest of
+// the list applies; when none survives, DefaultGateways applies, less any
+// that are listed hosts. If every default is a listed host too, there is no
+// gateway left to send CIDs to, so the URL rule is turned off for this
+// policy and that is reported the same way — the header rule keeps working
+// for every listed host, which is exactly what that config asked for before
+// the URL rule was born.
+func NewFromOperatorHosts(hosts []string, userAgent string, gateways []string) (*Policy, []string, error) {
 	kept := make([]string, 0, len(hosts))
 	var rejected []string
 	for _, raw := range hosts {
@@ -207,55 +271,33 @@ func NewFromOperatorHosts(hosts []string, userAgent string, replacementGateway s
 		}
 		kept = append(kept, raw)
 	}
-
-	// New maps an empty list to DefaultHosts, so the all-rejected case needs
-	// no special handling here.
-	policy, err := New(kept, userAgent, replacementGateway)
-	if err == nil {
-		return policy, rejected, nil
+	// hostSet maps an empty list to DefaultHosts, so the all-rejected case
+	// needs no special handling here. An error now means the BUILT-IN host
+	// list is unusable, which is a programming error, not operator input.
+	set, ua, err := hostSet(kept, userAgent)
+	if err != nil {
+		return nil, rejected, err
 	}
-	if strings.TrimSpace(replacementGateway) != "" {
-		rejected = append(rejected, "replacementGateway="+replacementGateway)
-		if retry, rerr := New(kept, userAgent, ""); rerr == nil {
-			return retry, rejected, nil
+	var routes []*url.URL
+	for _, raw := range gateways {
+		gateway, gerr := usableGateway(raw, set)
+		if gerr != nil {
+			rejected = append(rejected, "gateways="+raw)
+			continue
+		}
+		routes = appendGateway(routes, gateway)
+	}
+	if len(routes) == 0 {
+		for _, raw := range DefaultGateways {
+			if gateway, gerr := usableGateway(raw, set); gerr == nil {
+				routes = appendGateway(routes, gateway)
+			}
 		}
 	}
-	// The default replacement is unusable too, which can only mean it is a
-	// listed host (it is a constant that passes every other check). Keep
-	// the header rule; drop the URL rule; say so.
-	if noURL, nerr := newHeaderOnly(kept, userAgent); nerr == nil {
-		rejected = append(rejected, "replacementGateway="+DefaultReplacementGateway+" (listed host; CID redirect off)")
-		return noURL, rejected, nil
+	if len(routes) == 0 {
+		rejected = append(rejected, "gateways="+strings.Join(DefaultGateways, ",")+" (listed hosts; CID redirect off)")
 	}
-	// An error now means the BUILT-IN host list is unusable, which is a
-	// programming error, not operator input.
-	return nil, rejected, err
-}
-
-// newHeaderOnly builds a Policy with the URL rule off. Reached only through
-// NewFromOperatorHosts's last-resort salvage; see there.
-func newHeaderOnly(hosts []string, userAgent string) (*Policy, error) {
-	p, err := New(hosts, userAgent, "")
-	if err == nil {
-		return p, nil
-	}
-	// New failed on the replacement check; rebuild without it.
-	if len(hosts) == 0 {
-		hosts = DefaultHosts
-	}
-	ua := strings.TrimSpace(userAgent)
-	if ua == "" {
-		ua = DefaultUserAgent
-	}
-	set := make(map[string]struct{}, len(hosts))
-	for _, raw := range hosts {
-		host, herr := normalizeHost(raw)
-		if herr != nil {
-			return nil, herr
-		}
-		set[host] = struct{}{}
-	}
-	return &Policy{hosts: set, userAgent: ua, replacement: nil}, nil
+	return &Policy{hosts: set, userAgent: ua, gateways: routes}, rejected, nil
 }
 
 // UserAgent is the replacement token to send for a matching request.
@@ -272,13 +314,15 @@ func (p *Policy) Hosts() []string {
 	return out
 }
 
-// ReplacementGateway is the origin CID paths are redirected to, as
-// "scheme://host", for logging and test assertions.
-func (p *Policy) ReplacementGateway() string {
-	if p.replacement == nil {
-		return ""
+// Gateways are the gateways for content-addressed requests, in order, as
+// "scheme://host": the first is RewriteURL's target, the rest are the
+// player's fallbacks. Empty when the URL rule is off.
+func (p *Policy) Gateways() []string {
+	out := make([]string, 0, len(p.gateways))
+	for _, gateway := range p.gateways {
+		out = append(out, gateway.Scheme+"://"+gateway.Host)
 	}
-	return p.replacement.Scheme + "://" + p.replacement.Host
+	return out
 }
 
 // RewriteURL returns the URL a matching, content-addressed request should be
@@ -302,12 +346,12 @@ func (p *Policy) ReplacementGateway() string {
 //
 // The caller must consult this BEFORE RewriteHeaders and use exactly one of
 // them: a redirected request keeps Chromium's own headers, because the
-// replacement gateway is an ordinary origin we have no evidence of
-// challenging browsers, and the whole reason the UA rule is scoped is that
+// first gateway is an ordinary origin we have no evidence of challenging
+// browsers, and the whole reason the UA rule is scoped is that
 // sending an unusual agent to an origin nobody measured is how artworks
 // that render today start failing.
 func (p *Policy) RewriteURL(rawURL string) (string, bool) {
-	if p.replacement == nil || !p.Matches(rawURL) {
+	if len(p.gateways) == 0 || !p.Matches(rawURL) {
 		return "", false
 	}
 	u, err := url.Parse(rawURL)
@@ -324,8 +368,8 @@ func (p *Policy) RewriteURL(rawURL string) (string, bool) {
 		return "", false
 	}
 	out := url.URL{
-		Scheme:     p.replacement.Scheme,
-		Host:       p.replacement.Host,
+		Scheme:     p.gateways[0].Scheme,
+		Host:       p.gateways[0].Host,
 		Path:       path,
 		RawQuery:   u.RawQuery,
 		ForceQuery: u.ForceQuery,
@@ -337,15 +381,15 @@ func (p *Policy) RewriteURL(rawURL string) (string, bool) {
 	return out.String(), true
 }
 
-// normalizeReplacementGateway reduces an operator-written gateway to scheme
-// and host. A path is tolerated and dropped ("https://ipfs.filebase.io/ipfs/"
-// is how a gateway is usually written down); a query or fragment is refused
-// for the same reason normalizeHost refuses them — url.Parse would silently
+// normalizeGateway reduces an operator-written gateway to scheme and host.
+// A path is tolerated and dropped ("https://ipfs.filebase.io/ipfs/" is how
+// a gateway is usually written down); a query or fragment is refused for
+// the same reason normalizeHost refuses them — url.Parse would silently
 // make them structure rather than fail.
-func normalizeReplacementGateway(raw string) (*url.URL, error) {
+func normalizeGateway(raw string) (*url.URL, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		s = DefaultReplacementGateway
+		return nil, fmt.Errorf("empty entry")
 	}
 	if i := strings.IndexAny(s, "?#"); i >= 0 {
 		return nil, fmt.Errorf("contains %q; use scheme and host only", s[i])

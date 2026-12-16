@@ -583,18 +583,23 @@ type GatewayUserAgentConfig struct {
 	// back to the defaults — the same landing point an unreadable block
 	// gets. See uarewrite.NewFromOperatorHosts.
 	Hosts []string `json:"hosts,omitempty"`
-	// ReplacementGateway is where a `/ipfs/<cid>` request bound for one of
-	// Hosts is sent instead, now that ipfs.io and dweb.link serve content
-	// only through an in-browser service worker (see uarewrite.RewriteURL).
-	// Scheme and host, e.g. "https://ipfs.filebase.io"; a trailing path is
-	// tolerated and dropped. Empty uses uarewrite.DefaultReplacementGateway.
-	// An unusable value, including one that names one of Hosts (a listed
-	// host does not serve content, so it cannot be the fallback), is
-	// DROPPED and named in an Error log, and the default applies — same
-	// salvage rule as Hosts. If the default is itself listed, the CID
-	// redirect is turned off and the User-Agent rule alone remains, which
-	// is also logged. The interceptor is never disabled over this field.
-	ReplacementGateway string `json:"replacementGateway,omitempty"`
+	// Gateways are the ordered gateways for content-addressed `/ipfs/<cid>`
+	// requests. A request bound for one of Hosts goes to the first, now
+	// that ipfs.io and dweb.link serve content only through an in-browser
+	// service worker (see uarewrite.RewriteURL); when a gateway refuses a
+	// work's document or media (any 4xx/5xx or a network error) the player
+	// tries the next, for the work's own content host as well as for Hosts
+	// (feral-file#3661). Each entry is scheme and host, e.g.
+	// "https://ipfs.filebase.io"; a trailing path is tolerated and dropped.
+	// Empty uses uarewrite.DefaultGateways, whose doc explains the order.
+	// An unusable entry, including one that names one of Hosts (a listed
+	// host does not serve content, so it cannot be a gateway), is DROPPED
+	// and named in an Error log and the rest apply; when none survives the
+	// defaults apply — same salvage rule as Hosts. If every default is
+	// listed too, the CID redirect and the fallback are turned off and the
+	// User-Agent rule alone remains, which is also logged. The interceptor
+	// is never disabled over this field.
+	Gateways []string `json:"gateways,omitempty"`
 }
 
 // IsEnabled reports whether the rewrite should run. It defaults ON: this is

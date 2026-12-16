@@ -902,10 +902,15 @@
                       "maxLength": 4096,
                       "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
                     },
-                    "gateway": {
-                      "type": "string",
-                      "maxLength": 4096,
-                      "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                    "gateways": {
+                      "type": "array",
+                      "maxItems": 16,
+                      "items": {
+                        "type": "string",
+                        "maxLength": 4096,
+                        "description": "Wire limit is 4096 UTF-8 bytes, additionally enforced by peers."
+                      },
+                      "description": "Ordered IPFS gateway origins: gatewayHosts CID paths go to the first; a refused content-addressed work is loaded again on the next."
                     },
                     "userAgent": {
                       "type": "string",
