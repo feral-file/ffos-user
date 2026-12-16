@@ -21,6 +21,7 @@ import (
 
 	"github.com/feral-file/ffos-user/components/feral-controld/arweave"
 	"github.com/feral-file/ffos-user/components/feral-controld/contentpath"
+	"github.com/feral-file/ffos-user/components/feral-controld/ipfs"
 	"github.com/feral-file/ffos-user/components/feral-controld/onchfs"
 	"github.com/feral-file/ffos-user/components/feral-controld/web3"
 )
@@ -165,6 +166,12 @@ type Web3CallResolver interface {
 	Resolve(ctx context.Context, req web3.Request) (*web3.Work, error)
 }
 
+// IPFSTreeResolver reads and verifies the files of an ipfs work
+// (ipfs.Resolver).
+type IPFSTreeResolver interface {
+	Resolve(ctx context.Context, req ipfs.Request) (*onchfs.Tree, error)
+}
+
 // DeviceLocalMaterializer writes device-local works into the store. Safe for
 // concurrent use.
 // ArweaveTxResolver reads and verifies one Arweave layer-1 transaction.
@@ -180,6 +187,7 @@ type DeviceLocalMaterializer struct {
 	onchfs  OnchfsTreeResolver
 	web3    Web3CallResolver
 	arweave ArweaveTxResolver
+	ipfs    IPFSTreeResolver
 	logger  *zap.Logger
 	now     func() time.Time
 	// base is the daemon's lifetime: a job outlives the display request that started
@@ -256,6 +264,7 @@ type DeviceLocalMaterializerConfig struct {
 	Onchfs  OnchfsTreeResolver
 	Web3    Web3CallResolver
 	Arweave ArweaveTxResolver
+	IPFS    IPFSTreeResolver
 	Logger  *zap.Logger
 	// Base bounds every job; cancel it to stop the materializer.
 	Base context.Context
@@ -282,7 +291,7 @@ type DeviceLocalMaterializerConfig struct {
 // NewDeviceLocalMaterializer returns a materializer over cfg.Store.
 func NewDeviceLocalMaterializer(cfg DeviceLocalMaterializerConfig) *DeviceLocalMaterializer {
 	m := &DeviceLocalMaterializer{
-		store: cfg.Store, onchfs: cfg.Onchfs, web3: cfg.Web3, arweave: cfg.Arweave, logger: cfg.Logger, base: cfg.Base,
+		store: cfg.Store, onchfs: cfg.Onchfs, web3: cfg.Web3, arweave: cfg.Arweave, ipfs: cfg.IPFS, logger: cfg.Logger, base: cfg.Base,
 		standalone: cfg.Standalone, maxBytes: cfg.MaxBytes, onReady: cfg.OnReady, now: cfg.Now,
 		inflight: map[string]*deviceLocalJob{},
 		evict:    cfg.Evict, fence: cfg.Fence,
@@ -554,6 +563,19 @@ func (m *DeviceLocalMaterializer) resources(ctx context.Context, source string, 
 			return nil, nil, err
 		}
 		return arweaveResources(a, source, work, freshUntil)
+	case contentpath.SchemeIPFS:
+		ref, ok := contentpath.ParseIPFSSourceURL(source)
+		if !ok {
+			return nil, nil, fmt.Errorf("ipfs: not a device-local ipfs source")
+		}
+		if m.ipfs == nil {
+			return nil, nil, fmt.Errorf("%w: ipfs", errNoResolver)
+		}
+		tree, err := m.ipfs.Resolve(ctx, ipfs.Request{CID: ref.CID(), CIDString: ref.Label, Path: ref.Path})
+		if err != nil {
+			return nil, nil, err
+		}
+		return ipfsResources(ref, source, tree, freshUntil)
 	}
 	return nil, nil, fmt.Errorf("device-local: %s is not a device-local source", truncateSourceForLog(source))
 }
@@ -728,7 +750,21 @@ func (m *DeviceLocalMaterializer) prune(keep string) {
 // sha256. Bodies are the plain bytes: a declared gzip content-encoding was
 // decoded when the tree was read, and Content-Encoding is never replayed.
 func onchfsResources(o contentpath.Onchfs, source string, tree *onchfs.Tree, freshUntil time.Time) ([]Resource, map[string][]byte, error) {
-	origin := o.Origin()
+	target, err := url.PathUnescape(o.Path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("onchfs: entry path %q: %w", o.Path, err)
+	}
+	resources, blobs, ok := treeResources(o.Origin(), target, source, tree, freshUntil)
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: the tree has no %q to open", onchfs.ErrNotFound, entryFile(target))
+	}
+	return resources, blobs, nil
+}
+
+// treeResources is how a verified file tree (onchfs, ipfs) becomes the
+// resources replay serves under origin. target is the decoded path the source
+// opens; ok is false when the tree has nothing there.
+func treeResources(origin, target, source string, tree *onchfs.Tree, freshUntil time.Time) ([]Resource, map[string][]byte, bool) {
 	blobs := map[string][]byte{}
 	byPath := map[string]Resource{}
 	paths := make([]string, 0, len(tree.Files))
@@ -810,10 +846,6 @@ func onchfsResources(o contentpath.Onchfs, source string, tree *onchfs.Tree, fre
 	}
 
 	entry := entryURL(source)
-	target, err := url.PathUnescape(o.Path)
-	if err != nil {
-		return nil, nil, fmt.Errorf("onchfs: entry path %q: %w", o.Path, err)
-	}
 	rootFile, singleFile := byPath[""]
 	switch {
 	case target == "" && singleFile:
@@ -837,9 +869,9 @@ func onchfsResources(o contentpath.Onchfs, source string, tree *onchfs.Tree, fre
 		index.URL = slashed
 		add(index)
 	default:
-		return nil, nil, fmt.Errorf("%w: the tree has no %q to open", onchfs.ErrNotFound, entryFile(target))
+		return nil, nil, false
 	}
-	return resources, blobs, nil
+	return resources, blobs, true
 }
 
 func hasPath(byPath map[string]Resource, p string) bool {

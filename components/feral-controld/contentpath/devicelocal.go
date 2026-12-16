@@ -61,13 +61,16 @@ const (
 	// SchemeArweave is an Arweave layer-1 transaction, content-addressed:
 	// the bytes are verified against the transaction id (docs/arweave.md).
 	SchemeArweave DeviceLocalScheme = "arweave"
+	// SchemeIPFS is an ipfs:// file or directory, verified block by block
+	// against its CID (docs/ipfs.md).
+	SchemeIPFS DeviceLocalScheme = "ipfs"
 )
 
 // deviceLocalSchemes is every scheme DeviceLocalSourceScheme can return
 // other than SchemeNone. A test pins the two against each other, so a scheme
 // added to the switch below and not here fails there rather than at a caller
 // that asks IsDeviceLocalScheme.
-var deviceLocalSchemes = []DeviceLocalScheme{SchemeOnchfs, SchemeWeb3, SchemeArweave}
+var deviceLocalSchemes = []DeviceLocalScheme{SchemeOnchfs, SchemeWeb3, SchemeArweave, SchemeIPFS}
 
 // IsDeviceLocalScheme reports whether s names a scheme the device resolves
 // itself. offlinecache derives its device-local media classes from this, so
@@ -91,6 +94,8 @@ func DeviceLocalSourceScheme(raw string) DeviceLocalScheme {
 		return SchemeWeb3
 	case IsArweaveSourceURL(raw):
 		return SchemeArweave
+	case IsIPFSSourceURL(raw):
+		return SchemeIPFS
 	}
 	return SchemeNone
 }

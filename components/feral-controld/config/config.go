@@ -429,6 +429,9 @@ type Config struct {
 	// the request timeout). Decoded by ArweaveTuning(), by the same
 	// salvage-not-reject rule as Web3 above.
 	Arweave json.RawMessage `json:"arweave,omitempty"`
+	// IPFS tunes how the device reads `ipfs://` works (the gateways asked).
+	// Decoded by IPFSTuning(), by the same rule as Arweave above.
+	IPFS json.RawMessage `json:"ipfs,omitempty"`
 
 	// Provisioning carries the escape-policy tuning block
 	// (docs/network-recovery-ux.md §4.1/§4.2) as RAW bytes, decoded
@@ -831,6 +834,39 @@ func (c *Config) ArweaveTuning(logger *zap.Logger) ArweaveConfig {
 				zap.Bool("disabled", disabled), zap.Error(err), zap.String("raw", string(c.Arweave)))
 		}
 		return ArweaveConfig{Disabled: disabled}
+	}
+	return a
+}
+
+// IPFSConfig tunes the device's own ipfs:// reader. Every field is optional.
+// It does not affect gateway links, nor mediaHealth.ipfsGateways.
+type IPFSConfig struct {
+	// Disabled turns the reader off: ipfs:// works are then left unplayable.
+	Disabled bool `json:"disabled,omitempty"`
+	// Gateways replaces the default list, in order of preference. They are not
+	// trusted with the bytes; they must serve CAR responses.
+	Gateways []string `json:"gateways,omitempty"`
+	// StallTimeoutSeconds is how long a gateway may send nothing; 0 is the
+	// default.
+	StallTimeoutSeconds int `json:"stallTimeoutSeconds,omitempty"`
+}
+
+// IPFSTuning decodes the ipfs block, by the same rule as ArweaveTuning.
+func (c *Config) IPFSTuning(logger *zap.Logger) IPFSConfig {
+	if len(c.IPFS) == 0 {
+		return IPFSConfig{}
+	}
+	var a IPFSConfig
+	if err := json.Unmarshal(c.IPFS, &a); err != nil {
+		var sa struct {
+			Disabled bool `json:"disabled"`
+		}
+		disabled := json.Unmarshal(c.IPFS, &sa) == nil && sa.Disabled
+		if logger != nil {
+			logger.Error("ipfs config block malformed; using built-in defaults",
+				zap.Bool("disabled", disabled), zap.Error(err), zap.String("raw", string(c.IPFS)))
+		}
+		return IPFSConfig{Disabled: disabled}
 	}
 	return a
 }

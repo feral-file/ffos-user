@@ -26,6 +26,7 @@ func TestDeviceLocalSchemesMatchTheSourceSwitch(t *testing.T) {
 	}
 	sources := map[contentpath.DeviceLocalScheme]string{
 		contentpath.SchemeArweave: ar.SourceURL(),
+		contentpath.SchemeIPFS:    "https://bafybeicv3y2hxzao6arvz64vkrviw4ghzrzowsx2kgyfzdqpjajjfuoptm.ipfs.invalid/",
 		contentpath.SchemeWeb3:    web3.SourceURL(),
 		contentpath.SchemeOnchfs:  onchfs.SourceURL(),
 	}
@@ -38,7 +39,7 @@ func TestDeviceLocalSchemesMatchTheSourceSwitch(t *testing.T) {
 			t.Fatalf("IsDeviceLocalScheme(%q) = false for a scheme the switch returns", got)
 		}
 	}
-	for _, s := range []contentpath.DeviceLocalScheme{contentpath.SchemeNone, "https", "inline", "ipfs"} {
+	for _, s := range []contentpath.DeviceLocalScheme{contentpath.SchemeNone, "https", "inline", "ar"} {
 		if contentpath.IsDeviceLocalScheme(s) {
 			t.Fatalf("IsDeviceLocalScheme(%q) = true", s)
 		}

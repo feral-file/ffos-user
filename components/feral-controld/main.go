@@ -36,6 +36,7 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
 	"github.com/feral-file/ffos-user/components/feral-controld/helper"
 	"github.com/feral-file/ffos-user/components/feral-controld/hub"
+	"github.com/feral-file/ffos-user/components/feral-controld/ipfs"
 	"github.com/feral-file/ffos-user/components/feral-controld/logger"
 	"github.com/feral-file/ffos-user/components/feral-controld/mdns"
 	"github.com/feral-file/ffos-user/components/feral-controld/mediahealth"
@@ -1069,6 +1070,7 @@ func initializeApp(
 	onchfsConfig := config.Get().OnchfsTuning(logger)
 	web3Config := config.Get().Web3Tuning(logger)
 	arweaveConfig := config.Get().ArweaveTuning(logger)
+	ipfsConfig := config.Get().IPFSTuning(logger)
 	if offlineCacheConfig != nil && offlineCacheConfig.Enabled {
 		ocOpts := offlinecache.OptionsFromConfig(offlineCacheConfig)
 		ocRuntime := offlinecache.Bootstrap(
@@ -1124,7 +1126,10 @@ func initializeApp(
 	if arweaveConfig.Disabled {
 		logger.Info("arweave reader disabled by config; ar:// works stay unplayable")
 	}
-	if onchfsConfig.Disabled && web3Config.Disabled && arweaveConfig.Disabled {
+	if ipfsConfig.Disabled {
+		logger.Info("ipfs reader disabled by config; ipfs:// works stay unplayable")
+	}
+	if onchfsConfig.Disabled && web3Config.Disabled && arweaveConfig.Disabled && ipfsConfig.Disabled {
 		logger.Info("every device-local reader is disabled by config")
 	} else {
 		if offlineCacheStore == nil {
@@ -1174,6 +1179,11 @@ func initializeApp(
 			arweaveResolver = arweave.NewResolver(endpoints, arweave.NewHTTPClient(timeout), logger)
 			logger.Info("arweave reader ready", zap.Strings("nodes", endpoints))
 		}
+		var ipfsResolver *ipfs.Resolver
+		if !ipfsConfig.Disabled {
+			ipfsResolver = ipfs.NewResolver(ipfsConfig.Gateways, time.Duration(ipfsConfig.StallTimeoutSeconds)*time.Second, logger)
+			logger.Info("ipfs reader ready", zap.Strings("gateways", ipfsResolver.Endpoints()))
+		}
 		cfg := offlinecache.DeviceLocalMaterializerConfig{
 			Store: offlineCacheStore, Logger: logger, Base: context,
 			Standalone: offlineCache == nil,
@@ -1201,9 +1211,12 @@ func initializeApp(
 		if arweaveResolver != nil {
 			cfg.Arweave = arweaveResolver
 		}
+		if ipfsResolver != nil {
+			cfg.IPFS = ipfsResolver
+		}
 		deviceLocalMaterializer = offlinecache.NewDeviceLocalMaterializer(cfg)
 		logger.Info("device-local materializer ready",
-			zap.Bool("onchfs", onchfsResolver != nil), zap.Bool("web3", web3Resolver != nil), zap.Bool("arweave", arweaveResolver != nil),
+			zap.Bool("onchfs", onchfsResolver != nil), zap.Bool("web3", web3Resolver != nil), zap.Bool("arweave", arweaveResolver != nil), zap.Bool("ipfs", ipfsResolver != nil),
 			zap.Bool("offline_cache_feature", offlineCache != nil))
 	}
 

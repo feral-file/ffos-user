@@ -30,7 +30,10 @@ func DeviceLocalSource(source string) string {
 	if mapped := Web3Source(source); mapped != source {
 		return mapped
 	}
-	return ArweaveSource(source)
+	if mapped := ArweaveSource(source); mapped != source {
+		return mapped
+	}
+	return IPFSSource(source)
 }
 
 // DeviceLocalSourceVariants lists every device-local source source can be
@@ -47,13 +50,16 @@ func DeviceLocalSourceVariants(source string) []string {
 	if mapped := ArweaveSource(source); mapped != source {
 		return []string{mapped}
 	}
+	if mapped := IPFSSource(source); mapped != source {
+		return []string{mapped}
+	}
 	return nil
 }
 
 // SameDeviceLocalWork reports whether a and b name the same device-local
 // work, whatever form either is in.
 func SameDeviceLocalWork(a, b string) bool {
-	return SameOnchfsWork(a, b) || SameWeb3Work(a, b) || SameArweaveWork(a, b)
+	return SameOnchfsWork(a, b) || SameWeb3Work(a, b) || SameArweaveWork(a, b) || SameIPFSWork(a, b)
 }
 
 // mapDeviceLocalSources returns items with every device-local source
@@ -85,5 +91,8 @@ func deviceLocalItemSource(item dp1playlist.PlaylistItem) string {
 	if mapped := Web3Source(item.Source); mapped != item.Source {
 		return mapped
 	}
-	return ArweaveSource(item.Source)
+	if mapped := ArweaveSource(item.Source); mapped != item.Source {
+		return mapped
+	}
+	return IPFSSource(item.Source)
 }

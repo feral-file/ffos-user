@@ -32,8 +32,16 @@ import (
 const maxCIDLength = 256
 
 func IsCID(s string) bool {
+	_, ok := DecodeCID(s)
+	return ok
+}
+
+// DecodeCID returns the binary CIDv1 form of s: <1><codec><multihash>. A CIDv0
+// comes back as the dag-pb CIDv1 over the same multihash, which names the same
+// block.
+func DecodeCID(s string) ([]byte, bool) {
 	if len(s) < 2 || len(s) > maxCIDLength {
-		return false
+		return nil, false
 	}
 	var raw []byte
 	var ok bool
@@ -41,7 +49,10 @@ func IsCID(s string) bool {
 	case len(s) == 46 && strings.HasPrefix(s, "Qm"):
 		// CIDv0: a bare base58btc sha2-256 multihash, 34 bytes.
 		raw, ok = decodeBase58(s)
-		return ok && len(raw) == 34 && raw[0] == 0x12 && raw[1] == 0x20
+		if !ok || len(raw) != 34 || raw[0] != 0x12 || raw[1] != 0x20 {
+			return nil, false
+		}
+		return append([]byte{1, 0x70}, raw...), true
 	case s[0] == 'b':
 		raw, ok = decodeBase32Lower(s[1:])
 	case s[0] == 'B':
@@ -65,12 +76,12 @@ func IsCID(s string) bool {
 	case s[0] == 'z':
 		raw, ok = decodeBase58(s[1:])
 	default:
-		return false
+		return nil, false
 	}
-	if !ok {
-		return false
+	if !ok || !isCIDv1Bytes(raw) {
+		return nil, false
 	}
-	return isCIDv1Bytes(raw)
+	return raw, true
 }
 
 // isCIDv1Bytes validates <version=1 varint><codec varint><multihash>.

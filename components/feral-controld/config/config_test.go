@@ -943,3 +943,15 @@ func TestArweaveTuningPermissiveDecode(t *testing.T) {
 		t.Error("a malformed block with a nil logger must still default to enabled")
 	}
 }
+
+func TestIPFSTuningPermissiveDecode(t *testing.T) {
+	c := &config.Config{IPFS: json.RawMessage(`{"gateways":["https://a.example"],"stallTimeoutSeconds":5}`)}
+	got := c.IPFSTuning(zaptest.NewLogger(t))
+	if got.Disabled || len(got.Gateways) != 1 || got.StallTimeoutSeconds != 5 {
+		t.Errorf("got %+v", got)
+	}
+	c.IPFS = json.RawMessage(`{"disabled":true,"gateways":{}}`)
+	if !c.IPFSTuning(zaptest.NewLogger(t)).Disabled {
+		t.Error("an explicit off survives a malformed sibling")
+	}
+}

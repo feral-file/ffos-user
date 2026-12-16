@@ -95,6 +95,8 @@ const (
 	// its id. Derived from the scheme like the two above; the constant is
 	// only a name for tests and logs.
 	ClassArweave = MediaClass(contentpath.SchemeArweave)
+	// ClassIPFS is a device-local ipfs source, verified against its CID.
+	ClassIPFS = MediaClass(contentpath.SchemeIPFS)
 )
 
 // IsDeviceHeldClass reports whether a class is one the device produces itself

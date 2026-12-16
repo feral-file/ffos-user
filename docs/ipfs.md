@@ -1,0 +1,80 @@
+# ipfs:// works verified on the device (prototype)
+
+controld reads an `ipfs://<cid>[/<path>]` work itself, checks every block
+against the CID, and serves it from the offline cache under
+`https://<cid>.ipfs.invalid/…`. Not released; never run on a device.
+
+Gateway links (`https://host/ipfs/<cid>…`) are **not** covered: the kiosk still
+loads them from their gateway and trusts what it sends.
+
+## What is checked
+
+- The CID given is the only thing trusted. The reader asks a gateway for a CAR
+  (`GET /ipfs/<cid>/<path>?format=car&dag-scope=all`), hashes every block
+  itself, and walks from that CID. CAR header roots and section CIDs are
+  ignored. A missing or altered block fails the read and the next gateway is
+  asked.
+- No signature and no publisher: the CID is the content. Availability is the
+  only thing left to the gateway.
+- A HAMT directory lookup searches the shards received instead of hashing the
+  name (murmur3 is not implemented). Every shard is verified, so a found name
+  is in the directory; a name placed in the wrong bucket by whoever built the
+  directory would be found here and not by a gateway.
+
+## Which files are read
+
+The path asked for. A directory is read whole. A path ending `.html`/`.htm`
+reads its parent directory, so relative URLs work. References that leave that
+directory, and absolute `/ipfs/…` URLs inside a page, do not resolve.
+
+## Limits and refusals (this device's choice, not the protocol's)
+
+| | |
+|---|---|
+| file bytes per work | 128 MiB (ar:// stays 16 MiB) |
+| files per directory work | 2000 |
+| one CAR block | 4 MiB |
+| silence from a gateway | 20 s, then the next one |
+| whole read | the materializer's 2 min |
+
+Also refused: hashes other than sha2-256 and identity, codecs other than raw
+and dag-pb, symlinks, entry names that are empty, `.`, `..` or contain `/`.
+A refused work shows as a failed load on screen; the reason is logged by
+controld as `device-local: work not materialized`.
+
+The work is held in memory about twice while it is read (CAR blocks plus
+assembled files). Memory on an FF1 was not measured.
+
+Content type: UnixFS records none. File extension, else the first bytes.
+
+## Config
+
+`controld.json` → `ipfs: {disabled, gateways, stallTimeoutSeconds}`.
+`mediaHealth.ipfsGateways` is a separate list and unchanged.
+
+## Measured (2026-12-16, from a Mac, not an FF1)
+
+`?format=car` and `?format=raw` with one CID: `ipfs.filebase.io` and
+`gateway.pinata.cloud` answered 200 (the defaults). `ipfs.feralfile.com`
+answered a 120-byte CAR (raw: 404). `trustless-gateway.link`, `ipfs.io` and
+`dweb.link` answered 52x, `ipfs.raribleuserdata.com` 403, `4everland.io` 301.
+One probe each.
+
+Sample exhibition S01:E01 (35 items, 34 distinct paths, all as
+`ipfs.raribleuserdata.com` links), read as `ipfs://`: 33 of 34 read and
+verified, 0.4 to 19 s each, largest 98 MB (video) and 108 MB (a 53-file
+directory). Refused: "World is Turning" — its CID is a directory of 240 MB.
+
+## Contracts read
+
+| Fact | Where |
+|---|---|
+| CAR requests take a path and `dag-scope`, default `all` | IPFS Trustless Gateway spec, "dag-scope" |
+| A client must verify CAR completeness; an incomplete stream is a failure | same, "Streaming and Missing Child Blocks" |
+| 404 when the root block is not available | same, "404 Not Found" |
+| CARv1: varint-prefixed sections, header first, then CID + block | IPLD CARv1 spec |
+| dag-pb field numbers; both field orders accepted; UnixFS types and fields; links and blocksizes must agree; HAMT fanout ≤ 1024, multiple of 8, hex prefix on names | IPFS UnixFS spec |
+
+Observed only, not promised: which gateways serve CAR; that a gateway's CAR for
+a path includes the HAMT shards on the way (the walk fails, and does not guess,
+when they are absent).
