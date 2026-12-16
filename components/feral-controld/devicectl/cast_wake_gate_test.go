@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/mocks"
 	"github.com/feral-file/ffos-user/components/feral-controld/sleepschedule"
 )
@@ -24,7 +23,7 @@ func TestPlayerCastWakeGate_FailedWakeKeepsCastEligible(t *testing.T) {
 	mockCDP := mocks.NewMockCDP(ctrl)
 	mockCDP.EXPECT().Initialized().Return(true).AnyTimes()
 	failNext := false
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(string, map[string]interface{}) (interface{}, error) {
 			if failNext {
 				failNext = false
@@ -33,7 +32,7 @@ func TestPlayerCastWakeGate_FailedWakeKeepsCastEligible(t *testing.T) {
 			return map[string]any{"message": map[string]any{"ok": true}}, nil
 		}).AnyTimes()
 
-	e := &executor{cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP}, logger: zaptest.NewLogger(t)}
+	e := &executor{player: mocks.CommandSender{CDP: mockCDP}, logger: zaptest.NewLogger(t)}
 	ctx := context.Background()
 	needsWake := PlayerCastWakeGate(e)
 	navBlocked := PlayerSleepGate(e)

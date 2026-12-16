@@ -18,7 +18,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/commandrouter"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/contentpolicy"
@@ -305,7 +304,7 @@ func TestCommandHandler_SetSeriesPlayback_RecastToRandomPushesTheChosenPickToThe
 
 	var expressions []string
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, _ := params["expression"].(string)
 			expressions = append(expressions, expr)
@@ -399,7 +398,7 @@ func TestCommandHandler_DisplayPlaylist_PushesTheAcceptedRandomPickOnTheInitialC
 
 	var expression string
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
 			expression, _ = params["expression"].(string)
 			return playerOkResponse(), nil
@@ -503,7 +502,7 @@ func TestCommandHandler_SetSeriesPlayback_RecastOfAPlaylistURLCastDoesNotReResol
 		AnyTimes()
 
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(playerOkResponse(), nil).
 		Times(2)
 	mockStatusPoller.EXPECT().ForceRefresh().Times(2)
@@ -596,7 +595,7 @@ func TestCommandHandler_SetSeriesPlayback_RecastOfAScheduledPlaylistURLCastPrese
 		}).
 		AnyTimes()
 
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(playerOkResponse(), nil).Times(2)
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(playerOkResponse(), nil).Times(2)
 	mockStatusPoller.EXPECT().ForceRefresh().Times(2)
 
 	_, err := handler.Process(ctx, commands.Command{
@@ -686,7 +685,7 @@ func TestCommandHandler_SetSeriesPlayback_RecastOfAnUnscheduledPlaylistURLCastPr
 		}).
 		AnyTimes()
 
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(playerOkResponse(), nil).Times(2)
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(playerOkResponse(), nil).Times(2)
 	mockStatusPoller.EXPECT().ForceRefresh().Times(2)
 
 	_, err := handler.Process(ctx, commands.Command{
@@ -797,7 +796,7 @@ func TestCommandHandler_SetSeriesPlayback_RecastOfAnUnscheduledDynamicPlaylistCa
 		}).
 		AnyTimes()
 
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(playerOkResponse(), nil).Times(2)
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(playerOkResponse(), nil).Times(2)
 	mockStatusPoller.EXPECT().ForceRefresh().Times(2)
 
 	_, err = handler.Process(ctx, commands.Command{
@@ -879,7 +878,7 @@ func TestCommandHandler_SetSeriesPlayback_ConcurrentRequestsCoalesceWithoutLosin
 	var mu sync.Mutex
 	var expressions []string
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, _ := params["expression"].(string)
 			mu.Lock()
@@ -997,7 +996,7 @@ func TestCommandHandler_SetSeriesPlayback_DefaultPlaybackInvalidatesTheSeriesCac
 	// displayDefaultPlaylist. setSeriesPlayback below must NOT trigger a
 	// third — recastForMode must see an invalidated cache.
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(playerOkResponse(), nil).
 		Times(2)
 	mockStatusPoller.EXPECT().ForceRefresh().Times(2)
@@ -1176,7 +1175,7 @@ func TestCommandHandler_SetSeriesPlayback_FailedRecastKeepsTheDisplayedSeries(t 
 	// refused by the player. Send 3: the "full" re-display.
 	var expressions []string
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, _ := params["expression"].(string)
 			expressions = append(expressions, expr)
@@ -1316,7 +1315,7 @@ func TestCommandHandler_SetSeriesPlayback_PlayerRefusedCastIsNotRecast(t *testin
 	// Exactly one send: the refused display request. setSeriesPlayback below must not
 	// trigger a second.
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(playerNotOkResponse(), nil).
 		Times(1)
 	mockStatusPoller.EXPECT().ForceRefresh().AnyTimes()
@@ -1405,7 +1404,7 @@ func TestCommandHandler_SetSeriesPlayback_NoOpWhenTheDisplayedSeriesNeverResolve
 		Times(1)
 
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(playerOkResponse(), nil).
 		Times(1)
 	mockStatusPoller.EXPECT().ForceRefresh().Times(1)
@@ -1493,7 +1492,7 @@ func TestCommandHandler_DisplayPlaylist_DoesNotPushAWithheldRandomPickEvenWhenTh
 
 	var expression string
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
 			expression, _ = params["expression"].(string)
 			return playerOkResponse(), nil
@@ -1576,7 +1575,7 @@ func TestCommandHandler_SetSeriesPlayback_RecastDoesNotPushWhenThePlayerRefusesT
 
 	callCount := 0
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, _ map[string]interface{}) (interface{}, error) {
 			callCount++
 			if callCount == 1 {
@@ -1701,7 +1700,7 @@ func TestCommandHandler_SetSeriesPlayback_RecastDoesNotPushAGuessedSeqWhenAnothe
 
 	var expressions []string
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, _ := params["expression"].(string)
 			expressions = append(expressions, expr)
@@ -1803,7 +1802,7 @@ func TestCommandHandler_DisplayPlaylist_PushesTheAcceptedPickEvenWhenTheGroupIsD
 		Times(1)
 
 	// Entirely future cohort: the player must never be sent anything.
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Times(0)
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Times(0)
 	mockStatusPoller.EXPECT().ForceRefresh().Times(1)
 
 	playlistMap := map[string]interface{}{

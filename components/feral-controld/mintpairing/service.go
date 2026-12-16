@@ -27,7 +27,6 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/helper"
 	"github.com/feral-file/ffos-user/components/feral-controld/overlay"
 	"github.com/feral-file/ffos-user/components/feral-controld/playercontrol"
-	"github.com/feral-file/ffos-user/components/feral-controld/playersession"
 	"github.com/feral-file/ffos-user/components/feral-controld/qrdisplay"
 	"github.com/feral-file/ffos-user/components/feral-controld/relayer"
 	"github.com/feral-file/ffos-user/components/feral-controld/state"
@@ -126,14 +125,10 @@ type Service interface {
 	// DisplayActive reports whether THIS process currently owns the player
 	// overlay with any live mint overlay — pairing code, request-received, or
 	// creating-token (all three share the "mint:" kind prefix; see
-	// mintKindPrefix) — the overlay-owner probe for
-	// playersession.Session.RegisterOverlayOwner, so a recovery navigation
-	// never erases one mid-pairing. Ownership is the shared overlay
-	// controller's decision (Current), not any bookkeeping of this service's
-	// own. Covering creating-token too (round 2 review, F-doc) is intentional,
-	// not incidental: it is as much a live mint overlay as the other two, and
-	// a recovery navigation landing on it would be exactly the "erase a QR
-	// mid-pairing" case this probe exists to prevent.
+	// mintKindPrefix). Ownership is the shared overlay controller's decision
+	// (Current), not any bookkeeping of this service's own. Covering
+	// creating-token too is intentional: it is as much a live mint overlay
+	// as the other two.
 	DisplayActive() bool
 	// OverlayStatus is DisplayActive's richer sibling (issue #381): the
 	// probe-free snapshot status.PlayerStatus's Overlay field (the
@@ -150,12 +145,6 @@ type Service interface {
 	// Returns the zero value (Showing: false) when nothing from this
 	// listener is current.
 	OverlayStatus() OverlayStatus
-	// SetSession wires the playersession.Session the display sends park
-	// against while a recovery navigation is pending, mirroring
-	// setupui.Service.SetSession's discipline. Call once at wiring time,
-	// before Start; nil (never called) preserves pre-session behavior
-	// exactly — the sends never park.
-	SetSession(session NavigationSession)
 	// RevokeTopicSessions revokes every browser session the relayer holds for
 	// topicID and reports how many it revoked. Factory reset calls it before
 	// the claim is cleared: a session minted under the old topic otherwise
@@ -188,20 +177,6 @@ type Service interface {
 	// or called with a nil issuer or an empty endpoint, every 0.5 request is
 	// answered display_grant_unavailable.
 	SetDisplayGrants(issuer DisplayGrantIssuer, relayV2Endpoint string)
-}
-
-// NavigationSession is the narrow slice of playersession.Session the display
-// sends consult to avoid racing a recovery navigation — consumer-owned,
-// mirroring setupui.NavigationSession (and CDPSender's) idiom.
-// *playersession.Session satisfies it.
-type NavigationSession interface {
-	NavigationPending() bool
-	StageReady(st playersession.Stage) bool
-	Generation() uint64
-	// NavigationTargetGeneration reports the generation ID the in-flight
-	// navigation bumped to, or 0 when no navigation is in flight past its
-	// own bump. See playersession.Session.NavigationTargetGeneration's doc.
-	NavigationTargetGeneration() uint64
 }
 
 type service struct {
@@ -242,19 +217,6 @@ type service struct {
 	// the create gate and before its topic-guard check. Test-only seam for the
 	// reset-lands-in-that-window case; nil everywhere else.
 	afterCreateAdmission func()
-
-	// session, when set (SetSession), is the playersession.Session the
-	// display sends park against while a recovery navigation is pending
-	// — same generation-snapshot park discipline setupui.Service gets
-	// (see parkForNavigation). Nil in every existing test and any wiring
-	// that predates the session — the sends then never park, preserving
-	// pre-session behavior exactly. Immutable after construction.
-	session NavigationSession
-	// navigationParkPollInterval / navigationParkTimeout override the park
-	// bounds (zero means the defaults); test-only, same pre-first-use
-	// contract as session above.
-	navigationParkPollInterval time.Duration
-	navigationParkTimeout      time.Duration
 
 	// displayGrants and relayV2Endpoint are set by SetDisplayGrants; see
 	// displaygrant.go.
@@ -735,67 +697,6 @@ func newService(
 	// A private controller until SetController shares one with setupui.
 	s.ctrl = overlay.New(mintPainter{s: s})
 	return s
-}
-
-// defaultNavigationParkPollInterval / defaultNavigationParkTimeout bound the
-// display-send park while a playersession.Session recovery navigation is
-// pending — same values and rationale as setupui's identical constants.
-const (
-	defaultNavigationParkPollInterval = 100 * time.Millisecond
-	defaultNavigationParkTimeout      = 15 * time.Second
-)
-
-// SetSession wires the session the display sends park against. See the
-// Service interface doc.
-func (s *service) SetSession(session NavigationSession) {
-	s.session = session
-}
-
-// parkForNavigation blocks the caller while a playersession.Session recovery
-// navigation is pending, so a display send cannot race the page
-// underneath it — the same discipline setupui.Service.parkForNavigation
-// applies to narration sends. No-op when no session is wired (SetSession
-// never called), which is every existing test and any pre-session build.
-//
-// Its one caller is mintPainter.Show/Hide, called only from the shared
-// overlay.Controller's own background delivery worker (round 2 review,
-// F-doc) — never from showMint/hideSession's goroutine, and never while any
-// lock is held (there is no displayMu any more; see the overlay package doc
-// on decision versus delivery). Parking there blocks only that one shared
-// worker goroutine, which is exactly where blocking is meant to be free: the
-// controller's decisions (Show/Hide) never wait on it, and no other caller is
-// serialized behind it either.
-//
-// The park exits on whichever comes FIRST: the navigation's TARGET
-// generation reaching StageHandler (see NavigationTargetGeneration and
-// setupui's parkForNavigation for the full rationale — a
-// Generation()-snapshot-at-entry comparison stalls for the full timeout when
-// the park is entered AFTER the bump already happened, which is common
-// here); NavigationPending clearing; or the bounded park timeout — on the
-// latter two the send still proceeds best-effort right after this returns.
-func (s *service) parkForNavigation() {
-	if s.session == nil || !s.session.NavigationPending() {
-		return
-	}
-	interval := s.navigationParkPollInterval
-	if interval <= 0 {
-		interval = defaultNavigationParkPollInterval
-	}
-	timeout := s.navigationParkTimeout
-	if timeout <= 0 {
-		timeout = defaultNavigationParkTimeout
-	}
-	deadline := time.Now().Add(timeout)
-	for s.session.NavigationPending() {
-		if target := s.session.NavigationTargetGeneration(); target != 0 && target == s.session.Generation() && s.session.StageReady(playersession.StageHandler) {
-			return
-		}
-		if time.Now().After(deadline) {
-			s.logger.Info("Mint pairing display park timed out waiting on a pending navigation; delivering best-effort")
-			return
-		}
-		time.Sleep(interval)
-	}
 }
 
 func (s *service) Start(ctx context.Context) {
@@ -2960,8 +2861,8 @@ const (
 // mintPainter sends mint overlays to the player. Its Show does no ownership
 // bookkeeping: the controller records what is on screen. It is called only
 // from the controller's own delivery worker (see the overlay package doc),
-// never from a caller of showMint/hideSession, so parking for a pending
-// navigation and the blocking CDP send below cannot stall anything else. An
+// never from a caller of showMint/hideSession, so the blocking player send
+// below cannot stall anything else. An
 // error is logged here, not returned to any caller: there is no caller left
 // to tell by the time delivery runs.
 type mintPainter struct {
@@ -2969,7 +2870,6 @@ type mintPainter struct {
 }
 
 func (p mintPainter) Show(ctx context.Context, o overlay.Overlay) error {
-	p.s.parkForNavigation()
 	var err error
 	switch o.Kind {
 	case KindPairingCode:
@@ -2991,7 +2891,6 @@ func (p mintPainter) Show(ctx context.Context, o overlay.Overlay) error {
 }
 
 func (p mintPainter) Hide(ctx context.Context, _ overlay.Overlay) error {
-	p.s.parkForNavigation()
 	if err := qrdisplay.ShowDefaultDisplay(ctx, p.s.cdp); err != nil {
 		p.s.logger.Warn("Failed to clear mint pairing overlay", zap.Error(err))
 		return err

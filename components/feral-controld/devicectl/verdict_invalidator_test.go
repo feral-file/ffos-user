@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/mocks"
 	"github.com/feral-file/ffos-user/components/feral-controld/sigverify"
 )
@@ -33,7 +32,7 @@ func TestSendDisplayDefaultPlaylist_InvalidatesVerdictBeforeSend(t *testing.T) {
 	mockCDP := mocks.NewMockCDP(ctrl)
 	var attestedAtSend bool
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(string, map[string]any) (interface{}, error) {
 			_, attestedAtSend = active.Lookup("reused-id", "https://feed.example/p.json")
 			return map[string]any{"message": map[string]any{"ok": true}}, nil
@@ -41,7 +40,7 @@ func TestSendDisplayDefaultPlaylist_InvalidatesVerdictBeforeSend(t *testing.T) {
 		Times(1)
 
 	pushed := 0
-	e := &executor{logger: zap.NewNop(), cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP}}
+	e := &executor{logger: zap.NewNop(), player: mocks.CommandSender{CDP: mockCDP}}
 	e.setWithPlayerPush(func(fn func()) { pushed++; fn() })
 	SetVerdictInvalidator(e, active.ClearCurrent, zap.NewNop())
 

@@ -10,7 +10,6 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/config"
 	constants "github.com/feral-file/ffos-user/components/feral-controld/constant"
@@ -281,6 +280,11 @@ func (k kioskWall) CaptureWall(ctx context.Context) (*mediahealth.WallFrame, err
 // sender needs.
 type cdpSend func(method string, params map[string]interface{}) (interface{}, error)
 
+// hintPushEvaluateMethod is the DevTools method the hint push evaluates
+// through. The CDP client that owned this name is gone; the unwired hint
+// sender below keeps its wire shape until it is ported or removed.
+const hintPushEvaluateMethod = "Runtime.evaluate"
+
 // newHintSender builds the hint pusher's delivery: `setMediaHealth` over
 // the kiosk CDP client through `window.handleCDPRequest`, the same
 // evaluate the content-policy commands use, fenced on the player-session
@@ -301,7 +305,7 @@ func newHintSender(send cdpSend, generation func() uint64) mediahealth.HintSende
 			return nil, err
 		}
 		before := generation()
-		result, err := send(cdp.METHOD_EVALUATE, map[string]interface{}{
+		result, err := send(hintPushEvaluateMethod, map[string]interface{}{
 			"expression":    fmt.Sprintf("window.handleCDPRequest(%s)", b),
 			"awaitPromise":  true,
 			"returnByValue": true,

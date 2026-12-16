@@ -17,7 +17,6 @@ import (
 	"github.com/display-protocol/dp1-go/extension/playlists"
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/commandrouter"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/devicectl"
@@ -121,7 +120,7 @@ func expectDisplayPlaylistSuccess(ts *testSetup, playlistURL string, playlist *d
 		Times(1)
 
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(playerOkResponse(), nil).
 		Times(1)
 
@@ -462,8 +461,6 @@ func (f *fakeMintPairingService) SetController(*overlay.Controller) {}
 
 func (f *fakeMintPairingService) Painter() overlay.Painter { return nil }
 
-func (f *fakeMintPairingService) SetSession(mintpairing.NavigationSession) {}
-
 func (f *fakeMintPairingService) SetDisplayGrants(mintpairing.DisplayGrantIssuer, string) {}
 
 func (f *fakeMintPairingService) RevokeTopicSessions(context.Context, string) (int, error) {
@@ -573,7 +570,7 @@ func TestCommandHandler_Process_DisplayPlaylist_HoldsPlaybackLockAcrossSyncAndSe
 	// and before the unlock, so a concurrent resync defers to this
 	// authoritative scope change (see KioskReplay.PlaybackGeneration).
 	mark := mockKioskReplay.EXPECT().MarkPlaybackChanged().Times(1)
-	send := ts.mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).Return(playerOkResponse(), nil).Times(1)
+	send := ts.mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).Return(playerOkResponse(), nil).Times(1)
 	unlock := mockKioskReplay.EXPECT().UnlockPlayback().Times(1)
 	gomock.InOrder(lock, sync, mark, send, unlock)
 
@@ -653,7 +650,7 @@ func TestCommandHandler_Process_DisplayPlaylist_CDPSendFailureRevertsKioskReplay
 	ts.handler = commandrouter.New(ts.mockExecutor, mocks.CommandSender{CDP: ts.mockCDP}, ts.mockDP1, ts.mockStatusPoller, nil, nil, mockKioskReplay, nil, ts.mockJSON, ts.logger)
 
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(nil, errors.New("cdp send failed")).
 		Times(1)
 
@@ -700,7 +697,7 @@ func TestCommandHandler_Process_DisplayPlaylist_PlayerRejectionRevertsKioskRepla
 	ts.handler = commandrouter.New(ts.mockExecutor, mocks.CommandSender{CDP: ts.mockCDP}, ts.mockDP1, ts.mockStatusPoller, nil, nil, mockKioskReplay, nil, ts.mockJSON, ts.logger)
 
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(playerNotOkResponse(), nil).
 		Times(1)
 	ts.mockStatusPoller.EXPECT().ForceRefresh().Times(1)
@@ -761,7 +758,7 @@ func TestCommandHandler_Process_DisplayPlaylist_FallsBackToCachedPlaylistWhenOff
 		Times(1)
 
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(playerOkResponse(), nil).
 		Times(1)
 
@@ -866,7 +863,7 @@ func TestCommandHandler_Process_DisplayPlaylist_WithPlaylistObject(t *testing.T)
 		Times(1)
 
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(cdpResult, nil).
 		Times(1)
 
@@ -945,7 +942,7 @@ func TestCommandHandler_Process_DisplayPlaylist_PreservesInlineManifest(t *testi
 
 	var expression string
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
 			expression, _ = params["expression"].(string)
 			return playerOkResponse(), nil
@@ -999,7 +996,7 @@ func TestCommandHandler_Process_PlayRecentlyPlayed_ReentersDisplayPlaylist(t *te
 	var displayExpression string
 	setHistoryRecord(t, handler, "rp-42", map[string]any{"id": "retained-work", "source": "https://example.test/retained", "license": "open"}, "curated")
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
 			displayExpression = params["expression"].(string)
 			return playerOkResponse(), nil
@@ -1044,7 +1041,7 @@ func TestCommandHandler_Process_PlayRecentlyPlayed_LongItemTitleStillReplays(t *
 		"title": strings.Repeat("é", 300),
 	}, "curated")
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
 			displayExpression = params["expression"].(string)
 			return playerOkResponse(), nil
@@ -1156,7 +1153,7 @@ func TestCommandHandler_Process_DisplayPlaylist_WithDynamicQueries(t *testing.T)
 		Times(1)
 
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(cdpResult, nil).
 		Times(1)
 
@@ -1249,7 +1246,7 @@ func TestCommandHandler_Process_DisplayPlaylist_WithSpecDynamicQuery(t *testing.
 		Times(1)
 
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(cdpResult, nil).
 		Times(1)
 
@@ -1350,7 +1347,7 @@ func TestCommandHandler_Process_NonControldCommand(t *testing.T) {
 	}
 
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(cdpResult, nil).
 		Times(1)
 
@@ -1375,7 +1372,7 @@ func TestCommandHandler_SendCDPRequest_GenerationStable_ReturnsReply(t *testing.
 
 	cdpResult := map[string]interface{}{"result": "success"}
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(cdpResult, nil).
 		Times(1)
 	ts.mockStatusPoller.EXPECT().ForceRefresh().Times(1)
@@ -1465,7 +1462,7 @@ func TestCommandHandler_Metrics_DisplayPlaylist_CDPFailure(t *testing.T) {
 		Times(1)
 
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(nil, errors.New("CDP write error")).
 		Times(1)
 
@@ -1499,7 +1496,7 @@ func TestCommandHandler_Metrics_PlayerResponseNotOk(t *testing.T) {
 		Times(1)
 
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(playerNotOkResponse(), nil).
 		Times(1)
 
@@ -1537,7 +1534,7 @@ func TestCommandHandler_Metrics_PlayerResponseMissingMessage(t *testing.T) {
 		Times(1)
 
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(map[string]interface{}{"unexpected": "shape"}, nil).
 		Times(1)
 
@@ -1565,7 +1562,7 @@ func TestCommandHandler_Metrics_DisplayDefaultPlaylist_NoMetrics(t *testing.T) {
 	beforeFailures := status.PlaybackStartFailures()
 
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(cdpResult, nil).
 		Times(1)
 

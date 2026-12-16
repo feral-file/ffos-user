@@ -16,7 +16,7 @@ import (
 )
 
 func TestOptionsFromConfig_NilConfigUsesDefaults(t *testing.T) {
-	opts := offlinecache.OptionsFromConfig(nil, "http://127.0.0.1:9222")
+	opts := offlinecache.OptionsFromConfig(nil)
 
 	assert.False(t, opts.Enabled)
 	assert.Equal(t, offlinecache.DefaultRootDir, opts.RootDir)
@@ -24,9 +24,6 @@ func TestOptionsFromConfig_NilConfigUsesDefaults(t *testing.T) {
 	assert.Equal(t, offlinecache.DefaultHeadlessUserDataDir, opts.HeadlessUserDataDir)
 	assert.Equal(t, offlinecache.DefaultHeadlessDebugPort, opts.HeadlessDebugPort)
 	assert.Equal(t, offlinecache.DefaultHeadlessIdleTeardown, opts.HeadlessIdleTeardown)
-	assert.Equal(t, offlinecache.DefaultStaticServerAddr, opts.StaticServerAddr)
-	assert.Equal(t, offlinecache.MissPolicyFailClosed, opts.MissPolicy)
-	assert.Equal(t, "http://127.0.0.1:9222", opts.KioskCDPEndpoint)
 	assert.Zero(t, opts.MaxDiskBytes)
 	assert.Equal(t, 50, opts.MaxDiskPercent)
 	assert.EqualValues(t, 5<<30, opts.MinFreeDiskBytes)
@@ -35,18 +32,17 @@ func TestOptionsFromConfig_NilConfigUsesDefaults(t *testing.T) {
 
 // An absent absolute cap still enables the percentage and free-space limits.
 func TestOptionsFromConfig_UnsetMaxDiskBytesFallsBackToDefaultBudget(t *testing.T) {
-	opts := offlinecache.OptionsFromConfig(&config.OfflineCacheConfig{Enabled: true}, "http://127.0.0.1:9222")
+	opts := offlinecache.OptionsFromConfig(&config.OfflineCacheConfig{Enabled: true})
 	assert.Zero(t, opts.MaxDiskBytes)
 	assert.Equal(t, 50, opts.MaxDiskPercent)
 	assert.EqualValues(t, 5<<30, opts.MinFreeDiskBytes)
 }
 
 func TestOptionsFromConfig_EmptyConfigUsesDefaultsButRespectsEnabled(t *testing.T) {
-	opts := offlinecache.OptionsFromConfig(&config.OfflineCacheConfig{Enabled: true}, "http://127.0.0.1:9222")
+	opts := offlinecache.OptionsFromConfig(&config.OfflineCacheConfig{Enabled: true})
 
 	assert.True(t, opts.Enabled)
 	assert.Equal(t, offlinecache.DefaultRootDir, opts.RootDir)
-	assert.Equal(t, offlinecache.MissPolicyFailClosed, opts.MissPolicy)
 }
 
 func TestOptionsFromConfig_OverridesEveryField(t *testing.T) {
@@ -59,11 +55,9 @@ func TestOptionsFromConfig_OverridesEveryField(t *testing.T) {
 		HeadlessUserDataDir:         "/custom/profile",
 		HeadlessDebugPort:           9333,
 		HeadlessIdleTeardownSeconds: 45,
-		StaticServerAddr:            "127.0.0.1:9999",
-		MissPolicy:                  "pass_through",
 	}
 
-	opts := offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+	opts := offlinecache.OptionsFromConfig(cfg)
 
 	assert.True(t, opts.Enabled)
 	assert.Equal(t, "/custom/root", opts.RootDir)
@@ -73,8 +67,6 @@ func TestOptionsFromConfig_OverridesEveryField(t *testing.T) {
 	assert.Equal(t, "/custom/profile", opts.HeadlessUserDataDir)
 	assert.Equal(t, 9333, opts.HeadlessDebugPort)
 	assert.Equal(t, 45*time.Second, opts.HeadlessIdleTeardown)
-	assert.Equal(t, "127.0.0.1:9999", opts.StaticServerAddr)
-	assert.Equal(t, offlinecache.MissPolicy("pass_through"), opts.MissPolicy)
 }
 
 // The resource gate must be effective with zero configuration: absent
@@ -86,7 +78,7 @@ func TestOptionsFromConfig_ResourceGateDefaultsOn(t *testing.T) {
 		"absent section": {Enabled: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			opts := offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+			opts := offlinecache.OptionsFromConfig(cfg)
 
 			assert.True(t, opts.ResourceGate.Enabled)
 			assert.Equal(t, float64(offlinecache.DefaultSoftwareBlockMemoryPercent), opts.ResourceGate.Policy.SoftwareBlockMemoryPercent)
@@ -106,7 +98,7 @@ func TestOptionsFromConfig_HeadlessLimitsDefaultOn(t *testing.T) {
 		"absent section": {Enabled: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			opts := offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+			opts := offlinecache.OptionsFromConfig(cfg)
 
 			assert.True(t, opts.HeadlessLimits.Enabled)
 			assert.Equal(t, int64(offlinecache.DefaultHeadlessMemoryMaxBytes), opts.HeadlessLimits.MemoryMaxBytes)
@@ -134,14 +126,14 @@ func TestOptionsFromConfig_HeadlessLimitsDisabledAndOverrides(t *testing.T) {
 			MemoryMaxBytes:  1 << 30,
 		},
 	}
-	opts := offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+	opts := offlinecache.OptionsFromConfig(cfg)
 	assert.True(t, opts.HeadlessLimits.Enabled)
 	assert.Equal(t, 150, opts.HeadlessLimits.CPUQuotaPercent)
 	assert.Equal(t, "4-7", opts.HeadlessLimits.AllowedCPUs)
 	assert.Equal(t, int64(1<<30), opts.HeadlessLimits.MemoryMaxBytes)
 
 	cfg.HeadlessLimits = &config.OfflineCacheHeadlessLimitsConfig{Disabled: true}
-	opts = offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+	opts = offlinecache.OptionsFromConfig(cfg)
 	assert.False(t, opts.HeadlessLimits.Enabled)
 	// Unset fields under a partial section still keep their defaults.
 	assert.Positive(t, opts.HeadlessLimits.CPUQuotaPercent)
@@ -182,20 +174,20 @@ func TestOptionsFromConfig_ClampsUnreachableCPUQuota(t *testing.T) {
 			AllowedCPUs:     "0-1", // 2 CPUs => 200% ceiling
 		},
 	}
-	opts := offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+	opts := offlinecache.OptionsFromConfig(cfg)
 	assert.Equal(t, 200, opts.HeadlessLimits.CPUQuotaPercent)
 	assert.Contains(t, opts.HeadlessLimitsWarning, "clamped to 200%")
 
 	// A reachable quota is left alone and reports no warning.
 	cfg.HeadlessLimits.CPUQuotaPercent = 150
-	opts = offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+	opts = offlinecache.OptionsFromConfig(cfg)
 	assert.Equal(t, 150, opts.HeadlessLimits.CPUQuotaPercent)
 	assert.Empty(t, opts.HeadlessLimitsWarning)
 
 	// Multi-range specs count every CPU in the set.
 	cfg.HeadlessLimits.AllowedCPUs = "0-1,4-5"
 	cfg.HeadlessLimits.CPUQuotaPercent = 500
-	opts = offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+	opts = offlinecache.OptionsFromConfig(cfg)
 	assert.Equal(t, 400, opts.HeadlessLimits.CPUQuotaPercent)
 }
 
@@ -207,19 +199,19 @@ func TestOptionsFromConfig_CouplesAdmissionReserveToHeadlessMemoryCap(t *testing
 		Enabled:        true,
 		HeadlessLimits: &config.OfflineCacheHeadlessLimitsConfig{MemoryMaxBytes: 3 << 30},
 	}
-	opts := offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+	opts := offlinecache.OptionsFromConfig(cfg)
 	assert.Equal(t, int64(3<<30), opts.ResourceGate.Policy.SoftwareReserveBytes)
 	assert.Equal(t, float64(offlinecache.DefaultMemorySafetyCeilingPercent), opts.ResourceGate.Policy.MemorySafetyCeilingPercent)
 
 	// Cap disabled: no reserve to account for, so the derived term drops
 	// out and the static threshold governs.
 	cfg.HeadlessLimits = &config.OfflineCacheHeadlessLimitsConfig{Disabled: true}
-	opts = offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+	opts = offlinecache.OptionsFromConfig(cfg)
 	assert.Zero(t, opts.ResourceGate.Policy.SoftwareReserveBytes)
 
 	// The coupling must hold on EVERY exit path, including the nil-config
 	// one (see finalizeOptions) — not only when a config section exists.
-	nilOpts := offlinecache.OptionsFromConfig(nil, "http://127.0.0.1:9222")
+	nilOpts := offlinecache.OptionsFromConfig(nil)
 	assert.Equal(t, nilOpts.HeadlessLimits.MemoryMaxBytes, nilOpts.ResourceGate.Policy.SoftwareReserveBytes)
 	assert.Positive(t, nilOpts.ResourceGate.Policy.SoftwareReserveBytes)
 }
@@ -229,7 +221,7 @@ func TestOptionsFromConfig_ResourceGateDisabled(t *testing.T) {
 		Enabled:      true,
 		ResourceGate: &config.OfflineCacheResourceGateConfig{Disabled: true},
 	}
-	opts := offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+	opts := offlinecache.OptionsFromConfig(cfg)
 	assert.False(t, opts.ResourceGate.Enabled)
 }
 
@@ -245,7 +237,7 @@ func TestOptionsFromConfig_ResourceGateOverrides(t *testing.T) {
 			MaxDeferSeconds:          600,
 		},
 	}
-	opts := offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+	opts := offlinecache.OptionsFromConfig(cfg)
 
 	assert.True(t, opts.ResourceGate.Enabled)
 	assert.Equal(t, 70.0, opts.ResourceGate.Policy.SoftwareBlockMemoryPercent)
@@ -268,7 +260,7 @@ func TestOptionsFromConfig_ResourceGatePartialOverrideKeepsDefaults(t *testing.T
 			SoftwareMaxMemoryPercent: 70,
 		},
 	}
-	opts := offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+	opts := offlinecache.OptionsFromConfig(cfg)
 
 	assert.Equal(t, 70.0, opts.ResourceGate.Policy.SoftwareBlockMemoryPercent)
 	assert.Equal(t, float64(offlinecache.DefaultSoftwareBlockCPUTempC), opts.ResourceGate.Policy.SoftwareBlockCPUTempC)
@@ -281,10 +273,9 @@ func TestOptionsFromConfig_ResourceGatePartialOverrideKeepsDefaults(t *testing.T
 func TestBootstrap_WiresEveryComponent(t *testing.T) {
 	dir := t.TempDir()
 	opts := offlinecache.OptionsFromConfig(&config.OfflineCacheConfig{
-		Enabled:          true,
-		RootDir:          dir,
-		StaticServerAddr: "127.0.0.1:0",
-	}, "http://127.0.0.1:9222")
+		Enabled: true,
+		RootDir: dir,
+	})
 
 	rt := offlinecache.Bootstrap(
 		opts, nil, nil,
@@ -295,7 +286,6 @@ func TestBootstrap_WiresEveryComponent(t *testing.T) {
 
 	require.NotNil(t, rt.Service)
 	require.NotNil(t, rt.KioskReplay)
-	require.NotNil(t, rt.StaticServer)
 	// The default-on resource gate exposes its metrics sink for main.go's
 	// mediator wiring.
 	require.NotNil(t, rt.SysMetricsSink)
@@ -312,11 +302,10 @@ func TestBootstrap_WiresEveryComponent(t *testing.T) {
 func TestBootstrap_DisabledResourceGateHasNoSysMetricsSink(t *testing.T) {
 	dir := t.TempDir()
 	opts := offlinecache.OptionsFromConfig(&config.OfflineCacheConfig{
-		Enabled:          true,
-		RootDir:          dir,
-		StaticServerAddr: "127.0.0.1:0",
-		ResourceGate:     &config.OfflineCacheResourceGateConfig{Disabled: true},
-	}, "http://127.0.0.1:9222")
+		Enabled:      true,
+		RootDir:      dir,
+		ResourceGate: &config.OfflineCacheResourceGateConfig{Disabled: true},
+	})
 
 	rt := offlinecache.Bootstrap(
 		opts, nil, nil,
@@ -343,7 +332,7 @@ func TestOptionsFromConfig_WarnsOnUnparseableAllowedCPUs(t *testing.T) {
 			AllowedCPUs:     "0 1 2 3", // systemd accepts this; taskset does not
 		},
 	}
-	opts := offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+	opts := offlinecache.OptionsFromConfig(cfg)
 	assert.Contains(t, opts.HeadlessLimitsWarning, "WITHOUT a cpu pin")
 	assert.Contains(t, opts.HeadlessLimitsWarning, "0 1 2 3")
 	// The spec is reported, not silently rewritten: the systemd property is
@@ -356,7 +345,7 @@ func TestOptionsFromConfig_WarnsOnUnparseableAllowedCPUs(t *testing.T) {
 	// (An empty AllowedCPUs is NOT the contrast case: at the config layer
 	// it means "keep the derived default", not "no pin".)
 	cfg.HeadlessLimits.AllowedCPUs = "0-3"
-	opts = offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+	opts = offlinecache.OptionsFromConfig(cfg)
 	assert.Empty(t, opts.HeadlessLimitsWarning)
 	assert.Equal(t, "0-3", opts.HeadlessLimits.AllowedCPUs)
 }
@@ -393,7 +382,7 @@ func TestOptionsFromConfig_ClampsQuotaAgainstDistinctCPUs(t *testing.T) {
 					AllowedCPUs:     tc.allowedCPUs,
 				},
 			}
-			opts := offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+			opts := offlinecache.OptionsFromConfig(cfg)
 			assert.Equal(t, tc.wantQuota, opts.HeadlessLimits.CPUQuotaPercent)
 			assert.Contains(t, opts.HeadlessLimitsWarning, "clamped to")
 			// The spec itself is passed through untouched — systemd and
@@ -425,7 +414,7 @@ func TestOptionsFromConfig_RejectsSpecsTasksetCannotApply(t *testing.T) {
 					AllowedCPUs:     spec,
 				},
 			}
-			opts := offlinecache.OptionsFromConfig(cfg, "http://127.0.0.1:9222")
+			opts := offlinecache.OptionsFromConfig(cfg)
 			assert.Contains(t, opts.HeadlessLimitsWarning, "WITHOUT a cpu pin",
 				"a spec taskset cannot apply must warn, not silently yield a broken pin")
 			// No clamp is possible without a usable pin, so the quota is

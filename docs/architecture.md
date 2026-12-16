@@ -97,19 +97,10 @@ feral-sys-monitord  --[sysmetrics]-----------> feral-controld
                     --[connectivity_change]--> feral-controld
                     --[connectivity_change]--> feral-watchdog
                     --[sysevent]-------------> feral-watchdog
-
-feral-controld      --[cdp_stuck]------------> feral-watchdog
 ```
 
-`cdp_stuck` (ffos-user#356) is report-only: `feral-controld`'s `cdp_stuck`
-fires when its own CDP client has failed to (re)dial Chromium's page target
-for a sustained period — a failure mode `feral-watchdog`'s `/json/version`
-polling cannot see on its own, since Chromium can keep answering
-`/json/version` while exposing zero or more than one devtools page target.
-`feral-controld` never acts on this itself; `feral-watchdog`'s
-`ChromiumMonitor` is still the only place that decides to restart
-`chromium-kiosk.service` or reboot — see invariant 12 below, added for this
-signal the same way invariant 1 already binds `feral-sys-monitord`.
+`feral-controld` emits no D-Bus signal. Its former `cdp_stuck` report
+(ffos-user#356) was removed with the CDP client that produced it.
 
 **RPC direction** (request/response):
 
@@ -117,7 +108,7 @@ signal the same way invariant 1 already binds `feral-sys-monitord`.
 feral-controld  --[GetConnectivityStatus]--> feral-sys-monitord
 ```
 
-The former controld→setupd signals (`show_pairing_qr_code`, `factory_reset`, `system_update`, `upload_logs`, `upload_logs_with_bundle`) and the `GetRelayerTopicID` RPC no longer cross a process boundary: those handlers now live inside `feral-controld` and are invoked directly. `com.feralfile.controld`'s `dbus` package exports the inbound `feral-sys-monitord` constants it consumes, plus (ffos-user#356) its own outbound `cdp_stuck` signal — the first thing it emits since the setupd merge.
+The former controld→setupd signals (`show_pairing_qr_code`, `factory_reset`, `system_update`, `upload_logs`, `upload_logs_with_bundle`) and the `GetRelayerTopicID` RPC no longer cross a process boundary: those handlers now live inside `feral-controld` and are invoked directly. `com.feralfile.controld`'s `dbus` package exports the inbound `feral-sys-monitord` constants it consumes.
 
 ### External transport: WebSocket relayer
 
@@ -155,17 +146,19 @@ belongs to watchdog/systemd. Thermal/service warnings never navigate playback.
 `chromium-kiosk.service` retains its operational name but launches the native
 host under Cage. It does not require `feral-player.service`. The ready target
 observes the host socket; controld starts independently for headless provisioning.
-Old CDP session/readiness/static-server paths are explicit rollback/fixture code,
-not normal playback dependencies. Historical CDP incident discussions elsewhere
+The old CDP client, session/readiness, boot page-recovery, kiosk Fetch replay,
+its loopback static server (`:8082`), the kiosk User-Agent interceptor and the
+CDP screenshot backend are deleted.
+Historical CDP incident discussions elsewhere
 in this document do not authorize restoring that architecture. The isolated
 offline capture browser remains separate; native cache replay/onchfs bridging is
 still an explicit acceptance gap, not a hidden kiosk CDP dependency.
 
 ### Local device control: LAN hub (port 1111)
 
-`feral-controld` exposes an HTTP server on `0.0.0.0:1111` (`hub` package). Unlike the earlier optional WebSocket hub, the listener now binds **unconditionally** at boot (gated only by the `enableHub` config flag, which defaults on): it is the BLE-replacement LAN recovery channel and must stay reachable whenever there is a link. It exposes `POST /api/cast` (relayer command envelope), `GET /api/status` (legacy, contract `"1"`), `GET /api/v2/status` (the LAN pairing surface, contract `"2"` — old firmware 404s here, which is how the app gates pairability), `GET /api/screenshot` (bounded PNG observation of Chromium), `GET → WS /api/notification`, and `GET /metrics`, all through one shared middleware. See `docs/api-design.md` for the wire surface and the open-LAN caveats above.
+`feral-controld` exposes an HTTP server on `0.0.0.0:1111` (`hub` package). Unlike the earlier optional WebSocket hub, the listener now binds **unconditionally** at boot (gated only by the `enableHub` config flag, which defaults on): it is the BLE-replacement LAN recovery channel and must stay reachable whenever there is a link. It exposes `POST /api/cast` (relayer command envelope), `GET /api/status` (legacy, contract `"1"`), `GET /api/v2/status` (the LAN pairing surface, contract `"2"` — old firmware 404s here, which is how the app gates pairability), `GET /api/screenshot` (bounded PNG of the active Cage output), `GET → WS /api/notification`, and `GET /metrics`, all through one shared middleware. See `docs/api-design.md` for the wire surface and the open-LAN caveats above.
 
-Screenshot capture uses a separate, short-lived CDP connection so it cannot monopolize the persistent command/status connection. The result proves only what Chromium rendered; it does not prove compositor, HDMI, or physical-panel output.
+Screenshot capture reads the active Cage output through `grim`, apart from the player command connection, so a slow capture cannot hold up commands or status. The result proves what the compositor presented; it does not prove HDMI or physical-panel output.
 
 ### Service discovery: mDNS
 
@@ -188,15 +181,15 @@ The FF1 native player uses CEF for web works and libmpv for standalone media acr
 The boundary between kiosk/UI code and daemon logic:
 
 - **Daemons own all state, policy, and side effects.** Daemons decide what to show, when to update, and what to do on errors.
-- **Chromium (via CDP) renders the UI.** The kiosk loads the bundled local player at `http://127.0.0.1:8080/`. Daemons navigate or execute JavaScript by calling CDP, not by modifying files on disk at runtime. Setup progress is pushed through the `setupDisplay` contract; there is no separate setup web page and no `file:///.../launcher/` surface.
-- **Mint pairing display belongs to the player UI.** `feral-controld` owns broker/session state and drives the bundled player through the `mintPairingDisplay` CDP command. The player renders a transient overlay above active artwork playback; `ffos-user` does not ship a separate mint-pairing QR page.
-- **The kiosk is a one-shot launcher script.** `users/feralfile/scripts/start-kiosk.sh` launches Chromium after waiting for a display and for `feral-player.service`. It contains no business logic and no daemon lifecycle. Its only stateful write is a player-bundle fingerprint check that clears `~/.cache/chromium` when the bundle at `/opt/feral/feral-player` has changed since the last launch (issue #234). `serve-feral-player.sh` serves the bundle with a global `Cache-Control: no-cache` when darkhttpd supports `--header`, falling back to headerless serving on older binaries; entries cached headerless — before the header existed, or under that fallback — are reused without revalidation, so the fingerprint purge remains the backstop that heals a stale Chromium HTTP cache. The guard lives in the kiosk script because its ExecStart is the only point where no Chromium instance can hold the cache open.
-- **The kiosk deliberately does not gate on the network** (a blocked kiosk is a black screen): on Wi-Fi boots the player page routinely paints before association completes and its network fetches die without retry, so `feral-controld` runs a bounded boot player recovery state machine when the boot's first online transition fires (`MaybeRecoverPlayerOnBootOnline` / `CompletePendingBootPlayerRecovery`, implemented in `devicectl/boot_recovery.go` — wired only when the daemon started within the boot window; driven by sys-monitord's real WAN probe, with the notifier positively matching only the WAN-confirmed transitions (`StateOnline`, or `StateUnprovisioned` with `ReasonUnprovisioned` — its `link-*` legs are offline parking states)). The machine (`Idle → Armed → Attempting → Succeeded | Deferred → Attempting | Expired | Exhausted`) classifies the player's structured status (`window.__ffosPlayerStatus`: route, handler/artwork readiness, boot-hydration outcome) and, only when that classification proves the page is genuinely dead, escalates to the `playersession.Session` recovery primitive (`NavigateHome` — navigate-to-entry, never reload-in-place, since the static export is flat files only and a client-route reload 404s) instead of an in-place `refreshArtwork` evaluate. Every deferral schedules a capped backoff (15s → 60s → 240s) as the bounded retry's primary re-entry trigger, up to 3 executed attempts (an evaluate or a navigation) per boot; a page generation bump or a confirmed wake accelerates re-entry but never replaces the backoff timer. A player whose contract manifest doesn't confirm `contracts.playerStatus` support runs in a conservative mode, but that only gates the classifier's unclassified-refusal fallback (it defers instead of escalating); the handler-never-ready and repeat-preview-update-failed rows navigate unconditionally regardless of this mode, since both already have their own independent evidence of a dead page.
-- **UI does not call daemons directly** except through the LAN hub (when a local client sends commands to controld on port 1111). All other control flows originate in daemons and push into Chromium via CDP.
+- **The native host renders the UI.** `feral-display` shows artwork (CEF for web works, libmpv for standalone media) and the setup and pairing overlays. `feral-controld` drives it over the host socket (`playerlink.Client`), not by modifying files on disk at runtime: playback commands go through `playercontrol.Native`, and setup narration is sent by `setupui` directly as `overlay.set` with owner `setup` (`SetOverlay`). There is no separate setup web page.
+- **Mint pairing display belongs to the player UI.** `feral-controld` owns broker/session state and sends the `mintPairingDisplay` command, which `playercontrol.Native` delivers to the host as a pairing overlay above active artwork playback; `ffos-user` does not ship a separate mint-pairing QR page.
+- **The kiosk is a one-shot launcher script.** `users/feralfile/scripts/start-kiosk.sh` waits for a display (failing open) and launches `feral-display` under Cage. It contains no business logic and no daemon lifecycle.
+- **The kiosk deliberately does not gate on the network** (a blocked kiosk is a black screen). Retrying a work that failed to load is the native player's job (`components/feral-display/docs/BEHAVIOR.md`); `feral-controld` has no boot-time player recovery. The state machine that reloaded the Chromium page on the boot's first online transition (`devicectl/boot_recovery.go`, `playersession`) is deleted.
+- **UI does not call daemons directly** except through the LAN hub (when a local client sends commands to controld on port 1111). All other control flows originate in daemons and push into the native host over its socket.
 
 When adding new behavior that spans UI and daemon logic:
 1. The state and decision logic goes in a daemon (usually `feral-controld`).
-2. The daemon issues a CDP call (`window.handleCDPRequest`) to narrate, navigate, or execute JavaScript in Chromium.
+2. The daemon sends it to the native host over the socket: a playback command through `playercontrol.Native`, or an overlay it owns through `playerlink.Client.SetOverlay` (as `setupui` does).
 3. The UI renders what it is told.
 
 ---
@@ -283,4 +276,4 @@ be removed or repurposed in isolation.
 9. `feral-controld`'s startup brings the hub, mDNS, and provisioning up before the relayer/CDP init, and the relayer connect is never fatal. Do not reorder so that a relayer or CDP failure can abort setup.
 10. `feral-sys-monitord` exposes D-Bus RPC (`GetConnectivityStatus`, `GetSysMetrics`), relied on by `feral-controld`. Do not remove without a coordinated update to all callers.
 11. The `:1111` command API's open LAN-open set (feral-file#3551: the controller tier, local sources only, while the owner's switch is open), `:1111/metrics`, and the system-wide `ip_unprivileged_port_start=80` sysctl are accepted, release-scoped surfaces ("Deliberately-open LAN surface" above). A command joins the controller tier, and so the LAN-open set, only if the next command can undo it. Add LAN authorization at the hub's shared middleware chokepoint (the local-source check lives there) or in the §7.2 policy, not by diverging individual routes.
-12. `feral-controld` may REPORT a health condition to `feral-watchdog` over D-Bus (today: `cdp_stuck`, ffos-user#356), but must never itself call `systemctl restart`/`reboot` on Chromium's behalf or decide to. `feral-watchdog`'s `ChromiumMonitor` remains the sole owner of that decision, folding any such report into its existing restart/fallback-hold/reboot-cap ladder and suppression gates rather than acting on it directly.
+12. `feral-controld` may REPORT a health condition to `feral-watchdog` over D-Bus (none today; the former `cdp_stuck` report, ffos-user#356, went with the CDP client), but must never itself call `systemctl restart`/`reboot` on Chromium's behalf or decide to. `feral-watchdog`'s `ChromiumMonitor` remains the sole owner of that decision, folding any such report into its existing restart/fallback-hold/reboot-cap ladder and suppression gates rather than acting on it directly.

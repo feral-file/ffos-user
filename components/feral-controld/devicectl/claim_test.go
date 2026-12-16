@@ -18,7 +18,6 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	constants "github.com/feral-file/ffos-user/components/feral-controld/constant"
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
@@ -1123,7 +1122,7 @@ func TestConnectClaimTransitionHidesOverlay(t *testing.T) {
 	sent := make(chan struct{})
 	mockCDP := mocks.NewMockCDP(ctrl)
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(method string, params map[string]any) (interface{}, error) {
 			defer close(sent)
 			<-release
@@ -1138,7 +1137,7 @@ func TestConnectClaimTransitionHidesOverlay(t *testing.T) {
 		Times(1)
 
 	spy := &narratorSpy{}
-	e := &executor{logger: zap.NewNop(), setupNarrator: spy, json: wrapper.NewJSON(), cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP}}
+	e := &executor{logger: zap.NewNop(), setupNarrator: spy, json: wrapper.NewJSON(), player: mocks.CommandSender{CDP: mockCDP}}
 
 	args := []byte(`{"clientDevice":{"device_id":"phone-1","device_name":"Phone","platform":1},"primaryAddress":"192.168.1.50"}`)
 
@@ -1176,14 +1175,14 @@ func TestConnectClaimTransitionPlayerDownDoesNotFailClaim(t *testing.T) {
 	sent := make(chan struct{})
 	mockCDP := mocks.NewMockCDP(ctrl)
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(string, map[string]any) (interface{}, error) {
 			defer close(sent)
 			return nil, errors.New("player not connected")
 		})
 
 	spy := &narratorSpy{}
-	e := &executor{logger: zap.NewNop(), setupNarrator: spy, json: wrapper.NewJSON(), cdp: mockCDP, player: mocks.CommandSender{CDP: mockCDP}}
+	e := &executor{logger: zap.NewNop(), setupNarrator: spy, json: wrapper.NewJSON(), player: mocks.CommandSender{CDP: mockCDP}}
 
 	res, err := e.connect(context.Background(), []byte(`{"clientDevice":{"device_id":"phone-1","device_name":"Phone","platform":1},"primaryAddress":"192.168.1.50"}`))
 	require.NoError(t, err)
@@ -1224,7 +1223,7 @@ func TestConnectClaimTransitionDefaultPlaybackDoesNotClearDisplayAtCache(t *test
 
 	mockCDP := mocks.NewMockCDP(ctrl)
 	mockCDP.EXPECT().Initialized().Return(true).AnyTimes()
-	mockCDP.EXPECT().Send(cdp.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
+	mockCDP.EXPECT().Send(mocks.METHOD_EVALUATE, gomock.Any()).DoAndReturn(
 		func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, _ := params["expression"].(string)
 			switch {
@@ -1274,7 +1273,7 @@ func TestConnectClaimTransitionDefaultPlaybackDoesNotClearDisplayAtCache(t *test
 		logger:        zap.NewNop(),
 		setupNarrator: spy,
 		json:          wrapper.NewJSON(),
-		cdp:           mockCDP, player: mocks.CommandSender{CDP: mockCDP},
+		player:        mocks.CommandSender{CDP: mockCDP},
 	}
 	SetWithPlayerPush(e, scheduler.WithPlayerPush, zap.NewNop())
 

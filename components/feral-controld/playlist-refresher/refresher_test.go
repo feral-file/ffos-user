@@ -16,7 +16,6 @@ import (
 	"github.com/display-protocol/dp1-go/extension/playlists"
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
 	"github.com/feral-file/ffos-user/components/feral-controld/mocks"
@@ -445,7 +444,7 @@ func TestRefresher_ProcessPlayingPlaylist_PlaylistURL(t *testing.T) {
 
 	// Expect CDP to send the playlist
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(method string, params map[string]interface{}) (interface{}, error) {
 			expression := params["expression"].(string)
 			assert.Contains(t, expression, "window.handleCDPRequest")
@@ -512,7 +511,7 @@ func TestRefresher_ProcessPlayingPlaylist_SyncsKioskReplayScope(t *testing.T) {
 		Return(1, nil).
 		MinTimes(1)
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(map[string]interface{}{"message": map[string]interface{}{"ok": true}}, nil).
 		AnyTimes()
 
@@ -689,7 +688,7 @@ func TestRefresher_ProcessPlayingPlaylist_HoldsPlaybackLockAcrossSyncAndSend(t *
 		Do(func() { observeLockHeld("MarkPlaybackChanged") }).
 		MinTimes(1)
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Do(func(_ string, _ map[string]interface{}) { observeLockHeld("CDP send") }).
 		Return(map[string]interface{}{"message": map[string]interface{}{"ok": true}}, nil).
 		MinTimes(1)
@@ -758,7 +757,7 @@ func TestRefresher_ForceRefresh_TriggersImmediateSyncBeforeNextTick(t *testing.T
 		Return(mockPlaylist, nil).
 		AnyTimes()
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(map[string]interface{}{"message": map[string]interface{}{"ok": true}}, nil).
 		AnyTimes()
 
@@ -871,7 +870,7 @@ func TestRefresher_ProcessPlayingPlaylist_FallsBackToCachedPlaylistWhenOffline(t
 	// cached copy must still be pushed to the player, exactly as a live
 	// success would be.
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(map[string]interface{}{"message": map[string]interface{}{"ok": true}}, nil).
 		MinTimes(1)
 
@@ -1003,7 +1002,7 @@ func TestRefresher_ProcessPlayingPlaylist_KioskReplaySyncFailureDoesNotBlockRefr
 		MinTimes(1)
 	// The refresh must still proceed to CDP despite the sync failure.
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(map[string]interface{}{"message": map[string]interface{}{"ok": true}}, nil).
 		MinTimes(1)
 
@@ -1097,7 +1096,7 @@ func TestRefresher_ProcessPlayingPlaylist_CDPSendFailureRevertsKioskReplayScope(
 		AnyTimes()
 
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(nil, errors.New("cdp send failed")).
 		AnyTimes()
 
@@ -1191,7 +1190,7 @@ func TestRefresher_ProcessPlayingPlaylist_PlayerRejectionRevertsKioskReplayScope
 			SyncPlaylist(ctx, []string{"https://example.com/item-new"}).
 			Return(1, nil),
 		mockCDP.EXPECT().
-			Send(cdp.METHOD_EVALUATE, gomock.Any()).
+			Send(mocks.METHOD_EVALUATE, gomock.Any()).
 			Return(playerNotOkResponse(), nil),
 		// Only reached via the deferred revert: FetchPlayerStatus/
 		// ProcessPlaylistURL/SyncPlaylist run a SECOND time,
@@ -1235,7 +1234,7 @@ func TestRefresher_ProcessPlayingPlaylist_DynamicPlaylist(t *testing.T) {
 
 	// Expect CDP to send the playlist
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(playerOKResponse(), nil).
 		AnyTimes()
 
@@ -1265,7 +1264,7 @@ func TestRefresher_ProcessPlayingPlaylist_SpecDynamicQueryOnly(t *testing.T) {
 		Return(mockPlaylist, nil).
 		AnyTimes()
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(playerOKResponse(), nil).
 		AnyTimes()
 	ts.refresher.Start()
@@ -1567,7 +1566,7 @@ func TestRefresher_ProcessPlayingPlaylist_CDPSendError(t *testing.T) {
 
 	// Expect CDP to fail sending
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(nil, errors.New("cdp send error")).
 		AnyTimes()
 
@@ -1637,10 +1636,10 @@ func TestRefresher_SendCDPRequest_Success(t *testing.T) {
 
 	// Expect CDP to send the playlist with proper payload structure
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(method string, params map[string]interface{}) (interface{}, error) {
 			// Verify the method
-			assert.Equal(t, cdp.METHOD_EVALUATE, method)
+			assert.Equal(t, mocks.METHOD_EVALUATE, method)
 
 			// Verify the expression contains the expected structure
 			expression := params["expression"].(string)
@@ -1918,7 +1917,7 @@ func TestRefresher_HeadlessBoot_CDPConnectsLater(t *testing.T) {
 		AnyTimes()
 
 	ts.mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(playerOKResponse(), nil).
 		AnyTimes()
 
@@ -2415,7 +2414,7 @@ func TestRefresher_StartupLoop_EscalatesToForceCastAfterRepeatedPlayerRejection(
 	forceCastSucceeded := make(chan struct{})
 	var forceCastOnce sync.Once
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr := params["expression"].(string)
 			if strings.Contains(expr, `"action":"now_display"`) {
@@ -2474,7 +2473,7 @@ func TestRefresher_URLRefresh_PreparesAndUsesWithPlayerPush(t *testing.T) {
 		Return(pl, nil).
 		AnyTimes()
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(map[string]interface{}{"message": map[string]interface{}{"ok": true}}, nil).
 		AnyTimes()
 
@@ -2641,7 +2640,7 @@ func TestRefresher_DisplayAtCacheRebuild_ForceCasts(t *testing.T) {
 		Return(pl, nil).
 		AnyTimes()
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, _ := params["expression"].(string)
 			assert.Contains(t, expr, `"action":"now_display"`)
@@ -2712,7 +2711,7 @@ func TestRefresher_DisplayAtRestoredPending_ForceCastsFirstValidatedRefresh(t *t
 		AnyTimes()
 	pushed := make(chan struct{}, 1)
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		DoAndReturn(func(_ string, params map[string]interface{}) (interface{}, error) {
 			expr, _ := params["expression"].(string)
 			assert.Contains(t, expr, `"action":"now_display"`)
@@ -3073,7 +3072,7 @@ func TestRefresher_PrepareSendFailure_RestoresSchedulerCache(t *testing.T) {
 		Return(pl, nil).
 		AnyTimes()
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(nil, assert.AnError).
 		AnyTimes()
 	mockClock.EXPECT().SleepContext(gomock.Any(), gomock.Any()).AnyTimes()
@@ -3130,7 +3129,7 @@ func TestRefresher_PlayerReject_RestoresSchedulerCache(t *testing.T) {
 		Return(pl, nil).
 		AnyTimes()
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return(map[string]interface{}{"message": map[string]interface{}{"ok": false}}, nil).
 		AnyTimes()
 
@@ -3228,7 +3227,7 @@ func TestRefresher_MalformedPlayerResponse_RestoresSchedulerCache(t *testing.T) 
 		Return(pl, nil).
 		AnyTimes()
 	mockCDP.EXPECT().
-		Send(cdp.METHOD_EVALUATE, gomock.Any()).
+		Send(mocks.METHOD_EVALUATE, gomock.Any()).
 		Return("success", nil).
 		AnyTimes()
 

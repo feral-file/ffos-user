@@ -3,7 +3,6 @@ package offlinecache
 import (
 	"fmt"
 	"net"
-	go_url "net/url"
 	"runtime"
 	"strconv"
 	"strings"
@@ -13,7 +12,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/feral-file/ffos-user/components/feral-controld/config"
-	constants "github.com/feral-file/ffos-user/components/feral-controld/constant"
 	"github.com/feral-file/ffos-user/components/feral-controld/mediahealth"
 	"github.com/feral-file/ffos-user/components/feral-controld/relayer"
 	"github.com/feral-file/ffos-user/components/feral-controld/wrapper"
@@ -31,7 +29,6 @@ const (
 	// Reserve a separate DevTools port for offline capture and L1 rendering.
 	DefaultHeadlessDebugPort    = 9223
 	DefaultHeadlessIdleTeardown = 30 * time.Second
-	DefaultStaticServerAddr     = "127.0.0.1:8082"
 	DefaultMaxDiskPercent       = 50
 	DefaultMinFreeDiskBytes     = 5 << 30
 )
@@ -52,14 +49,6 @@ type Options struct {
 	HeadlessUserDataDir  string
 	HeadlessDebugPort    int
 	HeadlessIdleTeardown time.Duration
-	StaticServerAddr     string
-	MissPolicy           MissPolicy
-	// KioskCDPEndpoint is the kiosk Chromium's DevTools HTTP endpoint
-	// (e.g. "http://127.0.0.1:9222"). Always sourced from
-	// config.CDPConfig.Endpoint at the call site — it is the same
-	// physical kiosk cdp.CDP already connects to, never a second
-	// configurable value that could drift out of sync with it.
-	KioskCDPEndpoint string
 	// ResourceGate configures the admission gate in front of the capture
 	// worker (see admission.go). Enabled defaults ON via OptionsFromConfig:
 	// the gate protects the kiosk Chromium from capture-induced pressure,
@@ -94,7 +83,7 @@ type ResourceGateOptions struct {
 // OptionsFromConfig fills Options from cfg (nil is treated as "feature
 // disabled, use defaults for everything else" so callers can pass
 // config.Get().OfflineCache directly without a nil check).
-func OptionsFromConfig(cfg *config.OfflineCacheConfig, kioskCDPEndpoint string) Options {
+func OptionsFromConfig(cfg *config.OfflineCacheConfig) Options {
 	opts := Options{
 		AutomaticPlayback:    true,
 		MaxDiskPercent:       DefaultMaxDiskPercent,
@@ -104,9 +93,6 @@ func OptionsFromConfig(cfg *config.OfflineCacheConfig, kioskCDPEndpoint string) 
 		HeadlessUserDataDir:  DefaultHeadlessUserDataDir,
 		HeadlessDebugPort:    DefaultHeadlessDebugPort,
 		HeadlessIdleTeardown: DefaultHeadlessIdleTeardown,
-		StaticServerAddr:     DefaultStaticServerAddr,
-		MissPolicy:           MissPolicyFailClosed,
-		KioskCDPEndpoint:     kioskCDPEndpoint,
 		ResourceGate: ResourceGateOptions{
 			Enabled: true,
 			Policy: AdmissionPolicy{
@@ -154,12 +140,6 @@ func OptionsFromConfig(cfg *config.OfflineCacheConfig, kioskCDPEndpoint string) 
 	}
 	if cfg.HeadlessIdleTeardownSeconds > 0 {
 		opts.HeadlessIdleTeardown = time.Duration(cfg.HeadlessIdleTeardownSeconds) * time.Second
-	}
-	if cfg.StaticServerAddr != "" {
-		opts.StaticServerAddr = cfg.StaticServerAddr
-	}
-	if cfg.MissPolicy != "" {
-		opts.MissPolicy = MissPolicy(cfg.MissPolicy)
 	}
 	if rg := cfg.ResourceGate; rg != nil {
 		opts.ResourceGate.Enabled = !rg.Disabled
@@ -350,10 +330,9 @@ func defaultHeadlessLimits() HeadlessLimits {
 	}
 }
 
-// Runtime bundles Bootstrap's constructed components. Service and
-// StaticServer have their own Start/Stop-shaped lifecycles the caller
-// (main.go) must drive explicitly (Service.Start/Stop,
-// StaticServer.ListenAndServe/Shutdown) — Bootstrap only wires the
+// Runtime bundles Bootstrap's constructed components. Service has its own
+// Start/Stop-shaped lifecycle the caller (main.go) must drive explicitly
+// — Bootstrap only wires the
 // dependency graph, it does not start anything, matching every other
 // component constructor in this codebase (systemd-services.mdc: startup
 // must be explicit and observable, not hidden inside a constructor).
@@ -369,15 +348,6 @@ type Runtime struct {
 	// Store is the cache's store, for the onchfs materializer (the second
 	// producer of records; see Core).
 	Store Store
-	// ScopeLost is exposed for the same reason Notifier below is: main.go
-	// needs a method the narrower dependency it otherwise holds does not
-	// carry. It is deliberately the one-method ScopeLostRegistrar rather
-	// than the whole Replayer — main.go has no business calling
-	// Attach/EnableForPlaylist/Disable. Wiring it can only happen once
-	// PlaylistRefresher exists, and that is constructed after this
-	// Bootstrap call since it depends on KioskReplay.
-	ScopeLost    ScopeLostRegistrar
-	StaticServer StaticServer
 	// Notifier is exposed so main.go can stop its background WS-delivery
 	// worker at shutdown (via CloseWithin — see its doc) — the
 	// Service itself only holds it through the narrower ProgressObserver
@@ -405,32 +375,21 @@ type Runtime struct {
 }
 
 // Core is the part of the offline cache that serves local artwork: the
-// store, the static server for oversized blobs, and replay into the kiosk.
-// It runs on every device (ffos-user#427): onchfs works are written into
-// the store by DeviceLocalMaterializer and served by this replay even when the
-// offline cache feature (capture, downloads, automatic warming, the
-// Service) is off.
+// store and the playback coordinator over it. It runs on every device
+// (ffos-user#427): onchfs works are written into the store by
+// DeviceLocalMaterializer and opened by the native host even when the offline
+// cache feature (capture, downloads, automatic warming, the Service) is off.
 type Core struct {
-	Store        Store
-	StaticServer StaticServer
-	KioskReplay  KioskReplay
-	ScopeLost    ScopeLostRegistrar
+	Store       Store
+	KioskReplay KioskReplay
 }
 
-// BootstrapCore builds Core. lazy defers the kiosk dial until a scope is
-// first applied (see kioskReplay.AttachOnReconnect): pass true when the
-// feature is off and replay exists only for onchfs works. Nothing is
-// started; the caller drives the static server's Listen/Serve.
+// BootstrapCore builds Core. Nothing is started.
 func BootstrapCore(
 	opts Options,
-	httpClient wrapper.HTTPClient,
-	dialer wrapper.WebSocketDialer,
 	osWrapper wrapper.OS,
-	ioWrapper wrapper.IO,
 	jsonWrapper wrapper.JSON,
-	clockWrapper wrapper.Clock,
 	logger *zap.Logger,
-	lazy bool,
 ) (Core, *storagePolicy) {
 	store := NewStore(opts.RootDir, osWrapper, jsonWrapper, logger)
 	var storage *storagePolicy
@@ -440,31 +399,16 @@ func BootstrapCore(
 		store = &budgetStore{Store: store, policy: storage}
 	}
 	store = &publishGuardStore{Store: store}
-	staticServer := NewStaticServer(opts.StaticServerAddr, store, osWrapper, logger)
 	// Local bundles are opened by the native host. Cast admission still
 	// serializes playlist changes and checks capture availability.
-	if opts.KioskCDPEndpoint == "" {
-		return Core{Store: store, StaticServer: staticServer, KioskReplay: NewNativePlaybackCache(store)}, storage
-	}
-	replayer := NewReplayer(store, staticServer, opts.MissPolicy, constants.WEBAPP_URL, jsonWrapper, logger)
-	// The concrete replayer implements the scope-lost setter, but Replayer
-	// deliberately does not declare it (see ScopeLostRegistrar). Asserted
-	// once here rather than exposing a wider interface; a failed assertion
-	// leaves ScopeLost nil, which main.go's guard treats as "no prompt
-	// recovery wired", not as a startup failure.
-	scopeLost, _ := replayer.(ScopeLostRegistrar)
-	kr := NewKioskReplay(replayer, store, opts.KioskCDPEndpoint, httpClient, dialer, jsonWrapper, ioWrapper, clockWrapper, logger)
-	kr.(*kioskReplay).lazy = lazy
-	return Core{Store: store, StaticServer: staticServer, KioskReplay: kr, ScopeLost: scopeLost}, storage
+	return Core{Store: store, KioskReplay: NewNativePlaybackCache(store)}, storage
 }
 
 // Bootstrap wires every offlinecache component together from Options. It
 // is kept as one function (rather than spreading construction across
 // main.go) so the dependency order — store, then downloader/capturer,
-// then static server, then replayer (needs the static server), then
-// service (needs capturer+store), then kiosk replay (needs the replayer)
-// — is documented and testable in one place instead of re-derived at each
-// call site.
+// then service (needs capturer+store) — is documented and testable in one
+// place instead of re-derived at each call site.
 func Bootstrap(
 	opts Options,
 	relayerClient relayer.Relayer,
@@ -484,13 +428,12 @@ func Bootstrap(
 	if opts.ResourceGateWarning != "" {
 		logger.Warn("offline cache: " + opts.ResourceGateWarning)
 	}
-	core, storage := BootstrapCore(opts, httpClient, dialer, osWrapper, ioWrapper, jsonWrapper, clockWrapper, logger, false)
+	core, storage := BootstrapCore(opts, osWrapper, jsonWrapper, logger)
 	store := core.Store
 	classifier := NewClassifier(
 		newGuardedHTTPClient(net.DefaultResolver, wrapper.HTTPClientTimeout), net.DefaultResolver)
-	headlessDebugPort := safeHeadlessDebugPort(opts.HeadlessDebugPort, opts.KioskCDPEndpoint, logger)
 	downloader := NewDownloader(
-		opts.HeadlessBinaryPath, opts.HeadlessUserDataDir, headlessDebugPort,
+		opts.HeadlessBinaryPath, opts.HeadlessUserDataDir, opts.HeadlessDebugPort,
 		opts.HeadlessIdleTeardown, opts.HeadlessLimits, execWrapper, osWrapper, clockWrapper, httpClient, logger,
 	)
 
@@ -500,14 +443,12 @@ func Bootstrap(
 	// so every artwork asset that takes more than 30 seconds to
 	// transfer failed, unconditionally, on both download paths. That is
 	// flatly incompatible with what this subsystem exists to do: the
-	// store's budget is measured in GiB, and
-	// staticserver.go only earns its keep on blobs over 200 MB — a size
-	// no device uplink moves in 30 seconds, which made that entire
-	// replay path unreachable in practice rather than merely slow.
+	// store's budget is measured in GiB, and no device uplink moves a
+	// blob of hundreds of MB in 30 seconds.
 	//
 	// The two consumers below are the only ones that stream artwork
 	// bodies. Everything else here (classifier's HEAD/GET probe,
-	// downloader's and kioskReplay's localhost CDP calls) is a small,
+	// downloader's localhost CDP calls) is a small,
 	// fast request that SHOULD keep the daemon default: a stuck local
 	// call must not hang forever just because large downloads need
 	// room. Both body paths bound themselves explicitly instead — see
@@ -558,67 +499,11 @@ func Bootstrap(
 		ObservePlayback: observePlayback, ObserveLiveSoftware: observeLiveSoftware,
 		SetLiveSoftwareObserver: worker.SetLiveSoftwareObserver,
 		SetCacheChanged:         func(fn func()) { worker.onCacheChanged = fn },
-		Service:                 svc, KioskReplay: core.KioskReplay, ScopeLost: core.ScopeLost, Store: store,
-		StaticServer: core.StaticServer, Notifier: notifier, SysMetricsSink: sysMetricsSink,
+		Service:                 svc, KioskReplay: core.KioskReplay, Store: store,
+		Notifier: notifier, SysMetricsSink: sysMetricsSink,
 		NewMediaHealthRenderer: func(routing MediaHealthRouting) mediahealth.Renderer {
 			return NewMediaHealthRenderer(capturer, routing)
 		},
 		Admission: admission,
 	}
-}
-
-// safeHeadlessDebugPort defends against offlineCache.headlessDebugPort
-// being accidentally configured to the same port as the kiosk's own CDP
-// endpoint (kioskCDPEndpoint, always the live config.CDPConfig.Endpoint
-// — see Options.KioskCDPEndpoint's doc). The two Chromium processes this
-// package deliberately keeps separate (headless capture vs. the kiosk
-// player surface — see Downloader's doc) are told apart ONLY by which
-// port each one's DevTools endpoint answers on. If the two ports
-// collided, Downloader.Acquire's readiness probe would succeed against
-// the ALREADY-RUNNING kiosk endpoint instead of a freshly spawned
-// headless process, and capture would then discover and navigate the
-// kiosk's own live page target — corrupting whatever is currently on
-// screen for the viewer. Ports are compared numerically (not as raw
-// strings) so formatting differences in the endpoint text never mask a
-// real collision. A colliding configured port is coerced to a port
-// guaranteed distinct from the kiosk's — starting from
-// DefaultHeadlessDebugPort but stepping past it if that default itself
-// happens to equal the (unusually) configured kiosk port, since a fixed
-// single fallback would otherwise just relocate the same hazard rather
-// than closing it — and logged at Error (mirroring safeLoopbackAddr's
-// staticServerAddr guard) rather than merely documented, since this is a
-// startup-time daemon misconfiguration, not something a caller can react
-// to at the point of use.
-func safeHeadlessDebugPort(configured int, kioskCDPEndpoint string, logger *zap.Logger) int {
-	kioskPort, ok := cdpEndpointPort(kioskCDPEndpoint)
-	if !ok || configured != kioskPort {
-		return configured
-	}
-	forced := DefaultHeadlessDebugPort
-	for forced == kioskPort {
-		forced++
-	}
-	logger.Error("offline cache: headlessDebugPort collides with the kiosk CDP endpoint's port, forcing a non-colliding headless port to prevent capture from attaching to the live kiosk Chromium",
-		zap.Int("configured", configured), zap.String("kiosk_cdp_endpoint", kioskCDPEndpoint), zap.Int("forced", forced))
-	return forced
-}
-
-// cdpEndpointPort extracts the numeric port from a CDP HTTP endpoint such
-// as "http://127.0.0.1:9222", returning ok=false if endpoint does not
-// parse or carries no explicit numeric port (safeHeadlessDebugPort then
-// skips the collision check rather than guessing).
-func cdpEndpointPort(endpoint string) (port int, ok bool) {
-	u, err := go_url.Parse(endpoint)
-	if err != nil {
-		return 0, false
-	}
-	portStr := u.Port()
-	if portStr == "" {
-		return 0, false
-	}
-	port, err = strconv.Atoi(portStr)
-	if err != nil {
-		return 0, false
-	}
-	return port, true
 }

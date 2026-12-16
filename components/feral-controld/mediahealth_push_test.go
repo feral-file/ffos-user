@@ -10,8 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 	"github.com/feral-file/ffos-user/components/feral-controld/mediahealth"
+	"github.com/feral-file/ffos-user/components/feral-controld/mocks"
 )
 
 func TestHintSender_SendsSetMediaHealthAndDecodesTheReply(t *testing.T) {
@@ -28,7 +28,7 @@ func TestHintSender_SendsSetMediaHealthAndDecodesTheReply(t *testing.T) {
 	skipped, err := sender(context.Background(), 4, hints)
 	require.NoError(t, err)
 	assert.Equal(t, []int{1, 3}, skipped)
-	assert.Equal(t, cdp.METHOD_EVALUATE, gotMethod)
+	assert.Equal(t, mocks.METHOD_EVALUATE, gotMethod)
 
 	payload := strings.TrimSuffix(strings.TrimPrefix(gotExpr, "window.handleCDPRequest("), ")")
 	var cmd struct {

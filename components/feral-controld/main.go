@@ -110,16 +110,12 @@ type app struct {
 	PlaylistRefresher playlist_refresher.Refresher
 	PlaylistScheduler playlistschedule.Scheduler
 	MintPairing       mintpairing.Service
-	// KioskReplay, OfflineCacheService, and OfflineCacheStaticServer may
-	// all be nil (feature disabled via config.OfflineCacheConfig).
-	KioskReplay offlinecache.KioskReplay
-	// ReplayInternet is the internet verdict kiosk replay's remembered-scope
-	// restore is gated on (see internetVerdict). Nil when replay is not wired.
-	ReplayInternet           *internetVerdict
-	OfflineCacheService      offlinecache.Service
-	OfflineCacheStaticServer offlinecache.StaticServer
-	observeLiveSoftware      func(string, string, []offlinecache.ObservedResource) bool
-	setLiveSoftwareObserver  func(offlinecache.LiveSoftwareObserver)
+	// KioskReplay and OfflineCacheService may both be nil (feature disabled
+	// via config.OfflineCacheConfig).
+	KioskReplay             offlinecache.KioskReplay
+	OfflineCacheService     offlinecache.Service
+	observeLiveSoftware     func(string, string, []offlinecache.ObservedResource) bool
+	setLiveSoftwareObserver func(offlinecache.LiveSoftwareObserver)
 	// OfflineCacheNotifier's shutdown (its background WS-delivery worker,
 	// stopped via CloseWithin — see run's defer) is driven directly here
 	// rather than through OfflineCacheService: Service only holds it via
@@ -449,12 +445,6 @@ func (app *app) run(ctx context.Context, conf *config.Config) error {
 		app.Logger.Error("Failed to get connectivity status", zap.Error(err))
 	} else {
 		app.Logger.Info("Connectivity status", zap.Bool("connected", connected))
-		// The mediator applies no verdict until the first connectivity edge
-		// or cold probe, which on a boot can come after the kiosk attaches;
-		// this read is the one answer available before CDP starts below.
-		if app.ReplayInternet != nil {
-			app.ReplayInternet.seed(connected)
-		}
 	}
 	// Single snapshot: relayer_ready and topic_id must come from the SAME
 	// write, not two separate GetState() field reads racing a concurrent
@@ -527,9 +517,9 @@ func (app *app) run(ctx context.Context, conf *config.Config) error {
 		defer app.MintPairing.Stop()
 	}
 
-	// Start offline cache (job-queue worker + loopback static server for
-	// large cached assets) when config.OfflineCacheConfig.Enabled. Both
-	// are best-effort: a start failure here must not crash controld, since
+	// Start offline cache (job-queue worker) when
+	// config.OfflineCacheConfig.Enabled. It is
+	// best-effort: a start failure here must not crash controld, since
 	// the daemon's core playback/command path never depended on this
 	// feature before it existed.
 	if app.OfflineCacheService != nil {
@@ -591,39 +581,6 @@ func (app *app) run(ctx context.Context, conf *config.Config) error {
 			}
 		}
 	}
-	if app.OfflineCacheStaticServer != nil {
-		// Listen (bind) synchronously, BEFORE Serve ever runs in the
-		// background: net/http's ListenAndServe combines bind+serve
-		// into one blocking call, which would only ever surface a bind
-		// failure asynchronously via the goroutine's own log line,
-		// after Replayer may have already started 302-redirecting large
-		// cached assets to a port that either never bound (dead
-		// redirect) or, worse, was claimed by some OTHER unrelated
-		// loopback process (redirects silently served by the wrong
-		// service). Replayer's own IsListening() check is the second
-		// half of this fix — this call is what lets it observe the
-		// truth. A bind failure here is still best-effort/non-fatal
-		// (large-asset offline replay just becomes unavailable; every
-		// other offline-cache path is unaffected), consistent with this
-		// whole feature's startup posture.
-		if err := app.OfflineCacheStaticServer.Listen(); err != nil {
-			app.Logger.Error("Failed to bind offline cache static server; large-asset offline replay will be unavailable", zap.Error(err))
-		} else {
-			go func() {
-				if err := app.OfflineCacheStaticServer.Serve(); err != nil {
-					app.Logger.Error("Offline cache static server stopped unexpectedly", zap.Error(err))
-				}
-			}()
-			defer func() {
-				shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), SHUTDOWN_TIMEOUT)
-				defer shutdownCancel()
-				if err := app.OfflineCacheStaticServer.Shutdown(shutdownCtx); err != nil {
-					app.Logger.Warn("Failed to shut down offline cache static server", zap.Error(err))
-				}
-			}()
-		}
-	}
-
 	// Start StatusPoller - it will handle relayer connection status internally
 	go app.StatusPoller.Start(ctx)
 	defer app.StatusPoller.Stop()
@@ -699,51 +656,6 @@ func resolveMDNSDeviceInfo(os wrapper.OS, json wrapper.JSON, claim state.ClaimIn
 		Name: deviceName,
 		Port: 1111,
 	}
-}
-
-// internetVerdict holds sys-monitord's internet-reachability answer for kiosk
-// replay: unknown until the startup read (seed) or the mediator's first
-// applied verdict (observe), then the latest one. Replay restores its
-// remembered scope on a kiosk attach only while this says offline; unknown
-// reads as "not offline", so a failed startup read keeps the attach exactly
-// as it was before the remembered scope existed.
-type internetVerdict struct{ state atomic.Int32 }
-
-const (
-	internetUnknown int32 = iota
-	internetOnline
-	internetOffline
-)
-
-func internetState(connected bool) int32 {
-	if connected {
-		return internetOnline
-	}
-	return internetOffline
-}
-
-// observe records an applied verdict; it always wins.
-func (v *internetVerdict) observe(connected bool) { v.state.Store(internetState(connected)) }
-
-// seed records the startup read unless a verdict already arrived.
-func (v *internetVerdict) seed(connected bool) {
-	v.state.CompareAndSwap(internetUnknown, internetState(connected))
-}
-
-func (v *internetVerdict) offline() bool { return v.state.Load() == internetOffline }
-
-// restoredScopeDropper is kiosk replay's optional "internet is back" seam,
-// named here because initializeApp's local `context` shadows the package.
-type restoredScopeDropper interface {
-	DropRestoredScope(ctx context.Context)
-}
-
-// attachContext and restoredScopeNotifier name kiosk replay's optional
-// "remembered scope armed" seam, for the same reason.
-type attachContext = context.Context
-
-type restoredScopeNotifier interface {
-	SetOnScopeRestored(notify func(ctx context.Context))
 }
 
 func getConnectivityStatus(ctx context.Context, dc dbus.DBus, logger *zap.Logger) (bool, error) {
@@ -919,14 +831,8 @@ func forceRefreshAfterPolicySync(store *contentpolicy.Store, refresher policyRef
 	refresher.ForceRefresh()
 }
 
-func bootRecoveryRetryReconciler(executor devicectl.Executor, logger *zap.Logger) func(context.Context) {
-	return func(context.Context) {
-	}
-}
-
-// onAwakeHook composes the displayAt recompute with the boot recovery
-// early-re-entry accelerator — see its call site's doc for why this must be
-// a named file-scope function.
+// onAwakeHook runs the displayAt recompute — see its call site's doc for why
+// this must be a named file-scope function.
 func onAwakeHook(scheduler playlistschedule.Scheduler, executor devicectl.Executor, logger *zap.Logger) func(context.Context) {
 	return func(ctx context.Context) {
 		scheduler.RecomputeNow(ctx)
@@ -1081,11 +987,7 @@ func initializeApp(
 	playlistScheduler := playlistschedule.NewWithStore(context, nativeCommands, clock, nil,
 		playlistschedule.NewFileStore(os, json), logger)
 	// Claim fallback enters the router, which owns the cast serialization lock.
-	// onAwake composes the displayAt recompute with the boot recovery
-	// early-re-entry accelerator (design doc §5.1: the sleep tracker's
-	// onAwake is one of the two accelerators, alongside a generation bump,
-	// that let a Deferred round re-enter before its backoff timer — which
-	// stays the PRIMARY trigger — fires). A named file-scope function, not an
+	// onAwake runs the displayAt recompute. A named file-scope function, not an
 	// inline closure: initializeApp's own local `context` variable shadows
 	// the context PACKAGE for the rest of this function (see
 	// sleepInvalidateReconciler's doc), so a func literal written here
@@ -1132,7 +1034,7 @@ func initializeApp(
 	}
 
 	// Offline cache. Disabled by default (see config.OfflineCacheConfig's
-	// doc on why it defaults off) — offlineCache/kioskReplay/staticServer
+	// doc on why it defaults off) — offlineCache/kioskReplay
 	// stay nil in that case, and handler.go's/refresher's nil-guards
 	// mirror mintPairing's so the rest of the daemon behaves exactly as
 	// before this feature existed.
@@ -1147,7 +1049,6 @@ func initializeApp(
 	// ONE observer seam, so a fan-out is installed once below.
 	var internetObservers []func(connected bool)
 	var kioskReplay offlinecache.KioskReplay
-	var offlineCacheStaticServer offlinecache.StaticServer
 	var offlineCacheNotifier *offlinecache.Notifier
 	var offlineCacheSysMetricsSink func(raw []byte)
 	var offlineCacheChanged func(func())
@@ -1159,7 +1060,7 @@ func initializeApp(
 	onchfsConfig := config.Get().OnchfsTuning(logger)
 	web3Config := config.Get().Web3Tuning(logger)
 	if offlineCacheConfig != nil && offlineCacheConfig.Enabled {
-		ocOpts := offlinecache.OptionsFromConfig(offlineCacheConfig, "")
+		ocOpts := offlinecache.OptionsFromConfig(offlineCacheConfig)
 		ocRuntime := offlinecache.Bootstrap(
 			ocOpts, notifyRelayer, notifyWS, httpClient, webSocketDialer,
 			os, io, json, exec, clock, logger,
@@ -1167,7 +1068,6 @@ func initializeApp(
 		offlineCache = ocRuntime.Service
 		wireEditionStore(dp1, offlineCache)
 		kioskReplay = ocRuntime.KioskReplay
-		offlineCacheStaticServer = ocRuntime.StaticServer
 		offlineCacheNotifier = ocRuntime.Notifier
 		offlineCacheSysMetricsSink = ocRuntime.SysMetricsSink
 		offlineCacheChanged = ocRuntime.SetCacheChanged
@@ -1190,12 +1090,10 @@ func initializeApp(
 	// Device-local works: onchfs trees (ffos-user#427) and ERC-4804 web3
 	// calls (feral-file#3599). Neither has a host the kiosk can load —
 	// fxhash's onchfs gateway is gone, and a work that is a contract call's
-	// return value never had one — so the device resolves them itself and
-	// serves them through the offline cache's replay. With the feature off,
-	// only the part of the cache that serves local artwork runs
-	// (BootstrapCore: store, static server, replay), lazily: it dials the
-	// kiosk only once a device-local scope is first armed, so a device that
-	// never shows such a work behaves as before. The Service, capture and
+	// return value never had one — so the device resolves them itself into
+	// the offline cache's store, which the native host opens. With the
+	// feature off, only that part of the cache runs (BootstrapCore: store
+	// and playback coordinator). The Service, capture and
 	// the app's offline-cache commands stay off; offlineCache (the Service)
 	// remains nil and every guard keyed on it is unchanged.
 	//
@@ -1217,15 +1115,10 @@ func initializeApp(
 		logger.Info("every device-local reader is disabled by config")
 	} else {
 		if offlineCacheStore == nil {
-			ocOpts := offlinecache.OptionsFromConfig(offlineCacheConfig, "")
-			core, _ := offlinecache.BootstrapCore(ocOpts, httpClient, webSocketDialer, os, io, json, clock, logger, true)
+			ocOpts := offlinecache.OptionsFromConfig(offlineCacheConfig)
+			core, _ := offlinecache.BootstrapCore(ocOpts, os, json, logger)
 			kioskReplay = core.KioskReplay
 			offlineCacheStore = core.Store
-			// core.StaticServer is deliberately not started: it serves only
-			// blobs past replay's 200 MB inline limit, an onchfs file is at
-			// most onchfs.MaxPlainFileBytes, and replay treats a server that
-			// is not listening as a miss. No new listening port on devices
-			// with the feature off.
 		}
 		var onchfsResolver *onchfs.Resolver
 		if !onchfsConfig.Disabled {
@@ -1385,39 +1278,6 @@ func initializeApp(
 		status.SetAutoUpdateSource(poller, autoUpdateSource)
 	} else {
 		logger.Warn("Command handler does not support auto-update status wiring")
-	}
-	// Kiosk replay restores its remembered scope on attach only while the
-	// device is known to have no internet (feral-file/feral-file#3635); it
-	// reads the same applied verdict media health does, plus the startup
-	// read in run(). Type-asserted like the other optional seams, so the
-	// KioskReplay interface and its mocks stay as they are.
-	var replayInternet *internetVerdict
-	if sink, ok := kioskReplay.(interface{ SetOffline(func() bool) }); ok {
-		replayInternet = &internetVerdict{}
-		internetObservers = append(internetObservers, replayInternet.observe)
-		sink.SetOffline(replayInternet.offline)
-		// A scope restored while offline is dropped once internet is back,
-		// after the verdict above is recorded so no later attach restores
-		// it again. Off the mediator's goroutine: it waits for the playback
-		// lock and sends to the kiosk.
-		// The kiosk's first load of the work on a no-network start runs
-		// before replay can be armed, and fails; once the remembered scope
-		// is in force, ask the player to load it again rather than leave
-		// the screen black until the player's own retry 15s later.
-		// The callback's context ends at the next kiosk attach, so a
-		// refresh still waiting on the player never reaches a later page.
-		if notifier, ok := kioskReplay.(restoredScopeNotifier); ok {
-			notifier.SetOnScopeRestored(func(attachCtx attachContext) {
-				go devicectl.RefreshArtworkAfterReplayRestore(attachCtx, executor, logger)
-			})
-		}
-		if dropper, ok := kioskReplay.(restoredScopeDropper); ok {
-			internetObservers = append(internetObservers, func(connected bool) {
-				if connected {
-					go dropper.DropRestoredScope(context)
-				}
-			})
-		}
 	}
 	// Media health (#304, #392, docs/media-health.md): the accept-time L0 pass
 	// replaces the former source preflight — a displayPlaylist whose every
@@ -1808,10 +1668,7 @@ func initializeApp(
 	// only resync, which is byte-identical to develop's behavior.
 	//
 	// Keyed on the Service (the feature), not on kioskReplay: with the
-	// feature off, kioskReplay still exists for onchfs works (the lazy
-	// core), and a scope it armed is restored by ScopeLost's ForceRefresh
-	// when the kiosk goes away, so this contract holds for those devices
-	// too.
+	// feature off, kioskReplay still exists for onchfs works.
 	if offlineCache != nil {
 		session.RegisterReconciler("replay-scope-resync", replayScopeResyncReconciler(playlistRefresher))
 	}
@@ -1829,7 +1686,7 @@ func initializeApp(
 	// mirroring setupui's park discipline above.
 	// Host connectivity is independent of CDP/page generations and reconnects
 	// with the native process. Remaining legacy consumers are migrated separately.
-	sources := &playerlink.ArtworkSources{BundleRoot: offlinecache.OptionsFromConfig(offlineCacheConfig, "").RootDir}
+	sources := &playerlink.ArtworkSources{BundleRoot: offlinecache.OptionsFromConfig(offlineCacheConfig).RootDir}
 	if uaPolicy != nil {
 		sources.GatewayHosts = uaPolicy.Hosts()
 		sources.UserAgent = uaPolicy.UserAgent()
@@ -1972,48 +1829,46 @@ func initializeApp(
 	wireNetworkHealth(executor, provMachine, internetProbeFrom(dbusClient, logger))
 
 	return &app{
-		Ctx:                      context,
-		Cancel:                   cancelApp,
-		Logger:                   logger,
-		MediaHealth:              mediaHealthSvc,
-		Clock:                    clock,
-		OS:                       os,
-		Signal:                   signal,
-		Daemon:                   daemon,
-		HTTPClient:               httpClient,
-		IO:                       io,
-		JSON:                     json,
-		Random:                   randomizer,
-		Exec:                     exec,
-		Math:                     math,
-		Relayer:                  relayer,
-		DBus:                     dbusClient,
-		Mediator:                 mediator,
-		OOMRecoverer:             oomRecoverer,
-		Executor:                 executor,
-		DeviceStatus:             deviceStatus,
-		StatusPoller:             poller,
-		Watchdog:                 watchdog,
-		PlaylistRefresher:        playlistRefresher,
-		PlaylistScheduler:        playlistScheduler,
-		MintPairing:              mintPairing,
-		KioskReplay:              kioskReplay,
-		ReplayInternet:           replayInternet,
-		GatewayPolicy:            uaPolicy,
-		OfflineCacheService:      offlineCache,
-		OfflineCacheStaticServer: offlineCacheStaticServer,
-		observeLiveSoftware:      observeLiveSoftware,
-		setLiveSoftwareObserver:  setLiveSoftwareObserver,
-		OfflineCacheNotifier:     offlineCacheNotifier,
-		Hub:                      hub,
-		LinkChecker:              linkChecker,
-		Netlog:                   netlogRecorder,
-		Provisioning:             provMachine,
-		StateLoadKnown:           stateLoadKnown,
-		SetupUI:                  setupNarrator,
-		nativePlayer:             nativePlayer,
-		kioskUA:                  kioskUA,
-		Session:                  session,
+		Ctx:                     context,
+		Cancel:                  cancelApp,
+		Logger:                  logger,
+		MediaHealth:             mediaHealthSvc,
+		Clock:                   clock,
+		OS:                      os,
+		Signal:                  signal,
+		Daemon:                  daemon,
+		HTTPClient:              httpClient,
+		IO:                      io,
+		JSON:                    json,
+		Random:                  randomizer,
+		Exec:                    exec,
+		Math:                    math,
+		Relayer:                 relayer,
+		DBus:                    dbusClient,
+		Mediator:                mediator,
+		OOMRecoverer:            oomRecoverer,
+		Executor:                executor,
+		DeviceStatus:            deviceStatus,
+		StatusPoller:            poller,
+		Watchdog:                watchdog,
+		PlaylistRefresher:       playlistRefresher,
+		PlaylistScheduler:       playlistScheduler,
+		MintPairing:             mintPairing,
+		KioskReplay:             kioskReplay,
+		GatewayPolicy:           uaPolicy,
+		OfflineCacheService:     offlineCache,
+		observeLiveSoftware:     observeLiveSoftware,
+		setLiveSoftwareObserver: setLiveSoftwareObserver,
+		OfflineCacheNotifier:    offlineCacheNotifier,
+		Hub:                     hub,
+		LinkChecker:             linkChecker,
+		Netlog:                  netlogRecorder,
+		Provisioning:            provMachine,
+		StateLoadKnown:          stateLoadKnown,
+		SetupUI:                 setupNarrator,
+		nativePlayer:            nativePlayer,
+		kioskUA:                 kioskUA,
+		Session:                 session,
 	}
 }
 

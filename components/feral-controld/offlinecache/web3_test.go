@@ -2,7 +2,6 @@ package offlinecache_test
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -61,12 +60,11 @@ func newWeb3Materializer(t *testing.T, store offlinecache.Store, r offlinecache.
 	return newTestMaterializerWithWeb3(t, store, nil, r, offlinecache.DeviceLocalMaterializerConfig{})
 }
 
-func TestWeb3MaterializerWritesARecordReplayServes(t *testing.T) {
-	ts := setupReplay(t, offlinecache.MissPolicyFailClosed)
-	defer ts.ctrl.Finish()
+func TestWeb3MaterializerWritesARecord(t *testing.T) {
+	store, _ := newTestStore(t)
 	source := web3Source(t, digitalSoulURI)
 	resolver := &fakeWeb3Resolver{body: digitalSoulBody}
-	m := newWeb3Materializer(t, ts.store, resolver)
+	m := newWeb3Materializer(t, store, resolver)
 
 	items := []dp1playlist.PlaylistItem{{ID: "a", Source: source}, {ID: "b", Source: "https://cdn.example/x.png"}}
 	require.Equal(t, 1, m.Ensure(context.Background(), items, 5*time.Second))
@@ -78,7 +76,7 @@ func TestWeb3MaterializerWritesARecordReplayServes(t *testing.T) {
 	assert.Equal(t, uint64(1), req.ChainID)
 	assert.Equal(t, "artpiece", req.Path)
 
-	rec, err := ts.store.LoadItem(offlinecache.SourceKey(source))
+	rec, err := store.LoadItem(offlinecache.SourceKey(source))
 	require.NoError(t, err)
 	assert.True(t, rec.Automatic, "kept out of the app's Downloads list")
 	assert.True(t, rec.Coverage.Complete)
@@ -92,46 +90,6 @@ func TestWeb3MaterializerWritesARecordReplayServes(t *testing.T) {
 	// A second Ensure finds the record fresh and makes no call.
 	require.Equal(t, 1, m.Ensure(context.Background(), items, time.Second))
 	assert.Equal(t, int32(1), resolver.calls.Load())
-
-	ts.stubFetchEnable()
-	require.NoError(t, ts.replayer.EnableForPlaylist(context.Background(), []string{source}, false))
-
-	w, _ := contentpath.ParseWeb3(digitalSoulURI)
-	// The entry, and only the entry. A method work must not also claim the
-	// origin root: that URL belongs to whichever work on this contract is
-	// the root, and replay's scope map would hand it to whichever record
-	// loaded last (see web3Resources).
-	for i, url := range []string{
-		source, // the entry the kiosk navigates to
-	} {
-		done := ts.expectSend("Fetch.fulfillRequest")
-		ts.handler(requestPausedEvent(t, "r"+string(rune('a'+i)), url))
-		params := awaitSend(t, done)
-		assert.Equal(t, 200, params["responseCode"], url)
-		body, err := base64.StdEncoding.DecodeString(params["body"].(string))
-		require.NoError(t, err)
-		assert.Equal(t, digitalSoulBody, string(body), url)
-		ct, has := headerValue(t, params, "Content-Type")
-		assert.True(t, has, url)
-		assert.Equal(t, "text/html", ct, url)
-		_, encoded := headerValue(t, params, "Content-Encoding")
-		assert.False(t, encoded, "bodies are stored plain")
-	}
-
-	// The player's cross-origin HEAD probe, with its cache-busting params.
-	done := ts.expectSend("Fetch.fulfillRequest")
-	ts.handler(requestPausedEventWithMethod(t, "head", source+"?v=1&x-request=xhr", "HEAD"))
-	params := awaitSend(t, done)
-	assert.Equal(t, 200, params["responseCode"])
-	acao, _ := headerValue(t, params, "Access-Control-Allow-Origin")
-	assert.Equal(t, "*", acao)
-
-	// A sub-resource the call did not return is not part of the work. The
-	// miss continues to the network, where a .invalid host never resolves
-	// (RFC 6761), so nothing is fetched.
-	done = ts.expectSend("Fetch.continueRequest")
-	ts.handler(requestPausedEvent(t, "miss", w.Origin()+"/lib.js"))
-	awaitSend(t, done)
 }
 
 // The query survives on the entry — fxhash-style works read their seed from

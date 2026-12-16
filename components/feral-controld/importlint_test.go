@@ -23,11 +23,6 @@ var importDenylist = map[string][]string{
 	"provisioning": {"/relayer", "/cdp"},
 	"setupui":      {"/relayer"},
 	"otagate":      {"/relayer"},
-	// playersession is the cross-cutting page-generation/readiness/navigation
-	// authority (design doc §2); it must stay reachable from provisioning-path
-	// packages (setupui already imports it) and so must not itself depend on
-	// the relayer transport.
-	"playersession": {"/relayer"},
 	// control is the transport-independent authority (docs/ff1-control-v1.md,
 	// feral-file#3551): the hub and the relayer path call INTO it, so it must
 	// never import a transport or the router it gates.

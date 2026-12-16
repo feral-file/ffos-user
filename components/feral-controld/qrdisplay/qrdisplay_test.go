@@ -11,8 +11,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/feral-file/ffos-user/components/feral-controld/cdp"
 )
 
 func TestShowPairingCode_RejectsMalformedEvaluationResults(t *testing.T) {
@@ -141,7 +139,7 @@ func (f *fakeCDP) Send(string, map[string]interface{}) (interface{}, error) {
 }
 
 func (f *fakeCDP) NoLogSend(method string, params map[string]interface{}) (interface{}, error) {
-	if method != cdp.METHOD_EVALUATE {
+	if method != mocks.METHOD_EVALUATE {
 		return nil, errors.New("unexpected method")
 	}
 	expression, _ := params["expression"].(string)
@@ -162,7 +160,7 @@ func (f *fakeCDP) PageNavigationURL(context.Context) (string, error) { return ""
 func (f *fakeCDP) Close()                                            {}
 func (f *fakeCDP) Initialized() bool                                 { return true }
 
-var _ cdp.CDP = (*fakeCDP)(nil)
+var _ mocks.CDP = (*fakeCDP)(nil)
 
 func runtimeEvaluateStringResult(value string) map[string]any {
 	return map[string]any{

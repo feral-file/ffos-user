@@ -257,12 +257,12 @@ type OfflineCacheConfig struct {
 	HeadlessUserDataDir         string `json:"headlessUserDataDir,omitempty"`
 	HeadlessDebugPort           int    `json:"headlessDebugPort,omitempty"`
 	HeadlessIdleTeardownSeconds int    `json:"headlessIdleTeardownSeconds,omitempty"`
-	// StaticServerAddr is the loopback host:port serving large (>200MB)
-	// cached assets that exceed the CDP Fetch.fulfillRequest body ceiling.
+	// StaticServerAddr and MissPolicy configured the CDP replay path
+	// (loopback blob server, miss handling), which is deleted. Both are
+	// still accepted so an existing controld.json keeps parsing, and
+	// ignored.
 	StaticServerAddr string `json:"staticServerAddr,omitempty"`
-	// MissPolicy is "fail_closed" (default) or "pass_through"; see
-	// offlinecache.MissPolicy's doc.
-	MissPolicy string `json:"missPolicy,omitempty"`
+	MissPolicy       string `json:"missPolicy,omitempty"`
 	// ResourceGate tunes the resource-aware admission gate in front of the
 	// capture worker (offlinecache/admission.go). An absent section keeps
 	// the gate ON with built-in defaults — it exists to protect the kiosk
