@@ -17,7 +17,7 @@ Sizes are design pixels on a 720-high canvas, scaled by the screen's short edge,
 
 - Margin: 50 on every side. Background `#000000`, text `#EDEDED`, quiet text `#8A8A8A`.
 - Top right: the exhibition's name, which is the playlist's title ("S01:E01 · Test Exhibition #001"), 19, quiet, letter-spacing 0.02em. Shown for multi-work playlists and for a single work when the playlist supplies a curator or a playlist note. A partner credit alone does not identify a curator. A scheduled work also keeps its exhibition name when it differs from the work title. An ordinary single-work cast omits the exhibition line.
-- Bottom left: the artist in regular and the title in bold italic, both 44 at line height 1.12, in a column at most 560 wide. If a collective's credits exceed the available height, the earliest credit lines clip so the work title remains in view.
+- Bottom left: the artist in regular and the title in bold italic, both 44 at line height 1.12, in a column at most 560 wide. When the card has a QR code the column also stops 40 short of the code, so it is the narrower of 560 and the screen width less 260 (two margins, the code and the gap): 460 on a square screen such as Toko's, where long titles wrap sooner than on a wide one. If a collective's credits exceed the available height, the earliest credit lines clip so the work title remains in view.
 - Bottom right, when the playlist carries a link: a QR code 120 square, drawn in the text color on the black with no border, its foot on the baseline of the title's last line. "About this work" hangs 8 below it, 13, quiet, starting at the code's left edge.
 
 ## The link
