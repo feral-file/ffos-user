@@ -24,13 +24,13 @@ import (
 // The content type is the transaction's own Content-Type tag where it has
 // one (arweave.ContentTypeFromTags: signed by the owner, verified with the
 // header), else text/html.
-func arweaveResources(a contentpath.ArweaveTx, source string, work *arweave.Work, freshUntil time.Time) ([]Resource, map[string][]byte, error) {
+func arweaveResources(a contentpath.ArweaveTx, source string, work *arweave.Work, freshUntil time.Time) ([]Resource, blobSet, error) {
 	if work == nil || len(work.Body) == 0 {
 		return nil, nil, fmt.Errorf("%w: the transaction returned an empty body", arweave.ErrNotFound)
 	}
 	sum := sha256.Sum256(work.Body)
 	sha := hex.EncodeToString(sum[:])
-	blobs := map[string][]byte{sha: work.Body}
+	blobs := blobSet{sha: memoryBlob(work.Body)}
 	contentType := work.ContentType
 	if contentType == "" {
 		contentType = "text/html"

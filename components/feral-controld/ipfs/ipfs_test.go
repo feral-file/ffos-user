@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -107,16 +108,27 @@ func request(root block, path string) Request {
 	return Request{CID: root.cid, CIDString: "bafytest", Path: path}
 }
 
+func read(t *testing.T, f File) string {
+	t.Helper()
+	b, err := os.ReadFile(f.Path)
+	require.NoError(t, err)
+	sum := sha256.Sum256(b)
+	assert.Equal(t, hex.EncodeToString(sum[:]), f.SHA256)
+	assert.Equal(t, int64(len(b)), f.Size)
+	return string(b)
+}
+
 func resolve(t *testing.T, root block, path string, blocks ...block) (map[string]string, error) {
 	t.Helper()
-	r := NewResolver([]string{gateway(t, 200, car(blocks...))}, 0, nil)
+	r := NewResolver([]string{gateway(t, 200, car(blocks...))}, t.TempDir(), 0, nil)
 	tree, err := r.Resolve(context.Background(), request(root, path))
 	if err != nil {
 		return nil, err
 	}
+	defer tree.Close()
 	files := map[string]string{}
 	for p, f := range tree.Files {
-		files[p] = string(f.Plain)
+		files[p] = read(t, f)
 	}
 	return files, nil
 }
@@ -129,16 +141,16 @@ func TestReadsARealGatewayAnswer(t *testing.T) {
 	require.True(t, ok)
 	req := Request{CID: ref.CID(), CIDString: ref.Label}
 
-	tree, err := NewResolver([]string{gateway(t, 200, body)}, 0, nil).Resolve(context.Background(), req)
+	tree, err := NewResolver([]string{gateway(t, 200, body)}, t.TempDir(), 0, nil).Resolve(context.Background(), req)
 	require.NoError(t, err)
 	require.Contains(t, tree.Files, "")
-	assert.Len(t, tree.Files[""].Plain, 428948)
+	assert.Equal(t, int64(428948), tree.Files[""].Size)
 	assert.Equal(t, "image/gif", tree.Files[""].ContentType)
 
 	// One flipped byte anywhere in a block and the work is not served.
 	bad := bytes.Clone(body)
 	bad[len(bad)-1] ^= 1
-	_, err = NewResolver([]string{gateway(t, 200, bad)}, 0, nil).Resolve(context.Background(), req)
+	_, err = NewResolver([]string{gateway(t, 200, bad)}, t.TempDir(), 0, nil).Resolve(context.Background(), req)
 	assert.ErrorIs(t, err, ErrIncomplete)
 }
 
@@ -220,7 +232,7 @@ func TestRefusals(t *testing.T) {
 func TestLimits(t *testing.T) {
 	file, leaves := chunkedFile("12345", "67890")
 	all := append([]block{file}, leaves...)
-	r := NewResolver([]string{gateway(t, 200, car(all...))}, 0, nil)
+	r := NewResolver([]string{gateway(t, 200, car(all...))}, t.TempDir(), 0, nil)
 	r.limits = Limits{Bytes: 9, Files: 1}
 	_, err := r.Resolve(context.Background(), request(file, ""))
 	assert.ErrorIs(t, err, ErrTooLarge)
@@ -228,18 +240,21 @@ func TestLimits(t *testing.T) {
 	// One block named many times cannot expand past the limit.
 	leaf := newBlock(codecRaw, []byte("12345"))
 	bomb := pbNode(typeFile, nil, []int{5, 5, 5}, 0, pbLink{to: leaf}, pbLink{to: leaf}, pbLink{to: leaf})
-	r = NewResolver([]string{gateway(t, 200, car(bomb, leaf))}, 0, nil)
+	r = NewResolver([]string{gateway(t, 200, car(bomb, leaf))}, t.TempDir(), 0, nil)
 	r.limits = Limits{Bytes: 12, Files: 1}
 	_, err = r.Resolve(context.Background(), request(bomb, ""))
 	assert.ErrorIs(t, err, ErrTooLarge)
 
 	dir := pbNode(typeDirectory, nil, nil, 0, pbLink{"a", leaf}, pbLink{"b", leaf})
-	r = NewResolver([]string{gateway(t, 200, car(dir, leaf))}, 0, nil)
+	r = NewResolver([]string{gateway(t, 200, car(dir, leaf))}, t.TempDir(), 0, nil)
 	r.limits = Limits{Bytes: 100, Files: 1}
 	_, err = r.Resolve(context.Background(), request(dir, ""))
 	assert.ErrorIs(t, err, ErrTooLarge)
 
-	_, err = readCAR(bytes.NewReader(car(all...)), 20)
+	bs, err := newBlocks(t.TempDir())
+	require.NoError(t, err)
+	defer bs.close()
+	err = readCAR(bs, bytes.NewReader(car(all...)), 20)
 	assert.ErrorIs(t, err, errClaimedTooLarge)
 }
 
@@ -250,14 +265,14 @@ func TestGatewayFailover(t *testing.T) {
 	missing := gateway(t, 404, nil)
 	broken := gateway(t, 429, nil)
 
-	tree, err := NewResolver([]string{broken, missing, wrong, good}, 0, nil).Resolve(context.Background(), request(leaf, ""))
+	tree, err := NewResolver([]string{broken, missing, wrong, good}, t.TempDir(), 0, nil).Resolve(context.Background(), request(leaf, ""))
 	require.NoError(t, err)
-	assert.Equal(t, "art", string(tree.Files[""].Plain))
+	assert.Equal(t, "art", read(t, tree.Files[""]))
 
-	_, err = NewResolver([]string{missing, missing}, 0, nil).Resolve(context.Background(), request(leaf, ""))
+	_, err = NewResolver([]string{missing, missing}, t.TempDir(), 0, nil).Resolve(context.Background(), request(leaf, ""))
 	assert.ErrorIs(t, err, ErrNotFound)
 
-	_, err = NewResolver([]string{broken, wrong}, 0, nil).Resolve(context.Background(), request(leaf, ""))
+	_, err = NewResolver([]string{broken, wrong}, t.TempDir(), 0, nil).Resolve(context.Background(), request(leaf, ""))
 	require.Error(t, err)
 	assert.True(t, strings.Contains(err.Error(), "429"), err.Error())
 }
@@ -273,8 +288,8 @@ func TestStalledGatewayIsGivenUpOn(t *testing.T) {
 	}))
 	t.Cleanup(s.Close)
 	t.Cleanup(func() { close(release) })
-	r := NewResolver([]string{s.URL, gateway(t, 200, car(leaf))}, 100*time.Millisecond, nil)
+	r := NewResolver([]string{s.URL, gateway(t, 200, car(leaf))}, t.TempDir(), 100*time.Millisecond, nil)
 	tree, err := r.Resolve(context.Background(), request(leaf, ""))
 	require.NoError(t, err)
-	assert.Equal(t, "art", string(tree.Files[""].Plain))
+	assert.Equal(t, "art", read(t, tree.Files[""]))
 }

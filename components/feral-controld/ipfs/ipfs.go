@@ -51,9 +51,9 @@ type Limits struct {
 }
 
 // DefaultLimits covers every work in the sample exhibition measured on
-// 2026-12-16 (largest 98 MB). The whole work is held in memory twice while it
-// is read, which is why it is not larger.
-var DefaultLimits = Limits{Bytes: 128 << 20, Files: 2000}
+// 2026-12-16 (largest: a 240 MB directory). A work is read to disk, where it
+// takes about three times its size until the read is stored.
+var DefaultLimits = Limits{Bytes: 1 << 30, Files: 2000}
 
 // contentType names a file's type. UnixFS records none, so it comes from the
 // file name, else from the first bytes, as a gateway would do.

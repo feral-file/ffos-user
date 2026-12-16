@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"path"
 	"slices"
@@ -83,8 +84,9 @@ const deviceLocalRefreshWithin = 3 * 24 * time.Hour
 const DefaultDeviceLocalStoreBytes = 512 << 20
 
 // deviceLocalJobTimeout bounds one work's read and write. The largest recorded
-// works read in under 5 s; this leaves room for a slow node and failover.
-const deviceLocalJobTimeout = 2 * time.Minute
+// chain works read in under 5 s; an ipfs work of hundreds of megabytes is what
+// needs the rest.
+const deviceLocalJobTimeout = 10 * time.Minute
 
 // deviceLocalConcurrentJobs bounds works read at once, foreground and background
 // together; deviceLocalBackgroundJobs of them may be background reads. The slot
@@ -169,7 +171,7 @@ type Web3CallResolver interface {
 // IPFSTreeResolver reads and verifies the files of an ipfs work
 // (ipfs.Resolver).
 type IPFSTreeResolver interface {
-	Resolve(ctx context.Context, req ipfs.Request) (*onchfs.Tree, error)
+	Resolve(ctx context.Context, req ipfs.Request) (*ipfs.Tree, error)
 }
 
 // DeviceLocalMaterializer writes device-local works into the store. Safe for
@@ -456,7 +458,9 @@ func (m *DeviceLocalMaterializer) start(item dp1playlist.PlaylistItem, foregroun
 // materialize resolves item and writes it as a record.
 func (m *DeviceLocalMaterializer) materialize(ctx context.Context, item dp1playlist.PlaylistItem, barrier uint64) error {
 	now := m.now()
-	resources, blobs, err := m.resources(ctx, item.Source, now.Add(deviceLocalFreshFor))
+	release := func() {}
+	resources, blobs, err := m.resources(ctx, item.Source, now.Add(deviceLocalFreshFor), &release)
+	defer func() { release() }()
 	if err != nil {
 		return err
 	}
@@ -512,7 +516,9 @@ func (m *DeviceLocalMaterializer) materialize(ctx context.Context, item dp1playl
 // resources resolves source by its scheme and returns what replay will serve
 // it from. This is the one place a device-local scheme differs; everything
 // else about a job is scheme-independent (see the file comment).
-func (m *DeviceLocalMaterializer) resources(ctx context.Context, source string, freshUntil time.Time) ([]Resource, map[string][]byte, error) {
+// release frees whatever the returned blobs are read from, and must be set
+// aside until they have been written.
+func (m *DeviceLocalMaterializer) resources(ctx context.Context, source string, freshUntil time.Time, release *func()) ([]Resource, blobSet, error) {
 	switch contentpath.DeviceLocalSourceScheme(source) {
 	case contentpath.SchemeOnchfs:
 		o, ok := contentpath.ParseOnchfsSourceURL(source)
@@ -575,6 +581,7 @@ func (m *DeviceLocalMaterializer) resources(ctx context.Context, source string, 
 		if err != nil {
 			return nil, nil, err
 		}
+		*release = tree.Close
 		return ipfsResources(ref, source, tree, freshUntil)
 	}
 	return nil, nil, fmt.Errorf("device-local: %s is not a device-local source", truncateSourceForLog(source))
@@ -675,10 +682,10 @@ func (m *DeviceLocalMaterializer) deviceLocalRecords() []deviceLocalRecord {
 // check after SaveItem covers every order: a clear that started before the
 // check is seen and the record just saved is deleted again; one that starts
 // after it deletes the saved record itself.
-func (m *DeviceLocalMaterializer) write(rec *ItemRecord, blobs map[string][]byte, barrier uint64) error {
+func (m *DeviceLocalMaterializer) write(rec *ItemRecord, blobs blobSet, barrier uint64) error {
 	publish := func() error {
-		for _, body := range blobs {
-			if _, err := m.store.WriteBlob(bytes.NewReader(body), 0); err != nil {
+		for _, blob := range blobs {
+			if err := m.writeBlob(blob); err != nil {
 				return fmt.Errorf("device-local: writing a blob: %w", err)
 			}
 		}
@@ -691,11 +698,11 @@ func (m *DeviceLocalMaterializer) write(rec *ItemRecord, blobs map[string][]byte
 			}
 			return errDeviceLocalCleared
 		}
-		for sha, body := range blobs {
+		for sha, blob := range blobs {
 			if _, err := m.store.BlobSize(sha); err == nil {
 				continue
 			}
-			if _, err := m.store.WriteBlob(bytes.NewReader(body), 0); err != nil {
+			if err := m.writeBlob(blob); err != nil {
 				return fmt.Errorf("device-local: rewriting a missing blob: %w", err)
 			}
 		}
@@ -705,6 +712,26 @@ func (m *DeviceLocalMaterializer) write(rec *ItemRecord, blobs map[string][]byte
 		return p.Publish(publish)
 	}
 	return publish()
+}
+
+// blobSource opens the bytes of one blob; it is opened again to rewrite one.
+type blobSource func() (io.ReadCloser, error)
+
+// blobSet is a work's blobs by the sha256 WriteBlob will store each under.
+type blobSet map[string]blobSource
+
+func memoryBlob(b []byte) blobSource {
+	return func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }
+}
+
+func (m *DeviceLocalMaterializer) writeBlob(blob blobSource) error {
+	r, err := blob()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = r.Close() }()
+	_, err = m.store.WriteBlob(r, 0)
+	return err
 }
 
 // prune keeps this producer's records under maxBytes, oldest played first,
@@ -749,36 +776,45 @@ func (m *DeviceLocalMaterializer) prune(keep string) {
 // (see the comment at the top of this file), and the blobs they name by
 // sha256. Bodies are the plain bytes: a declared gzip content-encoding was
 // decoded when the tree was read, and Content-Encoding is never replayed.
-func onchfsResources(o contentpath.Onchfs, source string, tree *onchfs.Tree, freshUntil time.Time) ([]Resource, map[string][]byte, error) {
+func onchfsResources(o contentpath.Onchfs, source string, tree *onchfs.Tree, freshUntil time.Time) ([]Resource, blobSet, error) {
+	files := make(map[string]treeFile, len(tree.Files))
+	for p, f := range tree.Files {
+		sum := sha256.Sum256(f.Plain)
+		files[p] = treeFile{sha: hex.EncodeToString(sum[:]), contentType: f.ContentType, blob: memoryBlob(f.Plain)}
+	}
 	target, err := url.PathUnescape(o.Path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("onchfs: entry path %q: %w", o.Path, err)
 	}
-	resources, blobs, ok := treeResources(o.Origin(), target, source, tree, freshUntil)
+	resources, blobs, ok := treeResources(o.Origin(), target, source, files, freshUntil)
 	if !ok {
 		return nil, nil, fmt.Errorf("%w: the tree has no %q to open", onchfs.ErrNotFound, entryFile(target))
 	}
 	return resources, blobs, nil
 }
 
+// treeFile is one verified file of a tree, however it is held.
+type treeFile struct {
+	sha, contentType string
+	blob             blobSource
+}
+
 // treeResources is how a verified file tree (onchfs, ipfs) becomes the
 // resources replay serves under origin. target is the decoded path the source
 // opens; ok is false when the tree has nothing there.
-func treeResources(origin, target, source string, tree *onchfs.Tree, freshUntil time.Time) ([]Resource, map[string][]byte, bool) {
-	blobs := map[string][]byte{}
+func treeResources(origin, target, source string, files map[string]treeFile, freshUntil time.Time) ([]Resource, blobSet, bool) {
+	blobs := blobSet{}
 	byPath := map[string]Resource{}
-	paths := make([]string, 0, len(tree.Files))
-	for p := range tree.Files {
+	paths := make([]string, 0, len(files))
+	for p := range files {
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
 	for _, p := range paths {
-		f := tree.Files[p]
-		sum := sha256.Sum256(f.Plain)
-		sha := hex.EncodeToString(sum[:]) // the key WriteBlob stores it under
-		blobs[sha] = f.Plain
+		f := files[p]
+		blobs[f.sha] = f.blob
 		byPath[p] = Resource{
-			URL: origin + "/" + escapeTreePath(p), Status: 200, SHA256: sha, ContentType: f.ContentType,
+			URL: origin + "/" + escapeTreePath(p), Status: 200, SHA256: f.sha, ContentType: f.contentType,
 			// The player probes a work's content type with a cross-origin
 			// HEAD from its own origin before mounting it.
 			Headers:    map[string]string{"Access-Control-Allow-Origin": "*"},

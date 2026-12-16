@@ -2,6 +2,10 @@ package offlinecache_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,13 +17,20 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/contentpath"
 	"github.com/feral-file/ffos-user/components/feral-controld/ipfs"
 	"github.com/feral-file/ffos-user/components/feral-controld/offlinecache"
-	"github.com/feral-file/ffos-user/components/feral-controld/onchfs"
 )
 
-type fakeIPFSResolver struct{ tree *onchfs.Tree }
+type fakeIPFSResolver struct{ tree *ipfs.Tree }
 
-func (r fakeIPFSResolver) Resolve(context.Context, ipfs.Request) (*onchfs.Tree, error) {
+func (r fakeIPFSResolver) Resolve(context.Context, ipfs.Request) (*ipfs.Tree, error) {
 	return r.tree, nil
+}
+
+func ipfsFile(t *testing.T, body, contentType string) ipfs.File {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "f")
+	require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
+	sum := sha256.Sum256([]byte(body))
+	return ipfs.File{Path: p, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(body)), ContentType: contentType}
 }
 
 func TestIPFSMaterializerStoresTheTreeAndTheEntry(t *testing.T) {
@@ -31,9 +42,9 @@ func TestIPFSMaterializerStoresTheTreeAndTheEntry(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	m := offlinecache.NewDeviceLocalMaterializer(offlinecache.DeviceLocalMaterializerConfig{
 		Store: ts.store, Logger: zaptest.NewLogger(t), Base: ctx,
-		IPFS: fakeIPFSResolver{&onchfs.Tree{Files: map[string]*onchfs.File{
-			"index.html": {Plain: []byte("<html></html>"), ContentType: "text/html"},
-			"js/a.js":    {Plain: []byte("1"), ContentType: "text/javascript"},
+		IPFS: fakeIPFSResolver{&ipfs.Tree{Files: map[string]ipfs.File{
+			"index.html": ipfsFile(t, "<html></html>", "text/html"),
+			"js/a.js":    ipfsFile(t, "1", "text/javascript"),
 		}}},
 	})
 	t.Cleanup(func() { cancel(); m.DrainForTest() })
@@ -44,6 +55,10 @@ func TestIPFSMaterializerStoresTheTreeAndTheEntry(t *testing.T) {
 	urls := map[string]bool{}
 	for _, res := range rec.Resources {
 		urls[res.URL] = true
+		if res.SHA256 != "" {
+			_, err := ts.store.ReadBlob(res.SHA256)
+			assert.NoError(t, err, res.URL)
+		}
 	}
 	for _, want := range []string{ref.Origin() + "/?seed=7", ref.Origin() + "/", ref.Origin() + "/index.html", ref.Origin() + "/js/a.js"} {
 		assert.True(t, urls[want], want)

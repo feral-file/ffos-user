@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	go_os "os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1181,7 +1182,9 @@ func initializeApp(
 		}
 		var ipfsResolver *ipfs.Resolver
 		if !ipfsConfig.Disabled {
-			ipfsResolver = ipfs.NewResolver(ipfsConfig.Gateways, time.Duration(ipfsConfig.StallTimeoutSeconds)*time.Second, logger)
+			// Works are read to the cache's own filesystem: /tmp is memory.
+			spill := filepath.Join(offlinecache.OptionsFromConfig(offlineCacheConfig, "").RootDir, "ipfs-tmp")
+			ipfsResolver = ipfs.NewResolver(ipfsConfig.Gateways, spill, time.Duration(ipfsConfig.StallTimeoutSeconds)*time.Second, logger)
 			logger.Info("ipfs reader ready", zap.Strings("gateways", ipfsResolver.Endpoints()))
 		}
 		cfg := offlinecache.DeviceLocalMaterializerConfig{

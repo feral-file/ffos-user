@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math/bits"
+	"os"
 	"strconv"
 	"strings"
 
@@ -68,25 +70,61 @@ func (c cid) supported() error {
 	return nil
 }
 
-// blocks holds the blocks of one answer, keyed by the sha2-256 the reader
-// computed itself; that key is the whole verification.
-type blocks map[string][]byte
-
-func (bs blocks) add(data []byte) {
-	sum := sha256.Sum256(data)
-	bs[string(sum[:])] = data
+// blocks holds the blocks of one answer in a file on disk, keyed by the
+// sha2-256 the reader computed itself; that key is the whole verification.
+// Only the index is in memory, so a work's size is bounded by disk.
+type blocks struct {
+	f     *os.File
+	off   int64
+	index map[string]span
 }
 
-func (bs blocks) get(c cid) ([]byte, error) {
+type span struct {
+	off int64
+	n   int
+}
+
+func newBlocks(dir string) (*blocks, error) {
+	f, err := os.CreateTemp(dir, "blocks-*")
+	if err != nil {
+		return nil, fmt.Errorf("ipfs: %w", err)
+	}
+	return &blocks{f: f, index: map[string]span{}}, nil
+}
+
+func (bs *blocks) close() {
+	_ = bs.f.Close()
+	_ = os.Remove(bs.f.Name())
+}
+
+func (bs *blocks) add(data []byte) error {
+	sum := sha256.Sum256(data)
+	key := string(sum[:])
+	if _, have := bs.index[key]; have {
+		return nil
+	}
+	if _, err := bs.f.WriteAt(data, bs.off); err != nil {
+		return fmt.Errorf("ipfs: writing a block: %w", err)
+	}
+	bs.index[key] = span{bs.off, len(data)}
+	bs.off += int64(len(data))
+	return nil
+}
+
+func (bs *blocks) get(c cid) ([]byte, error) {
 	if err := c.supported(); err != nil {
 		return nil, err
 	}
 	if c.hash == hashIdentity {
 		return []byte(c.digest), nil
 	}
-	data, ok := bs[c.digest]
+	at, ok := bs.index[c.digest]
 	if !ok {
 		return nil, ErrIncomplete
+	}
+	data := make([]byte, at.n)
+	if _, err := bs.f.ReadAt(data, at.off); err != nil {
+		return nil, fmt.Errorf("ipfs: reading a block back: %w", err)
 	}
 	return data, nil
 }
@@ -117,7 +155,7 @@ type node struct {
 	fanout     uint64
 }
 
-func (bs blocks) node(c cid) (*node, error) {
+func (bs *blocks) node(c cid) (*node, error) {
 	raw, err := bs.get(c)
 	if err != nil {
 		return nil, err
@@ -233,7 +271,7 @@ func parseNode(raw []byte) (*node, error) {
 
 // walker reads files and directories out of one answer's blocks, within limits.
 type walker struct {
-	blocks blocks
+	blocks *blocks
 	limits Limits
 	bytes  int64
 	nodes  int
@@ -247,40 +285,44 @@ func (w *walker) visit(c cid, depth int) (*node, error) {
 	return w.blocks.node(c)
 }
 
-// file appends the bytes of the file at nd to dst, counting them against the
-// limit.
-func (w *walker) file(dst []byte, nd *node, depth int) ([]byte, error) {
+// file writes the bytes of the file at nd to dst and returns how many,
+// counting them against the limit.
+func (w *walker) file(dst io.Writer, nd *node, depth int) (uint64, error) {
 	switch nd.kind {
 	case typeRawBlock, typeRaw, typeFile:
 	default:
-		return nil, fmt.Errorf("%w: UnixFS type %d inside a file", ErrUnsupported, nd.kind)
+		return 0, fmt.Errorf("%w: UnixFS type %d inside a file", ErrUnsupported, nd.kind)
 	}
 	w.bytes += int64(len(nd.data))
 	if w.bytes > w.limits.Bytes {
-		return nil, fmt.Errorf("%w: over %d bytes", ErrTooLarge, w.limits.Bytes)
+		return 0, fmt.Errorf("%w: over %d bytes", ErrTooLarge, w.limits.Bytes)
 	}
-	start := len(dst)
-	dst = append(dst, nd.data...)
 	if nd.kind == typeFile && len(nd.links) != len(nd.blocksizes) {
-		return nil, fmt.Errorf("%w: links and blocksizes disagree", ErrUnsupported)
+		return 0, fmt.Errorf("%w: links and blocksizes disagree", ErrUnsupported)
 	}
+	k, err := dst.Write(nd.data)
+	if err != nil {
+		return 0, fmt.Errorf("ipfs: writing a file: %w", err)
+	}
+	n := uint64(k) // #nosec G115 -- a write count is not negative
 	for i, l := range nd.links {
 		child, err := w.visit(l.to, depth+1)
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
-		before := len(dst)
-		if dst, err = w.file(dst, child, depth+1); err != nil {
-			return nil, err
+		m, err := w.file(dst, child, depth+1)
+		if err != nil {
+			return 0, err
 		}
-		if nd.kind == typeFile && uint64(len(dst)-before) != nd.blocksizes[i] { // #nosec G115 -- a slice only grows
-			return nil, fmt.Errorf("%w: a block is not the size its parent says", ErrUnsupported)
+		if nd.kind == typeFile && m != nd.blocksizes[i] {
+			return 0, fmt.Errorf("%w: a block is not the size its parent says", ErrUnsupported)
 		}
+		n += m
 	}
-	if nd.hasSize && uint64(len(dst)-start) != nd.filesize { // #nosec G115 -- a slice only grows
-		return nil, fmt.Errorf("%w: the file is not the size it says", ErrUnsupported)
+	if nd.hasSize && n != nd.filesize {
+		return 0, fmt.Errorf("%w: the file is not the size it says", ErrUnsupported)
 	}
-	return dst, nil
+	return n, nil
 }
 
 // shardPrefix is the length of the hex bucket prefix on a HAMT link name.
@@ -330,7 +372,7 @@ func (w *walker) entries(nd *node, depth int, partial bool, fn func(name string,
 					return err
 				}
 			default:
-				if _, ok := w.blocks[l.to.digest]; partial && !ok {
+				if _, ok := w.blocks.index[l.to.digest]; partial && !ok {
 					continue
 				}
 				child, err := w.visit(l.to, depth+1)

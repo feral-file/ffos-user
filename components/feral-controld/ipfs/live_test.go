@@ -14,9 +14,9 @@ import (
 
 // Reads real works: IPFS_LIVE_URIS="ipfs://… ipfs://…" go test -tags ipfs_live
 func TestLive(t *testing.T) {
-	r := NewResolver(nil, 0, nil)
+	r := NewResolver(nil, t.TempDir(), 0, nil)
 	if g := os.Getenv("IPFS_LIVE_GATEWAYS"); g != "" {
-		r = NewResolver(strings.Fields(g), 0, nil)
+		r = NewResolver(strings.Fields(g), t.TempDir(), 0, nil)
 	}
 	for _, uri := range strings.Fields(os.Getenv("IPFS_LIVE_URIS")) {
 		ref, ok := contentpath.ParseIPFS(uri)
@@ -24,7 +24,7 @@ func TestLive(t *testing.T) {
 			t.Logf("RESULT unparsed %s", uri)
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		start := time.Now()
 		tree, err := r.Resolve(ctx, Request{CID: ref.CID(), CIDString: ref.Label, Path: ref.Path})
 		cancel()
@@ -35,9 +35,10 @@ func TestLive(t *testing.T) {
 		total := 0
 		types := map[string]int{}
 		for _, f := range tree.Files {
-			total += len(f.Plain)
+			total += int(f.Size)
 			types[f.ContentType]++
 		}
 		t.Logf("RESULT ok %.1fs files=%d bytes=%d types=%v %s", time.Since(start).Seconds(), len(tree.Files), total, types, uri)
+		tree.Close()
 	}
 }

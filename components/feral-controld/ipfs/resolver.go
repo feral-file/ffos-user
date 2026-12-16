@@ -3,19 +3,20 @@ package ipfs
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"strings"
 	"time"
 
 	"go.uber.org/zap"
-
-	"github.com/feral-file/ffos-user/components/feral-controld/onchfs"
 )
 
 // DefaultEndpoints are the gateways asked when the config names none. Both
@@ -56,11 +57,36 @@ type Resolver struct {
 	client    *http.Client
 	stall     time.Duration
 	limits    Limits
+	spill     string
 	logger    *zap.Logger
 }
 
+// File is one verified file, on disk until its Tree is closed.
+type File struct {
+	Path        string
+	SHA256      string
+	Size        int64
+	ContentType string
+}
+
+// Tree is what one read produced, keyed by path under the CID.
+type Tree struct {
+	Files map[string]File
+	dir   string
+}
+
+// Close removes the files.
+func (t *Tree) Close() {
+	if t != nil && t.dir != "" {
+		_ = os.RemoveAll(t.dir)
+	}
+}
+
 // NewResolver builds a resolver; a nil or empty endpoints means the defaults.
-func NewResolver(endpoints []string, stall time.Duration, logger *zap.Logger) *Resolver {
+// spill is the directory works are read into; it is emptied here, since
+// whatever is in it was left by a read that never finished. It must be on disk,
+// not tmpfs.
+func NewResolver(endpoints []string, spill string, stall time.Duration, logger *zap.Logger) *Resolver {
 	if len(endpoints) == 0 {
 		endpoints = DefaultEndpoints
 	}
@@ -70,8 +96,12 @@ func NewResolver(endpoints []string, stall time.Duration, logger *zap.Logger) *R
 	if logger == nil {
 		logger = zap.NewNop()
 	}
+	if spill == "" {
+		spill = os.TempDir() + "/ff-ipfs"
+	}
+	_ = os.RemoveAll(spill)
 	return &Resolver{
-		endpoints: endpoints,
+		endpoints: endpoints, spill: spill,
 		// No redirects: they would take the request to a host nobody
 		// configured.
 		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
@@ -85,7 +115,7 @@ func (r *Resolver) Endpoints() []string { return r.endpoints }
 // Resolve reads the files a source needs, verified, keyed by their decoded
 // path under the CID ("" when the CID is itself the file). That is the path
 // asked for; for a web page, everything in its directory.
-func (r *Resolver) Resolve(ctx context.Context, req Request) (*onchfs.Tree, error) {
+func (r *Resolver) Resolve(ctx context.Context, req Request) (*Tree, error) {
 	root, n, err := readCID(req.CID)
 	if err != nil || n != len(req.CID) {
 		return nil, fmt.Errorf("%w: the CID does not decode", ErrUnsupported)
@@ -136,31 +166,45 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*onchfs.Tree, erro
 // errGatewayMissing is one gateway saying it does not have the content.
 var errGatewayMissing = fmt.Errorf("%w: the gateway answers 404", ErrNotFound)
 
-func (r *Resolver) readFrom(ctx context.Context, endpoint, cidString string, root cid, dir string) (*onchfs.Tree, error) {
-	bs, err := r.fetch(ctx, endpoint, cidString, dir)
+func (r *Resolver) readFrom(ctx context.Context, endpoint, cidString string, root cid, dir string) (*Tree, error) {
+	if err := os.MkdirAll(r.spill, 0o700); err != nil {
+		return nil, fmt.Errorf("ipfs: %w", err)
+	}
+	work, err := os.MkdirTemp(r.spill, "work-*")
 	if err != nil {
+		return nil, fmt.Errorf("ipfs: %w", err)
+	}
+	tree := &Tree{Files: map[string]File{}, dir: work}
+	bs, err := newBlocks(work)
+	if err == nil {
+		defer bs.close()
+		if err = r.fetch(ctx, bs, endpoint, cidString, dir); err == nil {
+			err = buildTree(&walker{blocks: bs, limits: r.limits}, tree, root, dir)
+		}
+	}
+	if err != nil {
+		tree.Close()
 		return nil, err
 	}
-	return buildTree(&walker{blocks: bs, limits: r.limits}, root, dir)
+	return tree, nil
 }
 
 // buildTree walks verified blocks from root along dir and collects every file
 // below that point.
-func buildTree(w *walker, root cid, dir string) (*onchfs.Tree, error) {
+func buildTree(w *walker, tree *Tree, root cid, dir string) error {
 	at, depth := root, 0
 	if dir != "" {
 		for _, name := range strings.Split(dir, "/") {
 			nd, err := w.visit(at, depth)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if at, err = w.lookup(nd, depth, name); err != nil {
-				return nil, err
+				return err
 			}
 			depth++
 		}
 	}
-	tree := &onchfs.Tree{Files: map[string]*onchfs.File{}}
 	var collect func(at cid, p string, depth int) error
 	collect = func(at cid, p string, depth int) error {
 		nd, err := w.visit(at, depth)
@@ -178,25 +222,57 @@ func buildTree(w *walker, root cid, dir string) (*onchfs.Tree, error) {
 		if len(tree.Files) >= w.limits.Files {
 			return fmt.Errorf("%w: over %d files", ErrTooLarge, w.limits.Files)
 		}
-		body, err := w.file(make([]byte, 0, min(nd.filesize, uint64(w.limits.Bytes))), nd, depth) // #nosec G115 -- a positive limit
+		f, err := w.writeFile(tree.dir, p, nd, depth)
 		if err != nil {
 			return err
 		}
-		tree.Files[p] = &onchfs.File{Plain: body, ContentType: contentType(p, body)}
+		tree.Files[p] = f
 		return nil
 	}
 	if err := collect(at, dir, depth); err != nil {
-		return nil, err
+		return err
 	}
 	if len(tree.Files) == 0 {
-		return nil, fmt.Errorf("%w: an empty directory", ErrNotFound)
+		return fmt.Errorf("%w: an empty directory", ErrNotFound)
 	}
-	return tree, nil
+	return nil
+}
+
+// writeFile assembles the file at nd into dir, hashing it on the way.
+func (w *walker) writeFile(dir, name string, nd *node, depth int) (File, error) {
+	out, err := os.CreateTemp(dir, "file-*")
+	if err != nil {
+		return File{}, fmt.Errorf("ipfs: %w", err)
+	}
+	defer func() { _ = out.Close() }()
+	sum := sha256.New()
+	head := &headWriter{}
+	n, err := w.file(io.MultiWriter(out, sum, head), nd, depth)
+	if err != nil {
+		return File{}, err
+	}
+	if err := out.Close(); err != nil {
+		return File{}, fmt.Errorf("ipfs: %w", err)
+	}
+	return File{
+		Path: out.Name(), SHA256: hex.EncodeToString(sum.Sum(nil)),
+		Size: int64(n), ContentType: contentType(name, head.b), // #nosec G115 -- under Limits.Bytes
+	}, nil
+}
+
+// headWriter keeps the first bytes of a file, for its type.
+type headWriter struct{ b []byte }
+
+func (h *headWriter) Write(p []byte) (int, error) {
+	if room := 512 - len(h.b); room > 0 {
+		h.b = append(h.b, p[:min(room, len(p))]...)
+	}
+	return len(p), nil
 }
 
 // fetch reads the CAR of dir under cidString and returns its blocks, each
 // keyed by the hash computed here.
-func (r *Resolver) fetch(ctx context.Context, endpoint, cidString, dir string) (blocks, error) {
+func (r *Resolver) fetch(ctx context.Context, bs *blocks, endpoint, cidString, dir string) error {
 	u := strings.TrimSuffix(endpoint, "/") + "/ipfs/" + cidString
 	if dir != "" {
 		u += (&url.URL{Path: "/" + dir}).EscapedPath()
@@ -208,21 +284,21 @@ func (r *Resolver) fetch(ctx context.Context, endpoint, cidString, dir string) (
 	defer stall.Stop()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req.Header.Set("Accept", "application/vnd.ipld.car")
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("ipfs: %w", err)
+		return fmt.Errorf("ipfs: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
-		return nil, errGatewayMissing
+		return errGatewayMissing
 	case resp.StatusCode != http.StatusOK:
-		return nil, fmt.Errorf("ipfs: %s: HTTP %d", u, resp.StatusCode)
+		return fmt.Errorf("ipfs: %s: HTTP %d", u, resp.StatusCode)
 	}
-	return readCAR(&progressReader{r: resp.Body, timer: stall, stall: r.stall}, r.limits.Bytes+carOverhead)
+	return readCAR(bs, &progressReader{r: resp.Body, timer: stall, stall: r.stall}, r.limits.Bytes+carOverhead)
 }
 
 // progressReader pushes the stall deadline back each time bytes arrive.
@@ -243,7 +319,7 @@ func (p *progressReader) Read(b []byte) (int, error) {
 // readCAR reads a CARv1 stream of at most limit bytes. The header is skipped:
 // its roots are the gateway's word, and the walk starts from the CID asked
 // for. Each section's CID is skipped too; blocks are keyed by their own hash.
-func readCAR(r io.Reader, limit int64) (blocks, error) {
+func readCAR(bs *blocks, r io.Reader, limit int64) error {
 	br := bufio.NewReader(r)
 	var total int64
 	section := func() ([]byte, error) {
@@ -264,21 +340,22 @@ func readCAR(r io.Reader, limit int64) (blocks, error) {
 		return b, nil
 	}
 	if _, err := section(); err != nil {
-		return nil, fmt.Errorf("ipfs: CAR header: %w", err)
+		return fmt.Errorf("ipfs: CAR header: %w", err)
 	}
-	bs := blocks{}
 	for {
 		s, err := section()
 		if errors.Is(err, io.EOF) {
-			return bs, nil
+			return nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("ipfs: CAR: %w", err)
+			return fmt.Errorf("ipfs: CAR: %w", err)
 		}
 		_, n, err := readCID(s)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		bs.add(s[n:])
+		if err := bs.add(s[n:]); err != nil {
+			return err
+		}
 	}
 }

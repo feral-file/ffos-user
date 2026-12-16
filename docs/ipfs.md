@@ -31,19 +31,21 @@ directory, and absolute `/ipfs/…` URLs inside a page, do not resolve.
 
 | | |
 |---|---|
-| file bytes per work | 128 MiB (ar:// stays 16 MiB) |
+| file bytes per work | 1 GiB, read to disk (ar:// stays 16 MiB, in memory) |
 | files per directory work | 2000 |
 | one CAR block | 4 MiB |
 | silence from a gateway | 20 s, then the next one |
-| whole read | the materializer's 2 min |
+| whole read | the materializer's 10 min |
 
 Also refused: hashes other than sha2-256 and identity, codecs other than raw
 and dag-pb, symlinks, entry names that are empty, `.`, `..` or contain `/`.
 A refused work shows as a failed load on screen; the reason is logged by
 controld as `device-local: work not materialized`.
 
-The work is held in memory about twice while it is read (CAR blocks plus
-assembled files). Memory on an FF1 was not measured.
+Blocks and assembled files are written under `<cache root>/ipfs-tmp` (not
+`/tmp`, which is memory); only the block index is in memory. A read takes about
+twice the work's size there, plus the stored copy. That directory is emptied at
+start. Replay still loads a blob whole when it serves it through the browser.
 
 Content type: UnixFS records none. File extension, else the first bytes.
 
