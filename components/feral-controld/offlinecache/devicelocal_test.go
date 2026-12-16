@@ -194,7 +194,10 @@ func TestOnchfsMaterializerFinishesSlowWorkInTheBackground(t *testing.T) {
 
 	assert.Zero(t, m.Ensure(context.Background(), items, 20*time.Millisecond))
 	assert.Zero(t, m.Ensure(context.Background(), items, 20*time.Millisecond))
+	wait, pending := m.Pending(items[0].Source)
+	require.True(t, pending)
 	close(gate)
+	require.NoError(t, wait())
 	select {
 	case <-readyCalls:
 	case <-time.After(5 * time.Second):

@@ -371,6 +371,18 @@ func (m *DeviceLocalMaterializer) Ensure(ctx context.Context, items []dp1playlis
 	return ready
 }
 
+// Pending returns a wait for the read of source that is still running, and
+// whether there is one. wait blocks until the read ends and returns its error.
+func (m *DeviceLocalMaterializer) Pending(source string) (wait func() error, pending bool) {
+	m.mu.Lock()
+	job, ok := m.inflight[SourceKey(source)]
+	m.mu.Unlock()
+	if !ok {
+		return nil, false
+	}
+	return func() error { <-job.done; return job.err }, true
+}
+
 // fresh reports whether source's record exists and stays replayable for at
 // least margin.
 //

@@ -80,3 +80,8 @@ directory). Refused: "World is Turning" — its CID is a directory of 240 MB.
 Observed only, not promised: which gateways serve CAR; that a gateway's CAR for
 a path includes the HAMT shards on the way (the walk fails, and does not guess,
 when they are absent).
+
+## Casting a work that is not on disk yet
+
+The player cannot show a device-local source (`.ipfs.invalid`, `.arweave.invalid`, …) before its record is complete. A `displayPlaylist` whose opening work is still being read after 5 s answers `{ok: true, deferred: true}`, the wall shows "Downloading for offline display" with the work's title, and controld sends the request to the player when the read ends. A failed read shows the player's "could not be displayed" notice. A newer cast or a stop drops the held request. Works later in a playlist are still read in the background with no such hold.
+

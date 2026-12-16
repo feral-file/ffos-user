@@ -1273,6 +1273,12 @@ func initializeApp(
 	rawCmdHandler := commandrouter.New(executor, nativeCommands, dp1, poller, mintPairing, offlineCache, kioskReplay, playlistScheduler, json, logger)
 	wireNativeDefault(nativeCommands, rawCmdHandler, defaultPlaylistResolver(http.DefaultClient, nativeDisplayConfigURL, logger))
 	commandrouter.SetNativeControls(rawCmdHandler, nativePlayer)
+	// A controld restart while a work was downloading leaves its overlay up.
+	go func() {
+		if err := commandrouter.ClearDownloadingOverlay(context, nativePlayer); err != nil {
+			logger.Debug("downloading overlay not cleared at startup", zap.Error(err))
+		}
+	}()
 	blockUnratedCurated := config.Get().ContentPolicyTuning(logger).BlockUnratedCurated
 	policyStore, policyErr := contentpolicy.Open(constants.CONTENT_POLICY_FILE, blockUnratedCurated)
 	if policyErr != nil {

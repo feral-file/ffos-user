@@ -2,6 +2,8 @@ package commandrouter_test
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/commandrouter"
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
 	"github.com/feral-file/ffos-user/components/feral-controld/mediahealth"
+	"github.com/feral-file/ffos-user/components/feral-controld/playerlink"
 )
 
 // fakeOnchfs records each Ensure; order is shared with orderedProber so a
@@ -21,7 +24,11 @@ type fakeOnchfs struct {
 	order *[]string
 	items [][]dp1playlist.PlaylistItem
 	wait  time.Duration
+	// pending is the read Pending reports as still running, if any.
+	pending func() error
 }
+
+func (f *fakeOnchfs) Pending(string) (func() error, bool) { return f.pending, f.pending != nil }
 
 func (f *fakeOnchfs) Ensure(_ context.Context, items []dp1playlist.PlaylistItem, wait time.Duration) int {
 	*f.order = append(*f.order, "onchfs")
@@ -71,4 +78,96 @@ func TestCommandHandler_Process_DisplayPlaylist_ReadsOnchfsWorksBeforeThePreflig
 	require.Len(t, materializer.items, 1)
 	assert.Equal(t, onchfsSource, materializer.items[0][0].Source)
 	assert.Positive(t, materializer.wait)
+}
+
+// overlayPlayer records the host calls a held display request makes.
+type overlayPlayer struct {
+	mu         sync.Mutex
+	generation uint64
+	calls      []string
+}
+
+func (p *overlayPlayer) Snapshot(context.Context) (playerlink.Snapshot, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return playerlink.Snapshot{Generation: p.generation}, nil
+}
+
+func (p *overlayPlayer) SnapshotWithPlaylists(ctx context.Context) (playerlink.Snapshot, error) {
+	return p.Snapshot(ctx)
+}
+
+func (p *overlayPlayer) Call(_ context.Context, method string, params, _ any, _ *playerlink.Preconditions) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if m, ok := params.(map[string]any); ok && method == "overlay.set" {
+		method, _ = m["state"].(string)
+	}
+	p.calls = append(p.calls, method)
+	return nil
+}
+
+func (p *overlayPlayer) seen() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.calls...)
+}
+
+// A display whose opening work is still being read is not sent to the player:
+// the wall says it is downloading, and the request goes on when the read ends.
+func TestCommandHandler_Process_DisplayPlaylist_HeldUntilTheOpeningWorkIsRead(t *testing.T) {
+	source := dp1.OnchfsSource("onchfs://1639e8c989cddd2c0f9e951b126a21b1964309854c0a8e0a9b1193a655c6712a")
+	for name, tc := range map[string]struct {
+		readErr error
+		moved   bool
+		want    []string
+		replays int
+	}{
+		"read ok":         {want: []string{"downloading", "hidden"}, replays: 1},
+		"read failed":     {readErr: errors.New("gateway"), want: []string{"downloading", "hidden", "display.rejected"}},
+		"player moved on": {moved: true, want: []string{"downloading", "hidden"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ts := setup(t)
+			defer ts.teardown()
+			url := "https://example.com/playlist.json"
+			// The second load is the held request going on; a dead source ends it
+			// before the player, which is all this test needs to see of it.
+			ts.mockDP1.EXPECT().ProcessPlaylistURLForCast(gomock.Any(), url, gomock.Any()).
+				DoAndReturn(func(context.Context, string, any) (*dp1.Playlist, dp1.CastPlan, error) {
+					return probeTestPlaylist(source), dp1.CastPlan{}, nil
+				}).Times(1 + tc.replays)
+
+			release := make(chan struct{})
+			var order []string
+			materializer := &fakeOnchfs{order: &order, pending: func() error { <-release; return tc.readErr }}
+			commandrouter.SetDeviceLocalMaterializer(ts.handler, materializer, ts.logger)
+			player := &overlayPlayer{}
+			commandrouter.SetNativeControls(ts.handler, player)
+
+			result, err := ts.handler.Process(ts.ctx, displayPlaylistURLCommand(url))
+			require.NoError(t, err)
+			assert.Equal(t, map[string]any{"message": map[string]any{"ok": true, "deferred": true}}, result)
+			assert.Equal(t, []string{"downloading"}, player.seen())
+
+			if tc.moved {
+				player.mu.Lock()
+				player.generation++
+				player.mu.Unlock()
+			} else {
+				if tc.replays > 0 {
+					commandrouter.SetMediaHealth(ts.handler, &fakeMediaHealth{results: []mediahealth.ProbeResult{
+						{Source: source, Verdict: mediahealth.VerdictDead, Status: 404},
+					}}, ts.logger)
+				}
+				close(release)
+			}
+			assert.Eventually(t, func() bool { return len(player.seen()) >= len(tc.want) }, 5*time.Second, 10*time.Millisecond)
+			time.Sleep(100 * time.Millisecond)
+			assert.Equal(t, tc.want, player.seen()[:len(tc.want)])
+			if tc.moved {
+				close(release)
+			}
+		})
+	}
 }

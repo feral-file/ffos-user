@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -109,6 +112,11 @@ type handler struct {
 	// before a display request reaches the player (ffos-user#427). nil (tests, the
 	// reader disabled by config) leaves such items as they are: unplayable.
 	onchfs DeviceLocalMaterializer
+	// deferredMu guards the display request held until its opening work is on
+	// disk (devicelocal_deferred.go).
+	deferredMu   sync.Mutex
+	displaySeq   uint64
+	deferredHeld bool
 	// seriesPlayback is the device-level series-playback override store
 	// (feral-file/ffos-user#425). nil (tests, a build wired before the seam)
 	// makes getSeriesPlayback/setSeriesPlayback answer unavailable and makes
@@ -175,14 +183,15 @@ func (h *handler) setPolicyRefresher(refresher PolicyRefresher) { h.policyRefres
 // waiting at most wait for the first one.
 type DeviceLocalMaterializer interface {
 	Ensure(ctx context.Context, items []dp1playlist.PlaylistItem, wait time.Duration) int
+	Pending(source string) (wait func() error, pending bool)
 }
 
-// deviceLocalOpenWait bounds how long a display request waits for its first onchfs work to
-// be read from chain. Measured on public nodes, a whole work reads in 1.5-
-// 3.5 s (Casey Reas, 1 MB, five files: 3.4 s); the wait leaves room for one
-// node failing over. Past it the display request proceeds and the work lands in the
-// background, widening the replay scope when it does.
-const deviceLocalOpenWait = 15 * time.Second
+// deviceLocalOpenWait bounds how long a display request waits for its first
+// device-local work before it is held (devicelocal_deferred.go). Chain works
+// read in 1.5-3.5 s on public nodes (Casey Reas, 1 MB, five files: 3.4 s), so
+// they are sent straight on; ipfs and ar works over this are downloaded first,
+// with the wall saying so.
+const deviceLocalOpenWait = 5 * time.Second
 
 // SetDeviceLocalMaterializer wires the onchfs reader into the display request path. Same
 // post-construction seam as SetPolicyRefresher.
@@ -503,6 +512,16 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 		return inlineGzFailure(commandType, gzErr)
 	}
 	command = resolved
+
+	// The request as received, for a display held until its work is on disk.
+	original := command
+	original.Arguments = maps.Clone(command.Arguments)
+	switch commandType {
+	case commands.CMD_DISPLAY_PLAYLIST, commands.CMD_DISPLAY_DEFAULT_PLAYLIST, commands.CMD_DISPLAY_CAPSULE:
+		if ctx.Value(deferredReplayKey{}) == nil {
+			h.supersedeDeferred(ctx)
+		}
+	}
 
 	if commandType == commands.CMD_DISPLAY_CAPSULE {
 		return h.handleDisplayCapsule(ctx, command.Arguments)
@@ -1211,6 +1230,10 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 			if h.onchfs != nil {
 				items, wait := deviceLocalOpening(playlist.Items, command.Arguments["startItem"])
 				h.onchfs.Ensure(ctx, items, wait)
+				if commandType == commands.CMD_DISPLAY_PLAYLIST && wait > 0 && !scheduled(playlist.Items) &&
+					h.deferDisplay(ctx, original, items[0]) {
+					return map[string]any{"message": map[string]any{"ok": true, "deferred": true}}, nil
+				}
 			}
 			command.Arguments["contentContext"] = string(contentContext)
 			schedulerSource.ContentContext = string(contentContext)
@@ -2252,4 +2275,10 @@ func (h *handler) wakeForControllerCast(ctx context.Context, commandType command
 		return fmt.Errorf("wake the player for %s: %w", commandType, err)
 	}
 	return nil
+}
+
+// scheduled reports a playlist with a displayAt cohort: its timer must be armed
+// when the request arrives, so it is never held for a read.
+func scheduled(items []dp1playlist.PlaylistItem) bool {
+	return slices.ContainsFunc(items, func(i dp1playlist.PlaylistItem) bool { return i.DisplayAt != nil && *i.DisplayAt != "" })
 }
