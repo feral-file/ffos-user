@@ -13,7 +13,9 @@ func TestDestinationPolicy(t *testing.T) {
 			t.Errorf("allowed %s", s)
 		}
 	}
-	for _, s := range []string{"1.1.1.1", "2606:4700:4700::1111"} {
+	// 198.18.0.0/15 is the fake-IP pool of Clash/sing-box/Surge routers
+	// (feral-file/feral-file#3623): admitted, like controld's source guard.
+	for _, s := range []string{"1.1.1.1", "2606:4700:4700::1111", "198.18.0.1", "198.19.255.254", "::ffff:198.18.0.1"} {
 		if !public(netip.MustParseAddr(s)) {
 			t.Errorf("denied %s", s)
 		}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	go_os "os"
 	"strings"
@@ -977,7 +978,14 @@ func initializeApp(
 	if !sigVerifyEnabled {
 		logger.Warn("DP-1 signature verification disabled by config; display requests carry no signature verdict")
 	}
-	dp1 := dp1.New(httpClient, json, io, logger, debug, sigVerifyEnabled)
+	// Every URL dp1 fetches is chosen by a caster or a playlist author, so it
+	// goes through the offline cache's source guard: no loopback (the hub on
+	// :1111, DevTools), no LAN, checked on every redirect hop and pinned at
+	// dial time (feral-file/feral-file#3623). Debug images get no exemption:
+	// the guard is what keeps a playlist off the hub, and a development image
+	// runs the hub with the control protocol off, where any command runs.
+	dp1Client := offlinecache.NewGuardedHTTPClient(net.DefaultResolver, wrapper.HTTPClientTimeout)
+	dp1 := dp1.New(dp1Client, json, io, logger, debug, sigVerifyEnabled)
 	wireHostLimits(dp1)
 
 	// displayAt scheduler: filters playlists with displayAt items before CDP

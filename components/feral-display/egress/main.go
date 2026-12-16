@@ -96,7 +96,13 @@ func launch(mode string, args []string) error {
 	return syscall.Exec(args[0], args, os.Environ())
 }
 
-var blocked = []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"}
+// blocked omits 198.18.0.0/15 (benchmarking) on purpose, in step with
+// feral-controld's offlinecache isReservedIPv4 (feral-file/feral-file#3623):
+// it is the fake-IP pool of Clash/sing-box/Surge routers, where every name
+// resolves into it, so refusing it fails every remote work on those
+// networks. Accepted residual: there the router resolves the real name, so a
+// hostile name that really resolves to a LAN address is dialed by the router.
+var blocked = []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"}
 
 func public(ip netip.Addr) bool {
 	ip = ip.Unmap()
