@@ -92,7 +92,8 @@ type ProbeResult struct {
 	// source through it.
 	ServedBy string
 	// RefusedHost and RefusedStatus are the source's own gateway and the
-	// refusal it answered when ServedBy came from routeAroundRefusal. A
+	// refusal it answered when routeAroundRefusal's result came from another
+	// gateway (a served work, or a content verdict on what it served). A
 	// 429/503 there still cools that host (Prober, cooledHost) for
 	// RetryAfter, exactly as it would have without the fallback.
 	RefusedHost   string
@@ -699,6 +700,8 @@ func (p *Probe) routeAroundRefusal(ctx context.Context, res ProbeResult, ref Con
 			return alt
 		case alt.Verdict == VerdictDead && alt.Reason != ReasonHTTPStatus:
 			alt.Detail = fmt.Sprintf("%s (served by %s after HTTP %d from the gateway)", alt.Detail, altHost, res.Status)
+			// The refusing host's pause still applies to its other works.
+			alt.RefusedHost, alt.RefusedStatus, alt.RetryAfter = refusedHost, res.Status, res.RetryAfter
 			return alt
 		}
 		if ctx.Err() != nil {

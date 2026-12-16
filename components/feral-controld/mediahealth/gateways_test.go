@@ -880,3 +880,23 @@ func TestGateways_RoutedAround429StillCoolsItsHost(t *testing.T) {
 	_, cooled = p.Hosts.Cooled("ipfs.filebase.io")
 	assert.False(t, cooled, "the gateway that served is not")
 }
+
+// A content verdict on what another gateway served after a 429 still leaves
+// the rate-limited host cooled for its Retry-After.
+func TestGateways_RoutedAround429WithAContentVerdictStillCools(t *testing.T) {
+	clock := &testClock{t: time.Now()}
+	f := newTableFetcher()
+	src := "https://limited.example/ipfs/" + cidA
+	f.answers[src] = ok(429, "", nil, -1, "Retry-After", "30")
+	f.answers["https://ipfs.filebase.io/ipfs/"+cidA] = ok(200, "image/png", []byte("<html><body>not an image</body></html>"), -1)
+	p := newGatewayProber(t, f, true)
+	p.Now = clock.Now
+	p.Hosts = &HostLimiter{Now: clock.Now}
+
+	res := p.ProbeAndRecord(context.Background(), src)
+	assert.Equal(t, VerdictDead, res.Verdict)
+	assert.NotEqual(t, ReasonHTTPStatus, res.Reason)
+	until, cooled := p.Hosts.Cooled("limited.example")
+	require.True(t, cooled, "the rate-limited host is still left alone")
+	assert.Equal(t, clock.t.Add(30*time.Second), until)
+}

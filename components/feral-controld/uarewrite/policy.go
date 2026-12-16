@@ -112,6 +112,11 @@ var DefaultHosts = []string{
 // ipfs.io, dweb.link and w3s.link are retired or redirect to them. An
 // operator edit (gatewayUserAgent.gateways in controld.json) replaces this
 // list without a release.
+// MaxGateways is how many gateways a policy keeps: the player's
+// connectivity.set refuses a longer `sources.gateways` list outright
+// (feral-display protocol schema), which would cut routing off entirely.
+const MaxGateways = 16
+
 var DefaultGateways = []string{
 	"https://ipfs.feralfile.com",
 	"https://ipfs.filebase.io",
@@ -177,6 +182,9 @@ func New(hosts []string, userAgent string, gateways []string) (*Policy, error) {
 			return nil, fmt.Errorf("uarewrite: invalid gateway %q: %w", raw, err)
 		}
 		routes = appendGateway(routes, gateway)
+	}
+	if len(routes) > MaxGateways {
+		return nil, fmt.Errorf("uarewrite: %d gateways, at most %d", len(routes), MaxGateways)
 	}
 	return &Policy{hosts: set, userAgent: ua, gateways: routes}, nil
 }
@@ -255,9 +263,10 @@ func appendGateway(routes []*url.URL, gateway *url.URL) []*url.URL {
 // gateway, or one that names a listed (retired) host, must not switch the
 // CID rewrite off with only a log line to say why. Each unusable entry is
 // reported in the rejected list, spelled "gateways=<raw>", and the rest of
-// the list applies; when none survives, DefaultGateways applies, less any
-// that are listed hosts. If every default is a listed host too, there is no
-// gateway left to send CIDs to, so the URL rule is turned off for this
+// the list applies, up to MaxGateways (the rest are reported too); when
+// none survives, DefaultGateways applies, less any that are listed hosts.
+// If every default is a listed host too, there is no gateway left to send
+// CIDs to, so the URL rule is turned off for this
 // policy and that is reported the same way — the header rule keeps working
 // for every listed host, which is exactly what that config asked for before
 // the URL rule was born.
@@ -285,7 +294,11 @@ func NewFromOperatorHosts(hosts []string, userAgent string, gateways []string) (
 			rejected = append(rejected, "gateways="+raw)
 			continue
 		}
-		routes = appendGateway(routes, gateway)
+		if kept := appendGateway(routes, gateway); len(kept) > MaxGateways {
+			rejected = append(rejected, "gateways="+raw+" (over the limit of "+strconv.Itoa(MaxGateways)+")")
+		} else {
+			routes = kept
+		}
 	}
 	if len(routes) == 0 {
 		for _, raw := range DefaultGateways {

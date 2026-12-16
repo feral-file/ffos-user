@@ -1,6 +1,7 @@
 package uarewrite
 
 import (
+	"fmt"
 	"net/url"
 	"reflect"
 	"sort"
@@ -940,5 +941,31 @@ func TestNewFromOperatorHostsSalvagesBadGateways(t *testing.T) {
 	}
 	if want := []string{"gateways=https://gw.example:99999", "gateways=https://ipfs_filebase.io"}; !reflect.DeepEqual(rejected, want) {
 		t.Errorf("rejected = %v, want %v", rejected, want)
+	}
+}
+
+// The player refuses a connectivity.set whose gateway list is longer than
+// MaxGateways, and with it all routing: the operator path keeps the first
+// MaxGateways usable entries and reports the rest; New refuses the list.
+func TestGatewayListIsBoundedForThePlayer(t *testing.T) {
+	t.Parallel()
+
+	var many []string
+	for i := 0; i < MaxGateways+2; i++ {
+		many = append(many, fmt.Sprintf("https://gw%d.example", i))
+	}
+	if _, err := New(nil, "", many); err == nil {
+		t.Errorf("New accepted %d gateways, want at most %d", len(many), MaxGateways)
+	}
+	// A duplicate does not count toward the limit.
+	p, rejected, err := NewFromOperatorHosts(nil, "", append([]string{many[0]}, many...))
+	if err != nil {
+		t.Fatalf("NewFromOperatorHosts: %v", err)
+	}
+	if got := p.Gateways(); !reflect.DeepEqual(got, many[:MaxGateways]) {
+		t.Errorf("Gateways() = %v, want the first %d", got, MaxGateways)
+	}
+	if len(rejected) != 2 || !strings.Contains(rejected[0], many[MaxGateways]) || !strings.Contains(rejected[0], "limit") {
+		t.Errorf("rejected = %v, want the two entries over the limit", rejected)
 	}
 }
