@@ -61,8 +61,8 @@ verify-go-component-test:
 	@cd components/$(GO_COMPONENT) && go vet ./...
 	@cd components/$(GO_COMPONENT) && go test -v -race $$(go list ./... | grep -vE "/mocks|/wrapper")
 
-# verify-scripts pins the user-session shell contracts that ship only on the
-# full-image rail (native display and headless startup contracts),
+# verify-scripts pins the user-session shell contracts under users/**
+# (native display and headless startup contracts),
 # the agent release guards, and the post-release device report contract.
 .PHONY: verify-scripts
 verify-scripts:
