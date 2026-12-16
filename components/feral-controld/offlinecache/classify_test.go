@@ -348,7 +348,8 @@ func TestClassifier_Classify_OnchfsSourcesWithoutNetworkCall(t *testing.T) {
 func TestDeviceLocalClassesAreTheSchemeNames(t *testing.T) {
 	assert.Equal(t, offlinecache.MediaClass("onchfs"), offlinecache.ClassOnchfs)
 	assert.Equal(t, offlinecache.MediaClass("web3"), offlinecache.ClassWeb3)
-	for _, c := range []offlinecache.MediaClass{offlinecache.ClassInline, offlinecache.ClassOnchfs, offlinecache.ClassWeb3} {
+	assert.Equal(t, offlinecache.MediaClass("arweave"), offlinecache.ClassArweave)
+	for _, c := range []offlinecache.MediaClass{offlinecache.ClassInline, offlinecache.ClassOnchfs, offlinecache.ClassWeb3, offlinecache.ClassArweave} {
 		assert.True(t, offlinecache.IsDeviceHeldClass(c), c)
 	}
 	for _, c := range []offlinecache.MediaClass{offlinecache.ClassUnknown, offlinecache.ClassStreaming, offlinecache.MediaClass("https")} {

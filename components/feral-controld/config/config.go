@@ -425,6 +425,10 @@ type Config struct {
 	// per chain, the request timeout, a kill switch). Raw bytes decoded by
 	// Web3Tuning(), for the same reason as Onchfs above.
 	Web3 json.RawMessage `json:"web3,omitempty"`
+	// Arweave tunes how the device reads `ar://` works (the nodes asked and
+	// the request timeout). Decoded by ArweaveTuning(), by the same
+	// salvage-not-reject rule as Web3 above.
+	Arweave json.RawMessage `json:"arweave,omitempty"`
 
 	// Provisioning carries the escape-policy tuning block
 	// (docs/network-recovery-ux.md §4.1/§4.2) as RAW bytes, decoded
@@ -790,6 +794,45 @@ func (c *Config) Web3Tuning(logger *zap.Logger) Web3Config {
 		return Web3Config{Disabled: disabled}
 	}
 	return w
+}
+
+// ArweaveConfig tunes the device's own ar:// reader. Every field is optional;
+// the defaults (arweave.DefaultEndpoints, a 15 s request timeout) are what an
+// unconfigured device runs.
+type ArweaveConfig struct {
+	// Disabled turns the reader off: ar:// works are then left as
+	// unplayable `ar://` sources, as on every device before this reader.
+	Disabled bool `json:"disabled,omitempty"`
+	// Nodes replaces the default node list, in order of preference. Unlike
+	// web3's, these nodes are NOT trusted with the bytes: every header and
+	// chunk is verified against the transaction id (see the arweave
+	// package), so a node can only fail to answer, not mislead. Add a node
+	// only after a whole work has been read through it.
+	Nodes []string `json:"nodes,omitempty"`
+	// RequestTimeoutSeconds bounds one HTTP request; 0 is the default.
+	RequestTimeoutSeconds int `json:"requestTimeoutSeconds,omitempty"`
+}
+
+// ArweaveTuning decodes the arweave block, by the same rule as Web3Tuning:
+// absent or malformed is the built-in defaults, and an explicit
+// "disabled": true is honored even when a sibling field does not decode.
+func (c *Config) ArweaveTuning(logger *zap.Logger) ArweaveConfig {
+	if len(c.Arweave) == 0 {
+		return ArweaveConfig{}
+	}
+	var a ArweaveConfig
+	if err := json.Unmarshal(c.Arweave, &a); err != nil {
+		var sa struct {
+			Disabled bool `json:"disabled"`
+		}
+		disabled := json.Unmarshal(c.Arweave, &sa) == nil && sa.Disabled
+		if logger != nil {
+			logger.Error("arweave config block malformed; using built-in defaults",
+				zap.Bool("disabled", disabled), zap.Error(err), zap.String("raw", string(c.Arweave)))
+		}
+		return ArweaveConfig{Disabled: disabled}
+	}
+	return a
 }
 
 // ProvisioningTuning carries the on-device knobs for the provisioning escape

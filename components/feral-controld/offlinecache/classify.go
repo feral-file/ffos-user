@@ -90,6 +90,11 @@ const (
 	// here fell through to the source guard and the app's download command
 	// answered a classification failure (round 3 review, F-D; round 6, D4).
 	ClassWeb3 = MediaClass(contentpath.SchemeWeb3)
+
+	// ClassArweave is a device-local Arweave transaction, verified against
+	// its id. Derived from the scheme like the two above; the constant is
+	// only a name for tests and logs.
+	ClassArweave = MediaClass(contentpath.SchemeArweave)
 )
 
 // IsDeviceHeldClass reports whether a class is one the device produces itself

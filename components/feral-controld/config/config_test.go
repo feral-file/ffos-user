@@ -909,3 +909,37 @@ func TestWeb3TuningPermissiveDecode(t *testing.T) {
 		t.Error("a malformed block with a nil logger must still default to enabled")
 	}
 }
+
+// ArweaveTuning follows Web3Tuning's salvage-not-reject rule: a malformed
+// optional block never fails config.Load, and an explicit "disabled": true
+// survives a sibling field that does not decode.
+func TestArweaveTuningPermissiveDecode(t *testing.T) {
+	cases := map[string]struct {
+		raw          string
+		wantDisabled bool
+		wantNodes    int
+		wantTimeout  int
+	}{
+		"absent block is the built-in defaults":   {"", false, 0, 0},
+		"a full block decodes":                    {`{"nodes":["https://a.example","https://b.example"],"requestTimeoutSeconds":20}`, false, 2, 20},
+		"the kill switch decodes":                 {`{"disabled":true}`, true, 0, 0},
+		"a malformed block is the defaults":       {`{"nodes":`, false, 0, 0},
+		"a malformed block keeps an explicit off": {`{"disabled":true,"nodes":{}}`, true, 0, 0},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			c := &config.Config{}
+			if tc.raw != "" {
+				c.Arweave = json.RawMessage(tc.raw)
+			}
+			got := c.ArweaveTuning(zaptest.NewLogger(t))
+			if got.Disabled != tc.wantDisabled || len(got.Nodes) != tc.wantNodes || got.RequestTimeoutSeconds != tc.wantTimeout {
+				t.Errorf("got %+v, want disabled=%v nodes=%d timeout=%d", got, tc.wantDisabled, tc.wantNodes, tc.wantTimeout)
+			}
+		})
+	}
+	c := &config.Config{Arweave: json.RawMessage(`{"nodes":`)}
+	if got := c.ArweaveTuning(nil); got.Disabled {
+		t.Error("a malformed block with a nil logger must still default to enabled")
+	}
+}

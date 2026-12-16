@@ -20,9 +20,14 @@ func TestDeviceLocalSchemesMatchTheSourceSwitch(t *testing.T) {
 	if !ok {
 		t.Fatal("ParseOnchfs refused the fixture")
 	}
+	ar, ok := contentpath.ParseArweave("ar://wbxjJ0Efy1maLoecZbJrZ20cGcunBHsZcBUXDDtIL0Y")
+	if !ok {
+		t.Fatal("ParseArweave refused the fixture")
+	}
 	sources := map[contentpath.DeviceLocalScheme]string{
-		contentpath.SchemeWeb3:   web3.SourceURL(),
-		contentpath.SchemeOnchfs: onchfs.SourceURL(),
+		contentpath.SchemeArweave: ar.SourceURL(),
+		contentpath.SchemeWeb3:    web3.SourceURL(),
+		contentpath.SchemeOnchfs:  onchfs.SourceURL(),
 	}
 	for want, src := range sources {
 		got := contentpath.DeviceLocalSourceScheme(src)
