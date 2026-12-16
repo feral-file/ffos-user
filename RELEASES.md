@@ -59,7 +59,13 @@ operator dispatches `feral-file/ffos` workflow `build-image-to-cf.yml` on
   longer carry `mute`, and units no longer get 8D written to 2 (#591); the
   Feral File indexer client removed with the indexer's shutdown: a playlist
   carrying the legacy `dynamicQueries` array now fails with "indexer dynamic
-  queries are no longer supported" and no request is made (this PR).
+  queries are no longer supported" and no request is made (this PR); a
+  playlist can no longer make controld call loopback or the LAN: `playlistUrl`,
+  `dynamicQuery` and catalog fetches go through the source guard, so a
+  playlist hosted on a LAN address is now refused, and dynamicQuery responses
+  are capped at 16 MiB; the source guard and feral-display's egress proxy now
+  admit 198.18.0.0/15, the fake-IP pool of Clash/sing-box/Surge routers
+  (feral-file#3623).
 - **Update flags.** `update_min_version: true` matches the earlier Staging
   builds. The Production request keeps all three `false`.
 - **Before promoting to `release`.** Bench the Staging image:
@@ -75,6 +81,9 @@ operator dispatches `feral-file/ffos` workflow `build-image-to-cf.yml` on
     and "Update now" still updates;
   - a heavy WebGL work in a Toko for an hour, watching for the DIMM thermal
     hold ("Cooling down") cycling.
+  - a cast by `playlistUrl` and a dynamicQuery playlist still play, and the
+    default playlist loads after a reboot (feral-file#3623 moved those fetches
+    onto the source guard).
 
 ## 3.2.2 — full-image Staging build request
 

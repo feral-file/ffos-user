@@ -380,6 +380,18 @@ func newGuardedHTTPClient(resolver AddrResolver, timeout time.Duration) wrapper.
 	return newGuardedHTTPClientFor(sourceGuard{resolver: resolver}, timeout)
 }
 
+// NewGuardedHTTPClient exports the guarded client for the one caller
+// outside this package: dp1, which fetches a cast's playlistUrl and every
+// dynamicQuery page a playlist names (feral-file/feral-file#3623). Those
+// URLs are as untrusted as an item source — a caster or playlist author
+// chooses them, and a dynamicQuery server can 307 the playlist's own POST
+// body to http://127.0.0.1:1111/api/cast — so they get this same
+// socket-level policy rather than a second copy that could drift. Same
+// timeout contract as newGuardedHTTPClient.
+func NewGuardedHTTPClient(resolver AddrResolver, timeout time.Duration) wrapper.HTTPClient {
+	return newGuardedHTTPClient(resolver, timeout)
+}
+
 // newGuardedHTTPClientFor is newGuardedHTTPClient with the guard supplied
 // directly, so a test can hand in one carrying the isReserved override
 // its own httptest servers need.
@@ -577,6 +589,19 @@ func isReservedAddr(ip net.IP) bool {
 // (192.52.193.0/24) — are deliberately NOT listed: they are real public
 // destinations, and blocking them would be a functional regression with
 // no security gain.
+//
+// 198.18.0.0/15 (benchmarking, RFC 2544) is the one non-reachable row
+// deliberately admitted (feral-file/feral-file#3623). It is the default
+// fake-IP pool of Clash/OpenClash, sing-box and Surge, common on routers
+// in mainland China: there EVERY hostname resolves into it and the router
+// maps the address back to the name it handed out. Refusing it there
+// stops every playlist URL, dynamicQuery page and capture on the device,
+// the default playlist included. Admitting it does not reopen the device's
+// own loopback or a literal-address hop to the LAN: those addresses are
+// still judged here. The accepted residual: on a fake-IP network the
+// router, not this guard, resolves the real name, so a hostile name that
+// really resolves to a LAN address is dialed by the router on the
+// device's behalf. On any other network the range is unrouted.
 func isReservedIPv4(ip net.IP) bool {
 	v4 := ip.To4()
 	if v4 == nil {
@@ -611,8 +636,6 @@ func isReservedIPv4(ip net.IP) bool {
 		// relay answers the anycast, to a v6 destination this guard
 		// never got to inspect — a pivot, not an origin.
 		return true
-	case v4[0] == 198 && (v4[1] == 18 || v4[1] == 19):
-		return true // 198.18.0.0/15 benchmarking
 	case v4[0] == 198 && v4[1] == 51 && v4[2] == 100:
 		return true // 198.51.100.0/24 TEST-NET-2 (RFC 5737)
 	case v4[0] == 203 && v4[1] == 0 && v4[2] == 113:

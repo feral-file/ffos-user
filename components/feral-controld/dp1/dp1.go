@@ -760,9 +760,49 @@ type httpClientTransport struct {
 	wrapper.HTTPClient
 }
 
+// RoundTrip bounds every response body at MaxPlaylistBodyBytes. dp1-go reads
+// a dynamicQuery page with an unbounded io.ReadAll, and the server answering
+// it is whoever the playlist author named, so without this one endless
+// response exhausts controld's memory (feral-file/feral-file#3623). A page
+// is at most MAX_PLAYLIST_ITEMS_LIMIT items, so the whole-playlist cap is
+// far above any honest page. Past the cap the read fails, not truncates: a
+// cut JSON page must not decode into a shorter, wrong item list.
 func (t httpClientTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	return t.Do(req)
+	resp, err := t.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = &cappedBody{body: resp.Body, remaining: MaxPlaylistBodyBytes}
+	return resp, nil
 }
+
+// errResponseTooLarge is returned by cappedBody once a body passes its cap.
+var errResponseTooLarge = fmt.Errorf("dynamicQuery response exceeds %d bytes", MaxPlaylistBodyBytes)
+
+// cappedBody admits exactly remaining bytes and fails the read that would
+// exceed them. It reads one byte past the cap before failing, like
+// fetchPlaylist's LimitReader, so a body of exactly the cap is admitted.
+type cappedBody struct {
+	body      goio.ReadCloser
+	remaining int64
+}
+
+func (c *cappedBody) Read(p []byte) (int, error) {
+	if c.remaining < 0 {
+		return 0, errResponseTooLarge
+	}
+	if int64(len(p)) > c.remaining+1 {
+		p = p[:c.remaining+1]
+	}
+	n, err := c.body.Read(p)
+	c.remaining -= int64(n)
+	if c.remaining < 0 {
+		return n - 1, errResponseTooLarge
+	}
+	return n, err
+}
+
+func (c *cappedBody) Close() error { return c.body.Close() }
 
 // httpClientAsHTTPClient creates an http.Client compatible with dp1-go while preserving the timeout
 // configured by wrapper.NewHTTPClient. Without an explicit timeout, slow or stalled dynamicQuery
