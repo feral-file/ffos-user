@@ -4,6 +4,10 @@
 #include "ff/presentation_feedback.hpp"
 #include <mpv/client.h>
 #include <mpv/render_gl.h>
+#include <mpv/stream_cb.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <mutex>
 #include <SDL.h>
 #include <SDL_syswm.h>
 #include <EGL/egl.h>
@@ -34,6 +38,41 @@ void command(mpv_handle* player, const std::vector<std::string>& words) {
   std::vector<const char*> args; for (const auto& word:words)args.push_back(word.c_str()); args.push_back(nullptr);
   check(mpv_command_async(player,0,args.data()),"media command");
 }
+// A work controld is still reading, over the one descriptor the host bound to
+// it (ff/artwork_stream.hpp). Every read asks for an offset and a length; the
+// answer is a length and the bytes, none at the end of the file.
+struct StreamInput {
+  int fd=-1;int64_t size=0;
+  std::mutex mutex;  // one request is outstanding on the descriptor
+  struct Cursor {StreamInput* input;int64_t offset=0;};
+  static bool exact(int fd,void* data,size_t n){
+    auto* at=static_cast<char*>(data);
+    while(n){auto got=recv(fd,at,n,0);if(got<0&&errno==EINTR)continue;if(got<=0)return false;at+=got;n-=got;}
+    return true;
+  }
+  static int64_t read(void* cookie,char* buffer,uint64_t length){
+    auto* cursor=static_cast<Cursor*>(cookie);auto* input=cursor->input;
+    std::lock_guard lock(input->mutex);
+    const uint32_t want=std::min<uint64_t>(length,1<<20);
+    uint32_t request[3]={htonl(uint32_t(uint64_t(cursor->offset)>>32)),htonl(uint32_t(cursor->offset)),htonl(want)};
+    uint32_t got=0;
+    if(send(input->fd,request,sizeof(request),MSG_NOSIGNAL)!=sizeof(request)||!exact(input->fd,&got,sizeof(got)))return -1;
+    got=ntohl(got);
+    if(got>want||!exact(input->fd,buffer,got))return -1;
+    cursor->offset+=got;return got;
+  }
+  static int64_t seek(void* cookie,int64_t offset){
+    if(offset<0)return MPV_ERROR_GENERIC;
+    static_cast<Cursor*>(cookie)->offset=offset;return offset;
+  }
+  static int64_t length(void* cookie){return static_cast<Cursor*>(cookie)->input->size;}
+  static void end(void* cookie){delete static_cast<Cursor*>(cookie);}
+  static int open(void* user,char*,mpv_stream_cb_info* info){
+    info->cookie=new Cursor{static_cast<StreamInput*>(user)};
+    info->read_fn=read;info->seek_fn=seek;info->size_fn=length;info->close_fn=end;
+    return 0;
+  }
+};
 // No device product state is held here. One worker renders one occurrence.
 class Worker {
  public:
@@ -122,6 +161,12 @@ class Worker {
     auto source=ff::string_field(config,"source",16384);
     ff::require(cached_fd>=0||source.starts_with("https://")||source.starts_with("http://")||source.starts_with("data:"),"media_source","Expected HTTP(S), inline media, or a broker-opened cached file");
     if(cached_fd>=0){cached_fd_=dup(cached_fd);ff::require(cached_fd_>=0,"cache_file","Cannot retain cached media descriptor");source="fd://"+std::to_string(cached_fd_);}
+    if(const auto size=config.value("streamSize",int64_t(0));size>0){
+      ff::require(cached_fd_>=0,"media_protocol","A stream needs its descriptor");
+      stream_.fd=cached_fd_;stream_.size=size;
+      check(mpv_stream_cb_add_ro(player_,"ffstream",&stream_,StreamInput::open),"register artwork stream");
+      source="ffstream://work";
+    }
     command(player_,{"loadfile",source,"replace"});
     ff::send_media(channel,{{"event","initialized"},{"version",mpv_client_api_version()}});
   }
@@ -396,6 +441,7 @@ class Worker {
     ff::Json planes=ff::Json::array();for(int i=0;i<count;++i)planes.push_back({{"stride",stride[i]},{"offset",offset[i]}});
     ff::send_media(channel,{{"event","frame"},{"sequence",sequence},{"displayRevision",display_revision_},{"width",width_},{"height",height_},{"format",format},{"modifier",modifier},{"planes",planes}},exported.descriptors);
   }
+  StreamInput stream_;
   std::unique_ptr<ff::PresentationFeedback> feedback_;
   SDL_Window* window_=nullptr;SDL_GLContext context_=nullptr;
   mpv_handle* player_=nullptr;mpv_render_context* render_=nullptr;

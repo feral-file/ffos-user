@@ -30,7 +30,7 @@ type fakeOnchfs struct {
 	pending func() error
 }
 
-func (f *fakeOnchfs) Pending(string) (func() error, bool) { return f.pending, f.pending != nil }
+func (f *fakeOnchfs) Pending(string, bool) (func() error, bool) { return f.pending, f.pending != nil }
 
 func (f *fakeOnchfs) Ensure(_ context.Context, items []dp1playlist.PlaylistItem, wait time.Duration) int {
 	*f.order = append(*f.order, "onchfs")

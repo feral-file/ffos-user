@@ -5,6 +5,7 @@
 
 #include "ff/cache_client.hpp"
 #include "ff/artwork_cache.hpp"
+#include "ff/artwork_stream.hpp"
 #include "ff/media_kind.hpp"
 #include "ff/presentation.hpp"
 
@@ -17,7 +18,8 @@ class MediaClient {
   MediaClient(Playback& playback, Presentation& presentation, Occurrence occurrence,
               const std::string& worker, const std::string& bundle_root = "",
               const std::string& cache_mode = "", ArtworkCache* artwork_cache = nullptr,
-              std::shared_ptr<const CaptureSnapshot> capture = {});
+              std::shared_ptr<const CaptureSnapshot> capture = {},
+              std::optional<ArtworkStream> stream = std::nullopt);
   ~MediaClient();
   void poll(bool hold = false, const Json* stage = nullptr,bool allow_direct = false);
   void seek(double seconds);
@@ -51,6 +53,8 @@ class MediaClient {
   std::string worker_, source_override_, user_agent_;
   bool mixed_cache_ = false;
   std::string bundle_root_;
+  // Set when the descriptor the worker gets is a stream, not a file.
+  int64_t stream_size_ = 0;
   bool fallback_live();
   std::shared_ptr<CacheInbox> cache_;
 };

@@ -194,7 +194,7 @@ func TestOnchfsMaterializerFinishesSlowWorkInTheBackground(t *testing.T) {
 
 	assert.Zero(t, m.Ensure(context.Background(), items, 20*time.Millisecond))
 	assert.Zero(t, m.Ensure(context.Background(), items, 20*time.Millisecond))
-	wait, pending := m.Pending(items[0].Source)
+	wait, pending := m.Pending(items[0].Source, false)
 	require.True(t, pending)
 	close(gate)
 	require.NoError(t, wait())

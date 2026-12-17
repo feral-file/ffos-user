@@ -181,7 +181,7 @@ func (h *handler) setPolicyRefresher(refresher PolicyRefresher) { h.policyRefres
 // waiting at most wait for the first one.
 type DeviceLocalMaterializer interface {
 	Ensure(ctx context.Context, items []dp1playlist.PlaylistItem, wait time.Duration) int
-	Pending(source string) (wait func() error, pending bool)
+	Pending(source string, streaming bool) (wait func() error, pending bool)
 }
 
 // deviceLocalOpenWait bounds how long a display request waits for its first

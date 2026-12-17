@@ -233,6 +233,10 @@ type deviceLocalJob struct {
 	// foreground marks the work a display request is waiting to show; admission puts
 	// it ahead of background work (deviceLocalAdmission).
 	foreground atomic.Bool
+	// stream is the work readable while it is read, once it can start playing;
+	// guarded by DeviceLocalMaterializer.mu. ready is closed when it is set.
+	stream *ipfs.Stream
+	ready  chan struct{}
 	// barrier is the clear epoch when the job was created (fence only).
 	barrier uint64
 }
@@ -365,6 +369,7 @@ func (m *DeviceLocalMaterializer) Ensure(ctx context.Context, items []dp1playlis
 		if first.err == nil {
 			ready++
 		}
+	case <-first.ready:
 	case <-timer.C:
 	case <-ctx.Done():
 	}
@@ -372,15 +377,41 @@ func (m *DeviceLocalMaterializer) Ensure(ctx context.Context, items []dp1playlis
 }
 
 // Pending returns a wait for the read of source that is still running, and
-// whether there is one. wait blocks until the read ends and returns its error.
-func (m *DeviceLocalMaterializer) Pending(source string) (wait func() error, pending bool) {
+// whether there is one. wait blocks until the read ends and returns its error;
+// with streaming it also returns, with no error, as soon as the work can be
+// played while the read goes on (Stream).
+func (m *DeviceLocalMaterializer) Pending(source string, streaming bool) (wait func() error, pending bool) {
 	m.mu.Lock()
 	job, ok := m.inflight[SourceKey(source)]
 	m.mu.Unlock()
 	if !ok {
 		return nil, false
 	}
-	return func() error { <-job.done; return job.err }, true
+	return func() error {
+		var ready chan struct{}
+		if streaming {
+			ready = job.ready
+		}
+		select {
+		case <-job.done:
+			return job.err
+		case <-ready:
+			return nil
+		}
+	}, true
+}
+
+// Stream returns the playable prefix of a read still running, retained for the
+// caller to Release.
+func (m *DeviceLocalMaterializer) Stream(source string) (*ipfs.Stream, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	job, ok := m.inflight[SourceKey(source)]
+	if !ok || job.stream == nil {
+		return nil, false
+	}
+	job.stream.Retain()
+	return job.stream, true
 }
 
 // fresh reports whether source's record exists and stays replayable for at
@@ -430,7 +461,7 @@ func (m *DeviceLocalMaterializer) start(item dp1playlist.PlaylistItem, foregroun
 		}
 		return job
 	}
-	job := &deviceLocalJob{done: make(chan struct{})}
+	job := &deviceLocalJob{done: make(chan struct{}), ready: make(chan struct{})}
 	job.foreground.Store(foreground)
 	if m.fence != nil {
 		job.barrier = m.fence.ClearBarrier()
@@ -442,6 +473,9 @@ func (m *DeviceLocalMaterializer) start(item dp1playlist.PlaylistItem, foregroun
 		defer func() {
 			m.mu.Lock()
 			delete(m.inflight, key)
+			if job.stream != nil {
+				job.stream.Release()
+			}
 			m.mu.Unlock()
 			close(job.done)
 		}()
@@ -453,7 +487,13 @@ func (m *DeviceLocalMaterializer) start(item dp1playlist.PlaylistItem, foregroun
 		ctx, cancel := context.WithTimeout(m.base, deviceLocalJobTimeout)
 		defer cancel()
 		started := m.now()
-		job.err = m.materialize(ctx, item, job.barrier)
+		job.err = m.materialize(ctx, item, job.barrier, func(s *ipfs.Stream) {
+			s.Retain()
+			m.mu.Lock()
+			job.stream = s
+			m.mu.Unlock()
+			close(job.ready)
+		})
 		label := truncateSourceForLog(item.Source)
 		if job.err != nil {
 			m.logger.Warn("device-local: work not materialized", zap.String("source", label), zap.Error(job.err))
@@ -468,10 +508,10 @@ func (m *DeviceLocalMaterializer) start(item dp1playlist.PlaylistItem, foregroun
 }
 
 // materialize resolves item and writes it as a record.
-func (m *DeviceLocalMaterializer) materialize(ctx context.Context, item dp1playlist.PlaylistItem, barrier uint64) error {
+func (m *DeviceLocalMaterializer) materialize(ctx context.Context, item dp1playlist.PlaylistItem, barrier uint64, onStream func(*ipfs.Stream)) error {
 	now := m.now()
 	release := func() {}
-	resources, blobs, err := m.resources(ctx, item.Source, now.Add(deviceLocalFreshFor), &release)
+	resources, blobs, err := m.resources(ctx, item.Source, now.Add(deviceLocalFreshFor), &release, onStream)
 	defer func() { release() }()
 	if err != nil {
 		return err
@@ -530,7 +570,7 @@ func (m *DeviceLocalMaterializer) materialize(ctx context.Context, item dp1playl
 // else about a job is scheme-independent (see the file comment).
 // release frees whatever the returned blobs are read from, and must be set
 // aside until they have been written.
-func (m *DeviceLocalMaterializer) resources(ctx context.Context, source string, freshUntil time.Time, release *func()) ([]Resource, blobSet, error) {
+func (m *DeviceLocalMaterializer) resources(ctx context.Context, source string, freshUntil time.Time, release *func(), onStream func(*ipfs.Stream)) ([]Resource, blobSet, error) {
 	switch contentpath.DeviceLocalSourceScheme(source) {
 	case contentpath.SchemeOnchfs:
 		o, ok := contentpath.ParseOnchfsSourceURL(source)
@@ -589,7 +629,7 @@ func (m *DeviceLocalMaterializer) resources(ctx context.Context, source string, 
 		if m.ipfs == nil {
 			return nil, nil, fmt.Errorf("%w: ipfs", errNoResolver)
 		}
-		tree, err := m.ipfs.Resolve(ctx, ipfs.Request{CID: ref.CID(), CIDString: ref.Label, Path: ref.Path})
+		tree, err := m.ipfs.Resolve(ctx, ipfs.Request{CID: ref.CID(), CIDString: ref.Label, Path: ref.Path, OnStream: onStream})
 		if err != nil {
 			return nil, nil, err
 		}

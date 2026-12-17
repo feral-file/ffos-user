@@ -35,7 +35,8 @@ void reap_media_workers() {
 MediaClient::MediaClient(Playback& playback, Presentation& presentation, Occurrence occurrence,
                          const std::string& worker, const std::string& bundle_root,
                          const std::string& cache_mode, ArtworkCache* artwork_cache,
-                         std::shared_ptr<const CaptureSnapshot> capture)
+                         std::shared_ptr<const CaptureSnapshot> capture,
+                         std::optional<ArtworkStream> stream)
     : id(occurrence.id),
       artwork_cache_(artwork_cache),
       playback_(playback),
@@ -49,7 +50,17 @@ MediaClient::MediaClient(Playback& playback, Presentation& presentation, Occurre
   if (engine.is_object()) user_agent_ = engine.value("userAgent", "");
   const auto source = occurrence_.item.at("source").get<std::string>();
   const auto name = local_artwork_name(source);
-  if (!name.empty() || source.starts_with("data:")) {
+  if (stream) {
+    stream_size_ = stream->size;
+    occurrence_.item["mimeType"] = stream->content_type;
+    try {
+      start(stream->fd);
+    } catch (...) {
+      close(stream->fd);
+      throw;
+    }
+    close(stream->fd);
+  } else if (!name.empty() || source.starts_with("data:")) {
     int fd;
     if (name.empty()) {
       fd = inline_media_fd(source);
@@ -152,7 +163,8 @@ void MediaClient::start(int cached_fd) {
          {"displayRevision", occurrence_.display_revision},
          {"paused", playback_.media_paused(id)},
          {"volume", playback_.state()["settings"].value("volume", 1.0)},
-         {"muted", playback_.state()["settings"].value("muted", false)}},
+         {"muted", playback_.state()["settings"].value("muted", false)},
+         {"streamSize", stream_size_}},
         cached_fd >= 0 ? std::vector<int>{cached_fd} : std::vector<int>{});
   } catch (...) {
     stop_worker();

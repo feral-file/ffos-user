@@ -1,4 +1,5 @@
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <csignal>
@@ -295,7 +296,22 @@ extern "C" int ff_host(int argc, char** argv) {
           const bool live_capture = playback.offline_capture_active();
           auto cache_mode = live_capture ? std::optional<std::string>("") : resolve_source(*desired);
           const auto render_item = (!live_capture && resolution.capture) ? resolution.capture->render_item(desired->item) : desired->item;
-          if (cache_mode && *cache_mode != "liveDocument" && !live_capture && ff::native_media(render_item))
+          // A video or GIF controld is still reading has no record yet: play it
+          // from controld's stream instead of navigating to its virtual host.
+          std::optional<ff::ArtworkStream> stream;
+          if (cache_mode && cache_mode->empty() && !live_capture &&
+              ff::streamable_source(desired->item.at("source"))) {
+            stream = ff::open_artwork_stream(bundle_root + "/.stream.sock", desired->item.at("source"));
+            if (stream && !ff::native_media({{"source", desired->item.at("source")}, {"mimeType", stream->content_type}})) {
+              close(stream->fd);
+              stream.reset();
+            }
+          }
+          if (stream)
+            media.emplace(desired->id,
+                          std::make_unique<ff::MediaClient>(playback, presentation, *desired,
+                                                            worker, bundle_root, "", &artwork_cache, nullptr, stream));
+          else if (cache_mode && *cache_mode != "liveDocument" && !live_capture && ff::native_media(render_item))
             media.emplace(desired->id,
                           std::make_unique<ff::MediaClient>(playback, presentation, *desired,
                                                             worker, bundle_root, *cache_mode, &artwork_cache, resolution.capture));

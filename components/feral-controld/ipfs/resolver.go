@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -49,6 +50,10 @@ type Request struct {
 	// Path is the decoded path under the CID, no leading slash; a trailing
 	// slash says it names a directory.
 	Path string
+	// OnStream, when set, is called at most once during Resolve if the work
+	// is a single file that can start playing from what has arrived. A callee
+	// that keeps the stream retains it.
+	OnStream func(*Stream)
 }
 
 // Resolver reads ipfs works from trustless gateways, in order of preference.
@@ -132,10 +137,19 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Tree, error) {
 		}
 	}
 	var errs []error
+	var stream *Stream
+	outcome := ErrIncomplete
+	defer func() {
+		if stream != nil {
+			stream.finish(outcome)
+			stream.Release()
+		}
+	}()
 	tooLarge, notFound := 0, 0
 	for _, endpoint := range r.endpoints {
-		tree, err := r.readFrom(ctx, endpoint, req.CIDString, root, dir)
+		tree, err := r.readFrom(ctx, endpoint, req, root, dir, &stream)
 		if err == nil {
+			outcome = nil
 			return tree, nil
 		}
 		if ctx.Err() != nil {
@@ -166,7 +180,7 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Tree, error) {
 // errGatewayMissing is one gateway saying it does not have the content.
 var errGatewayMissing = fmt.Errorf("%w: the gateway answers 404", ErrNotFound)
 
-func (r *Resolver) readFrom(ctx context.Context, endpoint, cidString string, root cid, dir string) (*Tree, error) {
+func (r *Resolver) readFrom(ctx context.Context, endpoint string, req Request, root cid, dir string, stream **Stream) (*Tree, error) {
 	if err := os.MkdirAll(r.spill, 0o700); err != nil {
 		return nil, fmt.Errorf("ipfs: %w", err)
 	}
@@ -178,7 +192,18 @@ func (r *Resolver) readFrom(ctx context.Context, endpoint, cidString string, roo
 	bs, err := newBlocks(work)
 	if err == nil {
 		defer bs.close()
-		if err = r.fetch(ctx, bs, endpoint, cidString, dir); err == nil {
+		var streaming sync.WaitGroup
+		if req.OnStream != nil && !strings.HasSuffix(req.Path, "/") {
+			streaming.Add(1)
+			go func() {
+				defer streaming.Done()
+				r.streamFile(bs, root, req.Path, stream, req.OnStream)
+			}()
+		}
+		err = r.fetch(ctx, bs, endpoint, req.CIDString, dir)
+		bs.finish()
+		streaming.Wait()
+		if err == nil {
 			err = buildTree(&walker{blocks: bs, limits: r.limits}, tree, root, dir)
 		}
 	}

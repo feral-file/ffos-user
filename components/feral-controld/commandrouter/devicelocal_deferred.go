@@ -21,9 +21,8 @@ import (
 // every first display of one failed. The player has no "not ready yet" answer
 // for a source, so readiness is decided before it is told about the work.
 //
-// Present-when-ready rather than streaming while verifying: the player reads
-// complete blobs only, and its artwork sandbox cannot reach a server on this
-// device, so streaming is a feral-display change and not done here.
+// A player with artworkStream.v1 is sent an ipfs video or GIF once its start
+// is on disk, and reads the rest as it arrives (offlinecache.ServeStreams).
 //
 // What must stay true: a held request never replaces something newer. It is
 // dropped by a newer display or disconnect request (displaySeq) and by the
@@ -53,12 +52,14 @@ func (h *handler) deferDisplay(ctx context.Context, original commands.Command, o
 	if h.nativeControls == nil || h.onchfs == nil {
 		return false
 	}
-	wait, pending := h.onchfs.Pending(opening.Source)
-	if !pending {
-		return false
-	}
 	before, err := h.nativeControls.Snapshot(ctx)
 	if err != nil {
+		return false
+	}
+	// A player that can read a work while it is read is sent it as soon as
+	// it can start; any other one only when the whole work is on disk.
+	wait, pending := h.onchfs.Pending(opening.Source, before.ArtworkStreamV1)
+	if !pending {
 		return false
 	}
 	seq := h.displaySeq.Load()

@@ -275,6 +275,7 @@ func (c *Client) exchangeAll(ctx context.Context, method string, all []any, resu
 	}
 	if snapshot, ok := result.(*Snapshot); ok {
 		snapshot.PlaybackPlanV1 = slices.Contains(c.capabilities, "playback.plan.v1")
+		snapshot.ArtworkStreamV1 = slices.Contains(c.capabilities, "artworkStream.v1")
 	}
 	return nil
 }

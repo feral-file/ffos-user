@@ -85,5 +85,7 @@ when they are absent).
 
 The player cannot show a device-local source (`.ipfs.invalid`, `.arweave.invalid`, …) before its record is complete. A `displayPlaylist` whose opening work is still being read after 5 s answers `{ok: true, deferred: true}`, and controld sends the request to the player when the read ends. Until then the previous work stays on screen with nothing drawn over it; one cast is enough. A failed read shows the player's "could not be displayed" notice. A newer cast, `disconnect` or a stopped player drops the held request. Works later in a playlist, and `displayAt` playlists, are still read in the background with no such hold.
 
-This is not playing while downloading. The player reads complete blobs only, and its artwork sandbox cannot reach a server on the device, so streaming needs a `feral-display` change.
+A video or GIF larger than 8 MiB plays while it is read, when the player announces `artworkStream.v1`: the held cast is sent as soon as the start of the file is on disk. Only MP4/QuickTime with the `moov` index before the media, WebM, Matroska and GIF qualify; anything else (web works, 3D models, still images, `ar://`) waits for the whole work as above.
+
+The player host connects to `<offline cache root>/.stream.sock`, names one source and hands the connected descriptor to the media worker, which has no network. The only requests on it are "offset, length" about that file, and only bytes from blocks that hash to the CID are sent (`offlinecache/streamserver.go`). The artwork sandbox's network rules are unchanged. A read that fails after playback started fails the work on screen.
 

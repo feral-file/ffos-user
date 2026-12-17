@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -74,9 +75,13 @@ func (c cid) supported() error {
 // sha2-256 the reader computed itself; that key is the whole verification.
 // Only the index is in memory, so a work's size is bounded by disk.
 type blocks struct {
-	f     *os.File
-	off   int64
-	index map[string]span
+	f *os.File
+	// mu lets a streaming walk read blocks while the download adds them.
+	mu       sync.Mutex
+	cond     *sync.Cond
+	off      int64
+	index    map[string]span
+	finished bool
 }
 
 type span struct {
@@ -89,7 +94,9 @@ func newBlocks(dir string) (*blocks, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ipfs: %w", err)
 	}
-	return &blocks{f: f, index: map[string]span{}}, nil
+	bs := &blocks{f: f, index: map[string]span{}}
+	bs.cond = sync.NewCond(&bs.mu)
+	return bs, nil
 }
 
 func (bs *blocks) close() {
@@ -100,6 +107,8 @@ func (bs *blocks) close() {
 func (bs *blocks) add(data []byte) error {
 	sum := sha256.Sum256(data)
 	key := string(sum[:])
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
 	if _, have := bs.index[key]; have {
 		return nil
 	}
@@ -108,7 +117,31 @@ func (bs *blocks) add(data []byte) error {
 	}
 	bs.index[key] = span{bs.off, len(data)}
 	bs.off += int64(len(data))
+	bs.cond.Broadcast()
 	return nil
+}
+
+// finish says no more blocks are coming.
+func (bs *blocks) finish() {
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	bs.finished = true
+	bs.cond.Broadcast()
+}
+
+// await blocks until c is here or no more blocks are coming.
+func (bs *blocks) await(c cid) {
+	if c.hash != hashSHA256 {
+		return
+	}
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	for {
+		if _, have := bs.index[c.digest]; have || bs.finished {
+			return
+		}
+		bs.cond.Wait()
+	}
 }
 
 func (bs *blocks) get(c cid) ([]byte, error) {
@@ -118,7 +151,9 @@ func (bs *blocks) get(c cid) ([]byte, error) {
 	if c.hash == hashIdentity {
 		return []byte(c.digest), nil
 	}
+	bs.mu.Lock()
 	at, ok := bs.index[c.digest]
+	bs.mu.Unlock()
 	if !ok {
 		return nil, ErrIncomplete
 	}
@@ -275,12 +310,17 @@ type walker struct {
 	limits Limits
 	bytes  int64
 	nodes  int
+	// wait makes visit wait for a block still to be downloaded.
+	wait bool
 }
 
 func (w *walker) visit(c cid, depth int) (*node, error) {
 	w.nodes++
 	if depth > maxDepth || w.nodes > maxNodes {
 		return nil, fmt.Errorf("%w: the tree is too deep or has too many blocks", ErrTooLarge)
+	}
+	if w.wait {
+		w.blocks.await(c)
 	}
 	return w.blocks.node(c)
 }

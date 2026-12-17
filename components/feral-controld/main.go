@@ -1218,6 +1218,12 @@ func initializeApp(
 			cfg.IPFS = ipfsResolver
 		}
 		deviceLocalMaterializer = offlinecache.NewDeviceLocalMaterializer(cfg)
+		if ipfsResolver != nil {
+			// Without the socket a work plays once it has been read whole.
+			if err := offlinecache.ServeStreams(context, offlinecache.OptionsFromConfig(offlineCacheConfig, "").RootDir, deviceLocalMaterializer, logger); err != nil {
+				logger.Warn("artwork streaming is off", zap.Error(err))
+			}
+		}
 		logger.Info("device-local materializer ready",
 			zap.Bool("onchfs", onchfsResolver != nil), zap.Bool("web3", web3Resolver != nil), zap.Bool("arweave", arweaveResolver != nil), zap.Bool("ipfs", ipfsResolver != nil),
 			zap.Bool("offline_cache_feature", offlineCache != nil))
