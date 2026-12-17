@@ -395,13 +395,6 @@ func (h *handler) setSignatureVerification(opts SignatureVerificationOptions) {
 	h.activeVerdict = opts.Active
 }
 
-func (h *handler) currentGeneration() uint64 {
-	if h.sessionGeneration == nil {
-		return 0
-	}
-	return h.sessionGeneration()
-}
-
 func New(
 	executor devicectl.Executor,
 	player playercontrol.Sender,

@@ -212,15 +212,6 @@ var replayableResponseHeaders = map[string]bool{
 	"Timing-Allow-Origin":              true,
 }
 
-// isReplayableHeaderName reports whether name (in any casing) is one of
-// replayableResponseHeaders. Exposed as its own helper so staticserver.go
-// can re-validate headers decoded off a redirect URL's query string as a
-// second, defense-in-depth check against the same allowlist capture.go's
-// filterReplayableHeaders already applied when the Resource was saved.
-func isReplayableHeaderName(name string) bool {
-	return replayableResponseHeaders[go_http.CanonicalHeaderKey(name)]
-}
-
 // filterReplayableHeaders returns the subset of raw (keyed however CDP's
 // Network.responseReceived/redirectResponse delivered them, i.e. whatever
 // case the origin server sent) that replayableResponseHeaders allows,
