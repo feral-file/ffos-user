@@ -33,11 +33,13 @@ func (s streamSources) Stream(source string) (*ipfs.Stream, bool) {
 	return stream, ok
 }
 
-// gifStream is a finished stream of one raw-block GIF of size bytes.
-func gifStream(t *testing.T, size int) (*ipfs.Stream, []byte) {
+const webmMagic = "\x1a\x45\xdf\xa3"
+
+// webmStream is a finished stream of one raw-block WebM of size bytes.
+func webmStream(t *testing.T, size int) (*ipfs.Stream, []byte) {
 	t.Helper()
 	data := make([]byte, size)
-	copy(data, "GIF89a")
+	copy(data, webmMagic)
 	for i := 6; i < size; i++ {
 		data[i] = byte(i % 251)
 	}
@@ -80,7 +82,7 @@ func gifStream(t *testing.T, size int) (*ipfs.Stream, []byte) {
 }
 
 func TestStreamSocket(t *testing.T) {
-	stream, data := gifStream(t, 9<<20)
+	stream, data := webmStream(t, 9<<20)
 	// A short directory: a unix socket path has a small limit.
 	root, err := os.MkdirTemp("", "ffs")
 	require.NoError(t, err)
@@ -118,10 +120,10 @@ func TestStreamSocket(t *testing.T) {
 	}
 
 	c, r, line := dial("ff-stream 1 ipfs-source\n")
-	assert.Equal(t, "ok "+strconv.Itoa(len(data))+" image/gif\n", line)
-	got, err := read(c, r, 0, 6)
+	assert.Equal(t, "ok "+strconv.Itoa(len(data))+" video/webm\n", line)
+	got, err := read(c, r, 0, 4)
 	require.NoError(t, err)
-	assert.Equal(t, "GIF89a", string(got))
+	assert.Equal(t, webmMagic, string(got))
 	got, err = read(c, r, uint64(len(data)-3), 100) // #nosec G115 -- test lengths
 	require.NoError(t, err)
 	assert.Equal(t, data[len(data)-3:], got)

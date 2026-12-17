@@ -163,8 +163,10 @@ func (w *streamWriter) Write(p []byte) (int, error) {
 }
 
 // startable reports, once, that the prefix on disk is enough to start playing.
-// Video whose index is ahead of the media, and animated GIF, start from a
-// prefix; anything else needs its whole file. Caller holds s.mu.
+// Video whose index is ahead of the media starts from a prefix; anything else
+// needs its whole file. GIF is left out on purpose: the player draws nothing
+// until it has all of one, and shows a loading cover meanwhile. Caller holds
+// s.mu.
 func (s *Stream) startable() bool {
 	if s.told || s.never || s.notify == nil || s.have < min(streamPrefix, s.size) || s.have == s.size {
 		return false
@@ -180,7 +182,7 @@ func (s *Stream) startable() bool {
 		}
 	}
 	switch {
-	case s.ctype == "image/gif", s.ctype == "video/webm", strings.HasPrefix(s.ctype, "video/x-matroska"):
+	case s.ctype == "video/webm", strings.HasPrefix(s.ctype, "video/x-matroska"):
 		return true
 	case s.ctype == "video/mp4", s.ctype == "video/quicktime":
 		return s.indexAhead()
