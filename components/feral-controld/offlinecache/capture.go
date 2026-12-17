@@ -1689,11 +1689,6 @@ func (g *captureGuard) arm(ctx context.Context, session CDPSession) {
 	})
 }
 
-// decidePausedRequest allows or blocks one paused request.
-func (c *capturer) decidePausedRequest(ctx context.Context, session CDPSession, requestID, rawURL string) {
-	(&captureGuard{c: c}).decide(ctx, session, requestID, rawURL, "", nil)
-}
-
 // decide judges one paused request: the guard's rewrite (if any) first, so
 // the URL checked is the one that will be dialed, then the reserved-address
 // policy, then continue (with the rewritten URL/headers) or fail.

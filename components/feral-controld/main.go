@@ -705,12 +705,6 @@ func sleepInvalidateReconciler(executor devicectl.Executor, logger *zap.Logger) 
 	}
 }
 
-func playlistRecomputeReconciler(scheduler playlistschedule.Scheduler) func(context.Context) {
-	return func(ctx context.Context) {
-		scheduler.RecomputeNow(ctx)
-	}
-}
-
 func statusForceRefreshReconciler(poller status.Poller) func(context.Context) {
 	return func(context.Context) {
 		poller.ForceRefresh()

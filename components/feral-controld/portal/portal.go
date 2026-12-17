@@ -541,7 +541,9 @@ func (s *Server) handleFonts(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "font/woff2")
 	w.Header().Set("Cache-Control", "max-age=3600")
-	_, _ = w.Write(data)
+	// The bytes are a font embedded in this binary, chosen by a name checked
+	// above and served as font/woff2; nothing from the request is echoed.
+	_, _ = w.Write(data) //nolint:gosec // G705: embedded asset, not request data
 }
 
 // renderIndex writes the picker page. It is path-independent so the /connect

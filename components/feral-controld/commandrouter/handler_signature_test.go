@@ -639,20 +639,6 @@ func TestCommandHandler_Process_DisplayPlaylist_PublishesInsidePushLock(t *testi
 	assert.Equal(t, sigverify.StatusUnsigned, st)
 }
 
-func unsignedInlineRaw() []byte {
-	return []byte(`{"dpVersion":"1.1.0","id":"app-1","title":"t","items":[{"id":"i","source":"https://example.com/a","duration":10,"license":"open"}]}`)
-}
-
-func tamperedSignedRaw(t *testing.T) []byte {
-	t.Helper()
-	var doc map[string]any
-	require.NoError(t, json.Unmarshal(signedFixture(t), &doc))
-	doc["title"] = "tampered"
-	raw, err := json.Marshal(doc)
-	require.NoError(t, err)
-	return raw
-}
-
 func TestNativeCommandBindsVerdictToOriginalDocument(t *testing.T) {
 	for _, tc := range []struct{ status, doc string }{
 		{"valid", strings.TrimSpace(string(signedFixture(t)))},

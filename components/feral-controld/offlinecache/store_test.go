@@ -58,31 +58,6 @@ func sourceFor(name string) string {
 	return "https://example.com/" + name + "/index.html"
 }
 
-// seedItem writes a minimal ready ItemRecord (one HTML resource) directly to
-// store, for tests elsewhere in this package (replay_test.go,
-// kioskreplay_test.go) that need a pre-cached item without going through the
-// full capture pipeline. name is a short test-local handle; the record's
-// real identity is sourceFor(name) — the DP-1 id is set to name only to
-// mirror production records, which carry the id informationally.
-func seedItem(t *testing.T, store offlinecache.Store, name, blobContent string) offlinecache.Resource {
-	t.Helper()
-	hash := writeBlobString(t, store, blobContent)
-
-	res := offlinecache.Resource{
-		URL:         sourceFor(name),
-		Status:      200,
-		SHA256:      hash,
-		ContentType: "text/html",
-	}
-	require.NoError(t, store.SaveItem(&offlinecache.ItemRecord{
-		Item:      dp1playlist.PlaylistItem{ID: name, Source: res.URL},
-		Entry:     res.URL,
-		Resources: []offlinecache.Resource{res},
-		Coverage:  offlinecache.Coverage{Complete: true},
-	}))
-	return res
-}
-
 func TestStore_WriteBlob_DedupAndVerify(t *testing.T) {
 	store, root := newTestStore(t)
 
