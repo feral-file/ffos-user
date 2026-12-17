@@ -447,7 +447,7 @@ void Playback::finish_offline_capture(bool restore_selection) {
   }
 }
 void Playback::select(bool recovering,bool skipping_failure) {
-  if(!recovering && !skipping_failure){exhausted_items_.clear();unarrived_items_.clear();}
+  if(!recovering && !skipping_failure){exhausted_items_.clear();unarrived_works_.clear();}
   if(!recovering){clear_recovery();presentation_failure_=nullptr;}
   if (!recovering || !selected_ || selected_->cast_id != cast_id_ || selected_->index != state_["index"])
     offline_slot_started_at_.reset();
@@ -523,7 +523,7 @@ bool Playback::adopt_presented() {
   if (!same_publisher_item(item, selected_->item)) return false;
   if (!allowed(item, state_) || held_slot_blocked(playlist, index, state_)) return false;
   // eos_pending_ is kept: a kept renderer that already ended must still advance.
-  exhausted_items_.clear(); unarrived_items_.clear(); clear_recovery(); presentation_failure_ = nullptr;
+  exhausted_items_.clear(); unarrived_works_.clear(); clear_recovery(); presentation_failure_ = nullptr;
   auto& kept = *selected_;
   kept.item = item; kept.generation = generation_; kept.cast_id = cast_id_;
   kept.defaults = playlist.value("defaults", Json::object());
@@ -1588,26 +1588,25 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
       // order comes round to this one again. Only when nothing else can play
       // for five minutes is the viewer told.
       if (now_ - *local_wait_started_ >= 300000) {
-        unarrived_items_.insert(selected_->index);
+        unarrived_works_.insert(loaded_item(selected_->item).at("source").get<std::string>());
         failed(selected_->id, "This work has not arrived from the IPFS network yet");
       } else if (now_ - *local_wait_started_ >= 15000 && now_ >= local_scan_at_ && overlay().is_null()) {
         local_scan_at_ = now_ + 5000;
         select_ready();
       }
-    } else if (selected_ && selected_->stage == "failed" && recovery_at_ == 0 && !unarrived_items_.empty() &&
+    } else if (selected_ && selected_->stage == "failed" && recovery_at_ == 0 && !unarrived_works_.empty() &&
                local_ready_ && now_ >= local_scan_at_ && state_["paused"] == false) {
       // Every work had its turn and the viewer was told. Any of them may
       // arrive now, not only the one the list stopped on.
       local_scan_at_ = now_ + 5000;
       const auto& items = doc(state_["playlist"])["items"];
-      const bool selected_unarrived = unarrived_items_.contains(selected_->index);
-      std::erase_if(unarrived_items_, [&](int index) {
-        if (!local_ready_(loaded_item(items[index]).at("source").get<std::string>())) return false;
-        exhausted_items_.erase(index);
-        return true;
-      });
-      if (selected_unarrived && !unarrived_items_.contains(selected_->index)) select(false, true);
-      else select_ready(true);
+      std::set<std::string> arrived;
+      for (const auto& work : unarrived_works_) if (local_ready_(work)) arrived.insert(work);
+      for (size_t i = 0; i < items.size() && !arrived.empty(); ++i)
+        if (arrived.contains(loaded_item(items[i]).at("source").get<std::string>())) exhausted_items_.erase(static_cast<int>(i));
+      for (const auto& work : arrived) unarrived_works_.erase(work);
+      if (arrived.contains(loaded_item(selected_->item).at("source").get<std::string>())) select(false, true);
+      else if (!arrived.empty()) select_ready(true);
     }
     if(state_.contains("cohortPlan")&&!state_["cohortPlan"].is_null()){
       // Checked every tick, so only the activation time is computed here; the

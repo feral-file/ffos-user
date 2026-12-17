@@ -24,6 +24,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -205,6 +206,8 @@ func newReader(dial func(ctx context.Context, network, addr string) (net.Conn, e
 //     itself, even from inside a huge folder.
 //   - A document is read with the whole folder under its CID, because the
 //     files it loads are there and nothing lists them.
+//   - An SVG stands alone unless it names another file. Collections keep
+//     thousands of them in one folder, so the folder is not fetched blindly.
 //   - A folder opens its index.html, as a gateway serves it.
 func (r *Reader) Fetch(ctx context.Context, ref contentpath.IPFSRef, dir string) (*Tree, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -248,7 +251,13 @@ func (r *Reader) fetch(ctx context.Context, w *watch, room *claim, ref contentpa
 	if err != nil {
 		return nil, err
 	}
-	if target != "" && needsFolder(target, contentType) {
+	folder := needsFolder(target, contentType)
+	if !folder && target != "" && strings.HasPrefix(contentType, "image/svg+xml") {
+		if folder, err = r.svgNamesFiles(ctx, w, full); err != nil {
+			return nil, err
+		}
+	}
+	if target != "" && folder {
 		return r.get(ctx, w, room, root, dir, true, "")
 	}
 	if st.Size > r.limits.MaxFileBytes {
@@ -261,6 +270,39 @@ func (r *Reader) fetch(ctx context.Context, w *watch, room *claim, ref contentpa
 func needsFolder(name, contentType string) bool {
 	base, _, _ := strings.Cut(contentType, ";")
 	return base == "text/html" || base == "application/xhtml+xml" || strings.EqualFold(path.Ext(name), ".gltf")
+}
+
+// maxSVGScan is how much of an SVG is searched for other files; a larger one
+// is taken to name some.
+const maxSVGScan = 8 << 20
+
+// svgReference finds what an SVG can load another file with: an href or src, a
+// CSS url(), an @import, or a script, which can load anything. References
+// inside the file (#id), inlined (data:) and to other hosts are not siblings.
+var svgReference = regexp.MustCompile(`(?i)<script|@import|(?:href|src)\s*=\s*["']\s*([^"'#\s][^"']*)|url\(\s*["']?\s*([^"'#)\s][^"')]*)`)
+
+// hasHost matches a reference that names its own scheme or host.
+var hasHost = regexp.MustCompile(`(?i)^(?:[a-z][a-z0-9+.-]*:|//)`)
+
+func (r *Reader) svgNamesFiles(ctx context.Context, w *watch, p string) (bool, error) {
+	body, err := r.call(ctx, w, "cat", url.Values{"arg": {p}, "length": {strconv.Itoa(maxSVGScan)}})
+	if err != nil {
+		return false, err
+	}
+	defer body.Close() //nolint:errcheck // read-only
+	b, err := io.ReadAll(io.LimitReader(&progressReader{r: body, w: w}, maxSVGScan))
+	if err != nil {
+		return false, fmt.Errorf("ipfs: reading the drawing: %w", err)
+	}
+	if len(b) == maxSVGScan {
+		return true, nil
+	}
+	for _, m := range svgReference.FindAllSubmatch(b, -1) {
+		if ref := append(m[1], m[2]...); len(ref) == 0 || !hasHost.Match(ref) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 type stat struct {

@@ -149,6 +149,29 @@ func TestFetchTypesFilesAsAGatewayDoes(t *testing.T) {
 	assert.Equal(t, "text/html", tree.Files["page"].ContentType)
 }
 
+// An SVG is a document that can load the files beside it, but most stand alone
+// in folders of thousands (PR #606 review F5).
+func TestFetchReadsAnSVGsFolderOnlyWhenItNamesFiles(t *testing.T) {
+	for body, folder := range map[string]bool{
+		`<svg><image href="art.png"/></svg>`:                                                true,
+		`<svg><image xlink:href = './art.png'/></svg>`:                                      true,
+		`<?xml-stylesheet href="look.css"?><svg/>`:                                          true,
+		`<svg><style>@font-face{src:url( "f.woff2" )}</style></svg>`:                        true,
+		`<svg><style>@import "look.css";</style></svg>`:                                     true,
+		`<svg><script>fetch("art.png")</script></svg>`:                                      true,
+		`<svg><image href="/art.png"/></svg>`:                                               true,
+		`<svg xmlns="http://www.w3.org/2000/svg"><use href="#a"/></svg>`:                    false,
+		`<svg><rect fill="url(#g)"/><image href="data:image/png;base64,AA"/></svg>`:         false,
+		`<svg><a href="https://example.org/"><image href="//cdn.example/x.png"/></a></svg>`: false,
+	} {
+		tree, err := fetch(t, testReader(t, &node{files: []entry{{"work.svg", body}, {"art.png", "png"}}}, DefaultLimits), "/work.svg")
+		require.NoError(t, err)
+		_, got := tree.Files["art.png"]
+		assert.Equal(t, folder, got, body)
+		assert.Equal(t, "image/svg+xml", tree.Files["work.svg"].ContentType)
+	}
+}
+
 func TestFetchNothingToOpen(t *testing.T) {
 	n := &node{files: page}
 	for _, p := range []string{"/art", "/missing.png"} {

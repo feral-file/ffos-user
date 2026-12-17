@@ -176,6 +176,30 @@ void check_waiting_for_local_copies(const std::filesystem::path& directory) {
           "The other work plays when its copy arrives");
   }
 
+  // A refresh can drop works that were given up on. What is left still plays
+  // when it arrives, wherever it moved to.
+  {
+    int64_t now = 13000000;
+    tick(now);
+    p.command("playback.mode", {{"loop", "playlist"}});
+    p.command("playback.replace", {{"playlist", {{"items", {item("gone"), item("left")}}}}});
+    for (const auto end = now + 3000000; now < end; now += 1000) {
+      tick(now);
+      if (p.desired()->stage == "loading") look();
+    }
+    check(p.desired()->stage == "failed", "Both works are given up on before the refresh");
+    p.command("playback.update", {{"items", {item("left")}}});
+    for (const auto end = now + 1500000; now < end; now += 1000) {
+      tick(now);
+      if (p.desired()->stage == "loading") look();
+    }
+    check(p.desired()->index == 0 && p.desired()->item["source"] == "https://ipfs.io/ipfs/left", "The refreshed list is in force");
+    stored.insert(local("gone"));
+    stored.insert(local("left"));
+    tick(now += 6000);
+    check(p.desired()->stage == "loading" ? look() : false, "The remaining work plays when it arrives");
+  }
+
   auto refused = [&](ff::Json value) {
     auto bad = item("x");
     bad["ffLocalSource"] = std::move(value);

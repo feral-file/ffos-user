@@ -44,7 +44,7 @@ feral-controld ── adds ffLocalSource = https://<cid>.ipfs.invalid/…
 byte for byte. Left as before: HLS and DASH playlists, which open their segments while they run.
 
 **What is fetched.** One file for an image, video or model. The whole folder under the CID for a page, because its scripts
-and images are there and nothing lists them. Limits: 4 GB for a file; 1 GB, 8,192 paths and 16 levels for a folder.
+and images are there and nothing lists them. An SVG brings its folder only when it names another file. Limits: 4 GB for a file; 1 GB, 8,192 paths and 16 levels for a folder.
 
 **File types.** By extension, then by the first bytes, as an IPFS gateway does it, since that is how artists saw their work served.
 
