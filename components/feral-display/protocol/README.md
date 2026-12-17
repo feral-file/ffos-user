@@ -450,6 +450,12 @@ item field. The field binds the ordinary offline capture to an archive
 SHA-256 at source resolution. A missing or mismatched record fails the
 occurrence before the renderer starts.
 
+`ffLocalSource` on an item names the device's own copy of an IPFS work
+(`https://<cid>.ipfs.invalid/…`, `docs/ipfs.md`). Only controld sets it. The
+player loads the work from there and nowhere else, and keeps reporting the
+item's own `source`. While the store does not hold the copy yet the occurrence
+stays `loading`, and after 15 seconds a later item that is ready is selected.
+
 `playback.replace` accepts `playlistUrl`, `index`, `boot` and
 `onlyIfNoPlaylist`. Boot intent and current cast commit atomically. Conditional
 fallback checks current state at the serialized commit boundary, after fetching.

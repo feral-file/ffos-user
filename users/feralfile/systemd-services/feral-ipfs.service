@@ -1,0 +1,29 @@
+[Unit]
+Description=Feral File IPFS node
+# feral-controld reads works by content address through this node's socket and
+# retries while it is away, so neither waits for the other.
+After=system-ready.target network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment="XDG_RUNTIME_DIR=/run/user/1000"
+# The API socket: /run/user/1000/feral-ipfs/api.sock, this user only.
+RuntimeDirectory=feral-ipfs
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=/home/feralfile/scripts/start-ipfs.sh
+Restart=always
+RestartSec=10
+# Artwork on screen comes first. GOMEMLIMIT makes Go collect before the cgroup
+# limit would stop the node; at the limit only this node is stopped.
+Environment="GOMEMLIMIT=400MiB"
+MemoryMax=512M
+CPUWeight=20
+IOWeight=20
+Nice=10
+OOMScoreAdjust=800
+
+# Started by .start-services.sh, like the other units here.
+[Install]
+WantedBy=default.target

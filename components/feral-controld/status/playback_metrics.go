@@ -1,6 +1,7 @@
 package status
 
 import (
+	"errors"
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
@@ -31,6 +32,17 @@ func init() {
 	playbackMetricsRegistry.MustRegister(artPlaybackDurationSecondsTotal)
 	playbackMetricsRegistry.MustRegister(playbackStartTotal)
 	playbackMetricsRegistry.MustRegister(playbackStartFailuresTotal)
+}
+
+// RegisterMetrics adds a package's own collectors to the playback registry.
+// Registering the same collector again is not an error.
+func RegisterMetrics(collectors ...prometheus.Collector) {
+	for _, c := range collectors {
+		var again prometheus.AlreadyRegisteredError
+		if err := playbackMetricsRegistry.Register(c); err != nil && !errors.As(err, &again) {
+			panic(err) // a malformed collector is a programming error, as with MustRegister
+		}
+	}
 }
 
 func PlaybackMetricsGatherer() prometheus.Gatherer {

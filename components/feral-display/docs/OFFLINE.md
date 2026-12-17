@@ -21,6 +21,15 @@ the observed resources and decides when to refresh or promote a capture.
 Explicit Keep can temporarily cycle uncached works through the same renderer
 under the download overlay. Standalone media needs no browser observation.
 
+## Works controld reads by address
+
+`onchfs`, `web3` and IPFS works have a host under `.invalid`. Controld reads
+them and stores an automatic record; the player opens only that. A file the
+store does not hold fails and never goes to the network. An onchfs work runs
+with no network at all. A web3 or IPFS page may load other hosts live, and its
+own files over 32 MiB are streamed from the store in every mode. On an IPFS host
+a query that matches nothing is ignored, because the path already names one file.
+
 ## Replay instructions
 
 The playback plan binds a source and optional archive digest. Downloads,

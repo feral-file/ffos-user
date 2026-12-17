@@ -77,6 +77,10 @@ systemctl --user start system-ready.target || echo "WARN: system-ready.target fa
 # set -e that would abort here, before kiosk/watchdog/timers (F-03).
 systemctl --user start --no-block "feral-controld.service" || echo "WARN: feral-controld.service failed to start"
 
+# The IPFS node feral-controld reads works through. Not waited for: stored
+# works play without it, and controld retries until it answers.
+systemctl --user start --no-block "feral-ipfs.service" || echo "WARN: feral-ipfs.service failed to start"
+
 # Arm wired adapters only after the recovery daemon has been submitted. This
 # is a timeout-bounded oneshot and is started without waiting, so a wedged NIC,
 # NetworkManager, or sudo call cannot delay the rest of FF OS startup.

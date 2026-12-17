@@ -7,12 +7,30 @@ std::string local_artwork_name(const std::string& source) {
   return path.substr(sizeof(local_artworks) - 1);
 }
 
-bool virtual_cache_source(const std::string& source) {
-  auto scheme=source.find("://");if(scheme==std::string::npos)return false;
+namespace {
+std::string source_host(const std::string& source) {
+  auto scheme=source.find("://");if(scheme==std::string::npos)return {};
   auto start=scheme+3;auto end=source.find_first_of("/:?#",start);
   auto host=source.substr(start,end-start);
   std::transform(host.begin(),host.end(),host.begin(),[](unsigned char c){return std::tolower(c);});
-  return host.ends_with(".onchfs.invalid");
+  return host;
+}
+}  // namespace
+
+bool virtual_cache_source(const std::string& source) {
+  const auto host=source_host(source);
+  for(auto suffix:{".onchfs.invalid",".web3.invalid",".ipfs.invalid"})if(host.ends_with(suffix))return true;
+  return false;
+}
+bool isolated_source(const std::string& source) { return source_host(source).ends_with(".onchfs.invalid"); }
+bool addressed_source(const std::string& source) { return source_host(source).ends_with(".ipfs.invalid"); }
+
+Json loaded_item(const Json& item) {
+  auto local=item.find("ffLocalSource");
+  if(local==item.end())return item;
+  auto loaded=item;
+  loaded["source"]=*local;
+  return loaded;
 }
 
 bool native_raster(const Json& item) {

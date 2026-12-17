@@ -2,6 +2,7 @@ package commandrouter
 
 import (
 	"maps"
+	"slices"
 	"time"
 
 	dp1playlist "github.com/display-protocol/dp1-go/playlist"
@@ -91,7 +92,12 @@ func deviceLocalOpening(items []dp1playlist.PlaylistItem, startItem interface{})
 	}
 	open := startItemIndex(items, startItem)
 	if !contentpath.IsDeviceLocalSource(items[open].Source) {
-		return items, 0
+		if _, ok := contentpath.IPFSLocalSource(items[open].Source); !ok || open == 0 {
+			return items, 0
+		}
+		// An IPFS work: play order, so works are fetched in the order the
+		// viewer reaches them. The player does the waiting.
+		return append(slices.Clone(items[open:]), items[:open]...), 0
 	}
 	if open == 0 {
 		return items, deviceLocalOpenWait

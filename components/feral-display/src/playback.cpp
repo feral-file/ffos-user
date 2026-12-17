@@ -382,6 +382,8 @@ void validate_playlist_document(const Json& playlist, bool restoring, size_t ser
       require(digest.size() == 64 && digest.find_first_not_of("0123456789abcdef") == digest.npos,
               "playlist_invalid", "Invalid offline capsule digest");
     }
+    if (item.contains("ffLocalSource"))
+      require(addressed_source(string_field(item, "ffLocalSource", 16384)), "playlist_invalid", "Invalid device-local source");
     auto source = string_field(item, "source", 16384);
     require(source.starts_with("https://") || source.starts_with("http://") || source.starts_with("data:") || source.starts_with("ipfs://") || source.starts_with("onchfs://") || (!local_artwork_name(source).empty() && native_media(item)), "playlist_invalid", "Unsupported artwork URL scheme");
     if (item.contains("contentRating")) require(item["contentRating"].is_string(), "playlist_invalid", "contentRating must be a string");
@@ -483,6 +485,7 @@ void Playback::select(bool recovering,bool skipping_failure) {
   // plays, and no controller can release a per-work hold (ff-player 3.1.0).
   selected_->autoplay_hold = recovering ? previous_autoplay_hold : !global_policy_.at("autoplay").get<bool>();
   selected_at_ = progress_at_ = now_;
+  local_wait_started_.reset();
 }
 bool Playback::showing(int index) const {
   return selected_ && presented_ && presented_->id == selected_->id && selected_->stage == "presented" &&
@@ -1348,6 +1351,41 @@ void Playback::live_observed(const std::string& id, const std::string& source, J
 void Playback::progress(const std::string& id) {
   if (selected_ && selected_->id == id) progress_at_ = now_;
 }
+void Playback::awaiting_local(const std::string& id) {
+  if (!selected_ || selected_->id != id || selected_->stage != "loading") return;
+  if (!local_wait_started_) { local_wait_started_ = selected_at_; ++revision_; }
+  // Nothing is loading yet, so the load deadlines start when the copy arrives.
+  selected_at_ = progress_at_ = now_;
+}
+void Playback::local_found(const std::string& id) {
+  if (!selected_ || selected_->id != id || !local_wait_started_) return;
+  local_wait_started_.reset();
+  ++revision_;
+}
+bool Playback::select_ready() {
+  if (!local_ready_ || state_["paused"] == true || waiting_for_refresh_activation()) return false;
+  const auto& items = doc(state_["playlist"])["items"];
+  auto order = state_["order"].get<std::vector<int>>();
+  if (order.size() != items.size()) order.resize(items.size());
+  if (state_["shuffle"] == false || order.empty()) std::iota(order.begin(), order.end(), 0);
+  const auto at = std::find(order.begin(), order.end(), selected_->index);
+  const size_t pos = at == order.end() ? 0 : static_cast<size_t>(at - order.begin());
+  for (size_t n = 1; n < order.size(); ++n) {
+    if (pos + n >= order.size() && state_["loop"] == "none") return false;
+    const int index = order[(pos + n) % order.size()];
+    if (exhausted_items_.contains(index) || !allowed(items[index], state_)) continue;
+    const auto loaded = loaded_item(items[index]).at("source").get<std::string>();
+    if (virtual_cache_source(loaded) && !local_ready_(loaded)) continue;
+    // The work on screen is always ready. Coming back to it would restart it.
+    if (presented_ && presented_->cast_id == cast_id_ && presented_->index == index) continue;
+    auto next = state_;
+    next["index"] = index;
+    persist(std::move(next));
+    select(false, true);
+    return true;
+  }
+  return false;
+}
 void Playback::committed(const std::string& id) {
   if (!selected_ || selected_->id != id || selected_->stage == "failed") return;
   if (selected_->navigation_committed) return;
@@ -1403,6 +1441,7 @@ void Playback::failed(const std::string& id, std::string reason) {
   }
   if (!selected_ || selected_->id != id || selected_->stage == "failed") return;
   release_input(); selected_->stage = "failed"; selected_->error = std::move(reason);
+  local_wait_started_.reset();
   if (offline_capture_active_) {
     ++revision_;
     return;
@@ -1535,13 +1574,31 @@ void Playback::tick(int64_t monotonic_ms, int64_t wall_time_ms) {
   // link gets 60 seconds from its last progress, up to five minutes in all
   // (ff-player 3.1.0 waited the same way). The browser reports received
   // bytes and the media worker its liveness while loading through progress().
-  if (selected_ && !selected_->frame_available && (selected_->stage == "loading" || selected_->stage == "committed") &&
+  // A work still waiting for its copy loads nothing yet and has its own limit.
+  if (selected_ && !local_wait_started_ && !selected_->frame_available && (selected_->stage == "loading" || selected_->stage == "committed") &&
       (now_ - std::max(selected_at_, progress_at_) > 60000 || now_ - selected_at_ > 300000))
     failed(selected_->id, now_ - selected_at_ > 300000 ? "Artwork produced no presentable frame within 5 minutes"
                                                        : "Artwork produced no presentable frame within 60 seconds");
   if (offline_capture_active_) return;
   if(now_<storage_retry_at_)return;
   try {
+    if (local_wait_started_ && selected_) {
+      // Fetching a work by its address can take minutes. The current art stays
+      // up, and after a short wait the next work that is ready goes first; the
+      // order comes round to this one again. Only when nothing else can play
+      // for five minutes is the viewer told.
+      if (now_ - *local_wait_started_ >= 300000) {
+        failed(selected_->id, "This work has not arrived from the IPFS network yet");
+      } else if (now_ - *local_wait_started_ >= 15000 && now_ >= local_scan_at_ && overlay().is_null()) {
+        local_scan_at_ = now_ + 5000;
+        select_ready();
+      }
+    } else if (selected_ && selected_->stage == "failed" && recovery_at_ == 0 && local_ready_ && now_ >= local_scan_at_) {
+      // It arrived after the viewer was told.
+      local_scan_at_ = now_ + 5000;
+      const auto loaded = loaded_item(selected_->item).at("source").get<std::string>();
+      if (recovery_error_.starts_with("This work has not arrived") && local_ready_(loaded)) select();
+    }
     if(state_.contains("cohortPlan")&&!state_["cohortPlan"].is_null()){
       // Checked every tick, so only the activation time is computed here; the
       // cohort's item list is built when the boundary is actually crossed.

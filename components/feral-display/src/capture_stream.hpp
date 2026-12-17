@@ -43,7 +43,14 @@ class CaptureFactory final : public CefSchemeHandlerFactory {
                                         CefRefPtr<CefRequest> request) override {
     if (request->GetMethod() != "GET") return nullptr;
     auto found = streams_.find(request->GetURL().ToString());
-    if (found == streams_.end()) return nullptr;
+    if (found == streams_.end()) {
+      // An IPFS path names one file whatever its query (cache_client.cpp).
+      const auto url = request->GetURL().ToString();
+      const auto query = url.find('?');
+      if (query == url.npos || url.find(".ipfs.invalid/") > query) return nullptr;
+      found = streams_.find(url.substr(0, query));
+      if (found == streams_.end()) return nullptr;
+    }
     auto until = found->at("until").get<int64_t>();
     if (until && until <= std::time(nullptr)) return nullptr;
     CefRequest::HeaderMap requested;

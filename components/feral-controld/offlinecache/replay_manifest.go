@@ -3,6 +3,8 @@ package offlinecache
 import (
 	"net/url"
 	"strings"
+
+	"github.com/feral-file/ffos-user/components/feral-controld/contentpath"
 )
 
 // replayPlan is the instruction for the next presentation. Persist an absolute
@@ -82,7 +84,7 @@ func browserReplay(rec *ItemRecord) string {
 	}
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if host == "" || strings.HasSuffix(host, ".onchfs.invalid") ||
-		strings.HasSuffix(host, ".web3.invalid") || strings.HasSuffix(host, ".capsule.invalid") {
+		strings.HasSuffix(host, ".web3.invalid") || strings.HasSuffix(host, contentpath.IPFSHostSuffix) || strings.HasSuffix(host, ".capsule.invalid") {
 		return "reject"
 	}
 	return "needsRecapture"

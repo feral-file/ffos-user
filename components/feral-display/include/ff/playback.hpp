@@ -80,6 +80,14 @@ class Playback {
   void tick(int64_t monotonic_ms, int64_t wall_time_ms);
   // Bytes arrived for a work that has no frame yet; extends its load deadline.
   void progress(const std::string& occurrence);
+  // The offline store does not hold the work's copy yet (media_kind.hpp,
+  // virtual_cache_source); called each time the host looks. Holds the load
+  // deadlines, and lets tick() move on to a work that is ready.
+  void awaiting_local(const std::string& occurrence);
+  void local_found(const std::string& occurrence);
+  bool awaiting_local() const { return local_wait_started_.has_value(); }
+  // Answers whether the store holds the copy of a virtual source.
+  void set_local_ready(std::function<bool(const std::string&)> ready) { local_ready_ = std::move(ready); }
   void committed(const std::string& occurrence);
   void frame_ready(const std::string& occurrence);
   void presented(const std::string& occurrence);
@@ -179,6 +187,12 @@ class Playback {
   // renderer, and a slot repeated on the same renderer restarts its pacing.
   // presented_at_ still tracks the actual renderer.
   std::optional<int64_t> offline_slot_started_at_;
+  // Since when the selected work waits for its copy, and the next look for
+  // another work to show meanwhile.
+  std::optional<int64_t> local_wait_started_;
+  int64_t local_scan_at_ = 0;
+  std::function<bool(const std::string&)> local_ready_;
+  bool select_ready();
   bool clock_started_ = false;
   int64_t rejection_until_ = 0;
   uint64_t rejection_generation_ = 0;

@@ -32,8 +32,25 @@ import (
 const maxCIDLength = 256
 
 func IsCID(s string) bool {
+	_, ok := cidV1Bytes(s)
+	return ok
+}
+
+// CanonicalCID spells a CID as CIDv1 in lower-case base32, so every spelling
+// of one address (CIDv0 "Qm…", base58, base36) gives one string.
+func CanonicalCID(s string) (string, bool) {
+	raw, ok := cidV1Bytes(s)
+	if !ok {
+		return "", false
+	}
+	return "b" + base32Lower.EncodeToString(raw), true
+}
+
+// cidV1Bytes decodes a CID to its binary CIDv1 form. A CIDv0 is a bare
+// sha2-256 multihash of a dag-pb block, so it gains the version and codec.
+func cidV1Bytes(s string) ([]byte, bool) {
 	if len(s) < 2 || len(s) > maxCIDLength {
-		return false
+		return nil, false
 	}
 	var raw []byte
 	var ok bool
@@ -41,7 +58,10 @@ func IsCID(s string) bool {
 	case len(s) == 46 && strings.HasPrefix(s, "Qm"):
 		// CIDv0: a bare base58btc sha2-256 multihash, 34 bytes.
 		raw, ok = decodeBase58(s)
-		return ok && len(raw) == 34 && raw[0] == 0x12 && raw[1] == 0x20
+		if !ok || len(raw) != 34 || raw[0] != 0x12 || raw[1] != 0x20 {
+			return nil, false
+		}
+		return append([]byte{0x01, 0x70}, raw...), true
 	case s[0] == 'b':
 		raw, ok = decodeBase32Lower(s[1:])
 	case s[0] == 'B':
@@ -65,12 +85,12 @@ func IsCID(s string) bool {
 	case s[0] == 'z':
 		raw, ok = decodeBase58(s[1:])
 	default:
-		return false
+		return nil, false
 	}
-	if !ok {
-		return false
+	if !ok || !isCIDv1Bytes(raw) {
+		return nil, false
 	}
-	return isCIDv1Bytes(raw)
+	return raw, true
 }
 
 // isCIDv1Bytes validates <version=1 varint><codec varint><multihash>.

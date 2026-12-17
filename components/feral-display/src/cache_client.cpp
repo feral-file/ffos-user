@@ -276,7 +276,9 @@ struct Pool {
         }
       }
       const auto type = response_mime(*entry);
-      if (loaded && mode == "isolated") loaded->entry_mime = type;
+      // A live work is typed from its response. A virtual one has none to
+      // wait for: the stored type decides its renderer before either starts.
+      if (loaded && (mode == "isolated" || addressed_source(source))) loaded->entry_mime = type;
       if ((!browser_ready || plan.web != "allow") && !native_media(Json{{"source", source}, {"mimeType", type}})) {
         if (plan.web == "live") return;
         // An ordinary website can be fetched afresh, without exposing any bytes
@@ -338,6 +340,12 @@ struct Pool {
       filename = named_file_path(url, origin);
       require(!filename.empty(), "bundle", "Resource outside capsule file mount");
     }
+    // An IPFS path names one file whatever follows the "?", so a page may ask
+    // for lib.js?v=2. The exact address still wins: it is the work's entry.
+    if (addressed_source(url) && url.find('?') != url.npos &&
+        std::none_of(record.at("resources").begin(), record.at("resources").end(),
+                     [&](const Json& resource) { return resource.value("url", "") == url; }))
+      url.resize(url.find('?'));
     const Json* found = nullptr;
     for (int hop = 0; hop < 16; ++hop) {
       found = nullptr;

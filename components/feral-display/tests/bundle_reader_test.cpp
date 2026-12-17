@@ -136,6 +136,34 @@ int main() {
   auto refreshed = read(url,empty,false,true);
   check(refreshed.capture && refreshed.replay_mode(false) == "isolated" &&
         refreshed.replay_mode(true) == "isolated");
+  {
+    // A work read by its IPFS address: typed before a renderer starts, its
+    // large files streamed while online, and one file whatever its query.
+    const std::string origin = "https://bafyexample.ipfs.invalid/", big(33 * 1024 * 1024, 'x');
+    std::ofstream(root/"blobs"/digest(big)) << big;
+    auto resource = [&](std::string target, const std::string& body, const char* mime) {
+      return Json{{"url",target},{"sha256",digest(body)},{"contentType",mime},{"browserPolicyVersion",2},
+                  {"freshUntil","9999-01-01T00:00:00Z"}};
+    };
+    url = origin + "?fxhash=op";
+    Json work = {{"item",{{"source",url}}},{"coverage",{{"complete",true}}},{"automatic",true},
+                 {"resources",Json::array({resource(url,bytes,"text/html"),resource(origin+"lib.js",bytes,"text/javascript"),
+                                           resource(origin+"scene.bin",big,"application/octet-stream")})}};
+    std::ofstream(root/"items"/(digest(url)+".json"))
+        << Json{{"automaticCacheVersion",1},{"record",work},
+                {"replayV1",{{"online","mixed"},{"offline","mixed"},{"web","allow"},{"onlineUntil",253370764800}}}};
+    auto opened = read(url,empty,false,true);
+    check(opened.error.empty() && opened.capture && opened.replay_mode(true) == "mixed");
+    check(opened.capture->render_item({{"source",url}}).at("mimeType") == "text/html");
+    check(opened.metadata.at("streams").contains(origin+"scene.bin"));
+    check(read(origin+"lib.js?v=2",empty,false,false).body == bytes);
+    check(read(url,empty,false,false).body == bytes);
+    check(!read(origin+"missing.js?v=2",empty,false,false).error.empty());
+    url = origin + "not-here-yet";
+    auto absent = read(url,empty,false,true);
+    check(absent.error.empty() && !absent.capture && absent.replay_mode(true).empty());
+    url = original_url;
+  }
   const std::string archive(64, 'b');
   const std::string mount = "https://" + archive.substr(0,32) + "." + archive.substr(32) + ".capsule.invalid/";
   // A signed replay with an extensionless source uses the same MIME handoff

@@ -57,13 +57,13 @@ import (
 // and sniffing would let the bytes choose how they are rendered) and
 // Access-Control-Allow-Origin, which the player's cross-origin HEAD probe
 // needs. None carries Content-Encoding: the bytes are stored plain.
-func web3Resources(w contentpath.Web3, source string, work *web3.Work, freshUntil time.Time) ([]Resource, map[string][]byte, error) {
+func web3Resources(w contentpath.Web3, source string, work *web3.Work, freshUntil time.Time) ([]Resource, map[string]blobBody, error) {
 	if work == nil || len(work.Body) == 0 {
 		return nil, nil, fmt.Errorf("%w: the call returned an empty body", web3.ErrNotFound)
 	}
 	sum := sha256.Sum256(work.Body)
 	sha := hex.EncodeToString(sum[:])
-	blobs := map[string][]byte{sha: work.Body}
+	blobs := map[string]blobBody{sha: {bytes: work.Body}}
 
 	contentType := work.ContentType
 	if contentType == "" {

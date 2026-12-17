@@ -35,6 +35,7 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
 	"github.com/feral-file/ffos-user/components/feral-controld/helper"
 	"github.com/feral-file/ffos-user/components/feral-controld/hub"
+	"github.com/feral-file/ffos-user/components/feral-controld/ipfs"
 	"github.com/feral-file/ffos-user/components/feral-controld/logger"
 	"github.com/feral-file/ffos-user/components/feral-controld/mdns"
 	"github.com/feral-file/ffos-user/components/feral-controld/mediahealth"
@@ -1088,8 +1089,8 @@ func initializeApp(
 		}
 	}
 
-	// Device-local works: onchfs trees (ffos-user#427) and ERC-4804 web3
-	// calls (feral-file#3599). Neither has a host the kiosk can load —
+	// Device-local works: onchfs trees (ffos-user#427), ERC-4804 web3 calls
+	// and IPFS works (feral-file#3599). The first two have no host to load —
 	// fxhash's onchfs gateway is gone, and a work that is a contract call's
 	// return value never had one — so the device resolves them itself into
 	// the offline cache's store, which the native host opens. With the
@@ -1098,9 +1099,9 @@ func initializeApp(
 	// the app's offline-cache commands stay off; offlineCache (the Service)
 	// remains nil and every guard keyed on it is unchanged.
 	//
-	// The two schemes share one materializer and so one disk budget and one
-	// LRU order (offlinecache/devicelocal.go). Each has its own kill switch:
-	// with both off nothing below is built at all.
+	// The schemes share one materializer and so one disk budget and one LRU
+	// order (offlinecache/devicelocal.go). IPFS is always read by the device,
+	// through feral-ipfs; the other two have their own kill switch.
 	var deviceLocalMaterializer *offlinecache.DeviceLocalMaterializer
 	// deviceLocalReady is set to the refresher's ForceRefresh once that
 	// exists: a work resolved in the background widens the replay scope on
@@ -1112,9 +1113,7 @@ func initializeApp(
 	if web3Config.Disabled {
 		logger.Info("web3 reader disabled by config; web3 works stay unplayable")
 	}
-	if onchfsConfig.Disabled && web3Config.Disabled {
-		logger.Info("every device-local reader is disabled by config")
-	} else {
+	{
 		if offlineCacheStore == nil {
 			ocOpts := offlinecache.OptionsFromConfig(offlineCacheConfig)
 			core, _ := offlinecache.BootstrapCore(ocOpts, os, json, logger)
@@ -1176,9 +1175,19 @@ func initializeApp(
 		if web3Resolver != nil {
 			cfg.Web3 = web3Resolver
 		}
+		cfg.IPFS = ipfs.NewReader(ipfs.DefaultSocketPath(), ipfs.DefaultLimits)
+		// Beside the store, so it is on the same volume and not in its count.
+		cfg.StagingDir = offlinecache.OptionsFromConfig(offlineCacheConfig).RootDir + "-incoming"
+		status.RegisterMetrics(offlinecache.IPFSMetrics()...)
 		deviceLocalMaterializer = offlinecache.NewDeviceLocalMaterializer(cfg)
+		nativeCommands.LocalSource = deviceLocalMaterializer.LocalSource
+		playbackObservers = append(playbackObservers, func(st *status.PlayerStatus) {
+			if st != nil && st.Items != nil && st.Index != nil {
+				deviceLocalMaterializer.Prioritize(*st.Items, *st.Index)
+			}
+		})
 		logger.Info("device-local materializer ready",
-			zap.Bool("onchfs", onchfsResolver != nil), zap.Bool("web3", web3Resolver != nil),
+			zap.Bool("onchfs", onchfsResolver != nil), zap.Bool("web3", web3Resolver != nil), zap.Bool("ipfs", true),
 			zap.Bool("offline_cache_feature", offlineCache != nil))
 	}
 
@@ -1311,7 +1320,7 @@ func initializeApp(
 	// The probe sends the kiosk's own User-Agent (kiosk_useragent.go), read
 	// from the kiosk's DevTools endpoint for the app's lifetime.
 	kioskUA := newNativeKioskUserAgent(nativePlayer, logger)
-	mediaHealthSvc, mediaHealthLookahead, mediaHealthPusher := wireMediaHealth(mediaHealthCfg, uaPolicy, uaPolicy != nil, kioskUA.Get, mediaHealthOnline.Load, mediaHealthReplayable, nil, logger)
+	mediaHealthSvc, mediaHealthLookahead, mediaHealthPusher := wireMediaHealth(mediaHealthCfg, uaPolicy, uaPolicy != nil, kioskUA.Get, mediaHealthOnline.Load, mediaHealthReplayable, deviceLocalMaterializer.AddressedSource, nil, logger)
 	if mediaHealthSvc != nil {
 		nativeCommands.GatewayOverride = mediaHealthSvc.GatewayOverride
 		commandrouter.SetMediaHealth(rawCmdHandler, mediaHealthSvc, logger)

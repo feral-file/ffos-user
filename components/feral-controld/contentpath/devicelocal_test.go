@@ -20,9 +20,14 @@ func TestDeviceLocalSchemesMatchTheSourceSwitch(t *testing.T) {
 	if !ok {
 		t.Fatal("ParseOnchfs refused the fixture")
 	}
+	ipfs, ok := contentpath.ParseIPFS("ipfs://QmW4RJZRe81bNqPc24Pd4uuDG86PoiBiVkfZV5AwdfqNBi")
+	if !ok {
+		t.Fatal("ParseIPFS refused the fixture")
+	}
 	sources := map[contentpath.DeviceLocalScheme]string{
 		contentpath.SchemeWeb3:   web3.SourceURL(),
 		contentpath.SchemeOnchfs: onchfs.SourceURL(),
+		contentpath.SchemeIPFS:   ipfs.SourceURL(),
 	}
 	for want, src := range sources {
 		got := contentpath.DeviceLocalSourceScheme(src)
@@ -33,7 +38,7 @@ func TestDeviceLocalSchemesMatchTheSourceSwitch(t *testing.T) {
 			t.Fatalf("IsDeviceLocalScheme(%q) = false for a scheme the switch returns", got)
 		}
 	}
-	for _, s := range []contentpath.DeviceLocalScheme{contentpath.SchemeNone, "https", "inline", "ipfs"} {
+	for _, s := range []contentpath.DeviceLocalScheme{contentpath.SchemeNone, "https", "inline", "ipns"} {
 		if contentpath.IsDeviceLocalScheme(s) {
 			t.Fatalf("IsDeviceLocalScheme(%q) = true", s)
 		}

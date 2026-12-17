@@ -61,14 +61,13 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
       presentation_(ui),
       occurrence_(std::move(o)),
       profile_(profile),
-      offline_(!p.online() || cache_mode == "isolated" ||
-               virtual_cache_source(occurrence_.item.at("source"))),
+      offline_(!p.online() || cache_mode == "isolated" || isolated_source(occurrence_.item.at("source"))),
       bundle_root_(bundle_root) {
   resources_ = resources;
   mixed_cache_ = cache_mode == "mixed";
   capture_replay_ = cache_mode == "isolated";
   restart_on_online_ = !p.online() && cache_mode != "isolated" &&
-                       !virtual_cache_source(occurrence_.item.at("source"));
+                       !isolated_source(occurrence_.item.at("source"));
   decoration_ = decoration;
   software_video_ = software_video;
   navigation_url_ = occurrence_.item.at("source").get<std::string>();
@@ -86,7 +85,9 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
     // Online mixed-mode misses must reach the live origin without passing
     // through a registered capture handler. Large GETs use the live path in
     // that mode; offline and explicitly isolated occurrences use the stream.
-    if (offline_) streams_ = std::move(streams);
+    // A virtual file has no live origin, so it is streamed in every mode.
+    for (const auto& [url, stream] : streams.items())
+      if (offline_ || virtual_cache_source(url)) streams_[url] = stream;
     const auto render_item = capture_ ? capture_->render_item(occurrence_.item) : occurrence_.item;
     auto path = navigation_url_.substr(0, navigation_url_.find_first_of("?#"));
     std::transform(path.begin(), path.end(), path.begin(),

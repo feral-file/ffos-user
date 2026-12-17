@@ -37,7 +37,8 @@ package contentpath
 //     and the resources it produces, plus the config field that wires it;
 //  5. `dp1/devicelocal.go` — `deviceLocalItemSource`, and the three raw-URI
 //     helpers `DeviceLocalSource`, `DeviceLocalSourceVariants` and
-//     `SameDeviceLocalWork`.
+//     `SameDeviceLocalWork` — unless, like IPFS, the scheme leaves the item's
+//     source alone and is mapped where the device uses it (`IPFSLocalSource`).
 //
 // Everything else — mediahealth's five device-held passes, the offline cache's
 // queue skips and warming, the commandrouter's open wait, the retention pool —
@@ -58,13 +59,16 @@ const (
 	// SchemeWeb3 is ERC-4804, a work that is a contract call's return value.
 	// There is no content address, so the trust is the node's.
 	SchemeWeb3 DeviceLocalScheme = "web3"
+	// SchemeIPFS is content the device's own IPFS node found and checked
+	// against its address. Its items keep their own source (ipfs.go).
+	SchemeIPFS DeviceLocalScheme = "ipfs"
 )
 
 // deviceLocalSchemes is every scheme DeviceLocalSourceScheme can return
 // other than SchemeNone. A test pins the two against each other, so a scheme
 // added to the switch below and not here fails there rather than at a caller
 // that asks IsDeviceLocalScheme.
-var deviceLocalSchemes = []DeviceLocalScheme{SchemeOnchfs, SchemeWeb3}
+var deviceLocalSchemes = []DeviceLocalScheme{SchemeOnchfs, SchemeWeb3, SchemeIPFS}
 
 // IsDeviceLocalScheme reports whether s names a scheme the device resolves
 // itself. offlinecache derives its device-local media classes from this, so
@@ -86,6 +90,8 @@ func DeviceLocalSourceScheme(raw string) DeviceLocalScheme {
 		return SchemeOnchfs
 	case IsWeb3SourceURL(raw):
 		return SchemeWeb3
+	case IsIPFSSourceURL(raw):
+		return SchemeIPFS
 	}
 	return SchemeNone
 }

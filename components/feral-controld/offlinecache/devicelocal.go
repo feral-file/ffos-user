@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
+	"os"
 	"path"
 	"slices"
 	"sort"
@@ -99,16 +101,18 @@ const (
 // deviceLocalAdmission hands out read slots: a foreground job takes any free
 // slot and goes before every waiting background job; a background job takes
 // one only while fewer than deviceLocalBackgroundJobs are busy and no foreground
-// job waits. A job promoted while it waits is re-evaluated at once.
+// job waits. Background jobs go in play order. A job promoted while it waits
+// is re-evaluated at once.
 type deviceLocalAdmission struct {
-	mu        sync.Mutex
-	cond      *sync.Cond
-	running   int
-	waitingFG int
+	mu                 sync.Mutex
+	cond               *sync.Cond
+	total, background  int
+	running, waitingFG int
+	waiting            map[*deviceLocalJob]bool
 }
 
-func newDeviceLocalAdmission(base context.Context) *deviceLocalAdmission {
-	a := &deviceLocalAdmission{}
+func newDeviceLocalAdmission(base context.Context, total, background int) *deviceLocalAdmission {
+	a := &deviceLocalAdmission{total: total, background: background, waiting: map[*deviceLocalJob]bool{}}
 	a.cond = sync.NewCond(&a.mu)
 	context.AfterFunc(base, a.wake)
 	return a
@@ -120,30 +124,52 @@ func (a *deviceLocalAdmission) wake() {
 	a.mu.Unlock()
 }
 
-// acquire waits for a slot for j, or until ctx ends (false).
-func (a *deviceLocalAdmission) acquire(ctx context.Context, j *deviceLocalJob) bool {
+// enqueue registers j before its goroutine runs, so the order of the queue is
+// the order jobs were started in and not the order they happened to wake.
+func (a *deviceLocalAdmission) enqueue(j *deviceLocalJob) {
+	a.mu.Lock()
+	a.waiting[j] = true
+	a.mu.Unlock()
+}
+
+// acquire waits for a slot for j, or until ctx ends or wanted turns false
+// (false).
+func (a *deviceLocalAdmission) acquire(ctx context.Context, j *deviceLocalJob, wanted func() bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	counted := false
 	defer func() {
+		delete(a.waiting, j)
 		if counted {
 			a.waitingFG--
 		}
+		// The next in order may have been waiting only for this one.
+		a.cond.Broadcast()
 	}()
-	for ctx.Err() == nil {
+	for ctx.Err() == nil && wanted() {
 		fg := j.foreground.Load()
 		if fg && !counted {
 			a.waitingFG++
 			counted = true
 		}
-		if (fg && a.running < deviceLocalConcurrentJobs) ||
-			(!fg && a.running < deviceLocalBackgroundJobs && a.waitingFG == 0) {
+		if (fg && a.running < a.total) ||
+			(!fg && a.running < a.background && a.waitingFG == 0 && a.first(j)) {
 			a.running++
 			return true
 		}
 		a.cond.Wait()
 	}
 	return false
+}
+
+// first reports whether no waiting background job plays sooner than j.
+func (a *deviceLocalAdmission) first(j *deviceLocalJob) bool {
+	for other := range a.waiting {
+		if other != j && !other.foreground.Load() && other.rank.Load() < j.rank.Load() {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *deviceLocalAdmission) release() {
@@ -196,6 +222,19 @@ type DeviceLocalMaterializer struct {
 	// after it started (materialize).
 	fence ClearFence
 
+	// ipfs reads works by content address and staging is where it lands them
+	// (ipfs.go). ipfsAdmission is separate because one such read can take
+	// minutes, and must not hold up a chain read that takes seconds.
+	ipfs          IPFSReader
+	staging       string
+	ipfsAdmission *deviceLocalAdmission
+	retries       map[string]int // failed IPFS reads by SourceKey; guarded by mu
+	// playing and playingOf are the last position Prioritize saw; guarded by mu.
+	playing, playingOf int
+	// addressed is AddressedSource's answers, "" for a source that is not IPFS.
+	addressedMu sync.Mutex
+	addressed   map[string]string
+
 	admission *deviceLocalAdmission
 
 	mu       sync.Mutex
@@ -210,9 +249,34 @@ type DeviceLocalMaterializer struct {
 	writeMu sync.Mutex
 }
 
+// blobBody is one blob waiting to be stored: bytes a chain read already holds
+// in memory, or a file an IPFS read staged because it can be far larger.
+type blobBody struct {
+	bytes []byte
+	file  string
+}
+
+func (b blobBody) writeTo(store Store) error {
+	var src io.Reader = bytes.NewReader(b.bytes)
+	if b.file != "" {
+		f, err := os.Open(b.file)
+		if err != nil {
+			return fmt.Errorf("opening a staged file: %w", err)
+		}
+		defer f.Close() //nolint:errcheck // read-only
+		src = f
+	}
+	_, err := store.WriteBlob(src, 0)
+	return err //nolint:wrapcheck // the caller adds the context
+}
+
 type deviceLocalJob struct {
 	done chan struct{}
 	err  error
+	// source is the device-local source being read, and rank its place in
+	// play order: among waiting jobs the one that plays soonest goes first.
+	source string
+	rank   atomic.Int64
 	// foreground marks the work a display request is waiting to show; admission puts
 	// it ahead of background work (deviceLocalAdmission).
 	foreground atomic.Bool
@@ -248,7 +312,11 @@ type DeviceLocalMaterializerConfig struct {
 	// leaves that scheme's works unplayable.
 	Onchfs OnchfsTreeResolver
 	Web3   Web3CallResolver
-	Logger *zap.Logger
+	// IPFS reads works by content address into StagingDir, which is emptied
+	// when the materializer is built and must be on the store's volume.
+	IPFS       IPFSReader
+	StagingDir string
+	Logger     *zap.Logger
 	// Base bounds every job; cancel it to stop the materializer.
 	Base context.Context
 	// Standalone: no Service runs (see DeviceLocalMaterializer.standalone).
@@ -278,6 +346,7 @@ func NewDeviceLocalMaterializer(cfg DeviceLocalMaterializerConfig) *DeviceLocalM
 		standalone: cfg.Standalone, maxBytes: cfg.MaxBytes, onReady: cfg.OnReady, now: cfg.Now,
 		inflight: map[string]*deviceLocalJob{},
 		evict:    cfg.Evict, fence: cfg.Fence,
+		ipfs: cfg.IPFS, staging: cfg.StagingDir, retries: map[string]int{},
 	}
 	if m.evict == nil {
 		m.evict = m.evictStandalone
@@ -291,7 +360,14 @@ func NewDeviceLocalMaterializer(cfg DeviceLocalMaterializerConfig) *DeviceLocalM
 	if m.base == nil {
 		m.base = context.Background()
 	}
-	m.admission = newDeviceLocalAdmission(m.base)
+	m.admission = newDeviceLocalAdmission(m.base, deviceLocalConcurrentJobs, deviceLocalBackgroundJobs)
+	m.ipfsAdmission = newDeviceLocalAdmission(m.base, ipfsConcurrentJobs, ipfsConcurrentJobs)
+	if m.ipfs != nil {
+		// A fetch the last run did not finish is worth nothing.
+		if err := os.RemoveAll(m.staging); err != nil {
+			m.logger.Warn("device-local: emptying the staging folder failed", zap.Error(err))
+		}
+	}
 	return m
 }
 
@@ -311,6 +387,7 @@ func (m *DeviceLocalMaterializer) Ensure(ctx context.Context, items []dp1playlis
 	var first *deviceLocalJob
 	seen := map[string]bool{}
 	protected := map[string]bool{}
+	items = m.deviceRead(items)
 	for _, item := range items {
 		if contentpath.IsDeviceLocalSource(item.Source) {
 			protected[SourceKey(item.Source)] = true
@@ -319,11 +396,15 @@ func (m *DeviceLocalMaterializer) Ensure(ctx context.Context, items []dp1playlis
 	m.mu.Lock()
 	m.protected = protected
 	m.mu.Unlock()
-	for _, item := range items {
+	// Jobs still queued for the previous playlist stop waiting.
+	m.ipfsAdmission.wake()
+	for rank, item := range items {
 		if !contentpath.IsDeviceLocalSource(item.Source) || seen[item.Source] {
 			continue
 		}
-		isFirst := len(seen) == 0
+		// The player waits for an IPFS work itself, with the current art on
+		// screen, so the display request never does.
+		isFirst := len(seen) == 0 && contentpath.DeviceLocalSourceScheme(item.Source) != contentpath.SchemeIPFS
 		seen[item.Source] = true
 		if m.fresh(item.Source, deviceLocalRefreshWithin) {
 			ready++
@@ -331,7 +412,7 @@ func (m *DeviceLocalMaterializer) Ensure(ctx context.Context, items []dp1playlis
 		}
 		// The first work is what the display request waits for; it must not queue
 		// behind background reads of the rest (PR #461 review F13).
-		job := m.start(item, isFirst && wait > 0)
+		job := m.start(item, isFirst && wait > 0, rank)
 		if isFirst {
 			first = job
 		}
@@ -389,23 +470,30 @@ func (m *DeviceLocalMaterializer) fresh(source string, margin time.Duration) boo
 // work for a read slot, and a background job already queued for the work is
 // promoted when a display request asks for it; see deviceLocalAdmission for the bound both
 // share.
-func (m *DeviceLocalMaterializer) start(item dp1playlist.PlaylistItem, foreground bool) *deviceLocalJob {
+func (m *DeviceLocalMaterializer) start(item dp1playlist.PlaylistItem, foreground bool, rank int) *deviceLocalJob {
 	key := SourceKey(item.Source)
+	byAddress := contentpath.DeviceLocalSourceScheme(item.Source) == contentpath.SchemeIPFS
+	admission := m.admission
+	if byAddress {
+		admission = m.ipfsAdmission
+	}
 	m.mu.Lock()
 	if job, ok := m.inflight[key]; ok {
 		m.mu.Unlock()
 		if foreground && !job.foreground.Swap(true) {
-			m.admission.wake()
+			admission.wake()
 		}
 		return job
 	}
-	job := &deviceLocalJob{done: make(chan struct{})}
+	job := &deviceLocalJob{done: make(chan struct{}), source: item.Source}
 	job.foreground.Store(foreground)
+	job.rank.Store(int64(rank))
 	if m.fence != nil {
 		job.barrier = m.fence.ClearBarrier()
 	}
 	m.inflight[key] = job
 	m.mu.Unlock()
+	admission.enqueue(job)
 
 	go func() {
 		defer func() {
@@ -414,21 +502,38 @@ func (m *DeviceLocalMaterializer) start(item dp1playlist.PlaylistItem, foregroun
 			m.mu.Unlock()
 			close(job.done)
 		}()
-		if !m.admission.acquire(m.base, job) {
-			job.err = m.base.Err()
+		if !admission.acquire(m.base, job, func() bool { return !byAddress || m.wanted(key) }) {
+			if job.err = m.base.Err(); job.err == nil {
+				job.err = errNoLongerPlaying
+			}
 			return
 		}
-		defer m.admission.release()
-		ctx, cancel := context.WithTimeout(m.base, deviceLocalJobTimeout)
-		defer cancel()
+		defer admission.release()
+		ctx := m.base
+		if !byAddress { // an IPFS read ends when it stalls, not at a deadline
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(m.base, deviceLocalJobTimeout)
+			defer cancel()
+		}
 		started := m.now()
 		job.err = m.materialize(ctx, item, job.barrier)
 		label := truncateSourceForLog(item.Source)
 		if job.err != nil {
 			m.logger.Warn("device-local: work not materialized", zap.String("source", label), zap.Error(job.err))
+			if byAddress {
+				m.retryLater(item, job)
+			}
 			return
 		}
 		m.logger.Info("device-local: work materialized", zap.String("source", label), zap.Duration("took", m.now().Sub(started)))
+		if byAddress {
+			// The player watches the store for these. A refresh here would
+			// resolve the whole playlist over the network once per work.
+			m.mu.Lock()
+			delete(m.retries, key)
+			m.mu.Unlock()
+			return
+		}
 		if m.onReady != nil {
 			m.onReady()
 		}
@@ -439,10 +544,12 @@ func (m *DeviceLocalMaterializer) start(item dp1playlist.PlaylistItem, foregroun
 // materialize resolves item and writes it as a record.
 func (m *DeviceLocalMaterializer) materialize(ctx context.Context, item dp1playlist.PlaylistItem, barrier uint64) error {
 	now := m.now()
-	resources, blobs, err := m.resources(ctx, item.Source, now.Add(deviceLocalFreshFor))
+	resources, blobs, done, err := m.resources(ctx, item.Source, now.Add(deviceLocalFreshFor))
+	defer done()
 	if err != nil {
 		return err
 	}
+	now = m.now() // a large work can take minutes to arrive
 	rec := &ItemRecord{
 		Automatic:    true,
 		LastPlayedAt: now,
@@ -493,30 +600,32 @@ func (m *DeviceLocalMaterializer) materialize(ctx context.Context, item dp1playl
 }
 
 // resources resolves source by its scheme and returns what replay will serve
-// it from. This is the one place a device-local scheme differs; everything
+// it from, with done to call once the blobs are stored. This is the one place a device-local scheme differs; everything
 // else about a job is scheme-independent (see the file comment).
-func (m *DeviceLocalMaterializer) resources(ctx context.Context, source string, freshUntil time.Time) ([]Resource, map[string][]byte, error) {
+func (m *DeviceLocalMaterializer) resources(ctx context.Context, source string, freshUntil time.Time) (resources []Resource, blobs map[string]blobBody, done func(), err error) {
+	done = func() {}
 	switch contentpath.DeviceLocalSourceScheme(source) {
 	case contentpath.SchemeOnchfs:
 		o, ok := contentpath.ParseOnchfsSourceURL(source)
 		if !ok {
-			return nil, nil, fmt.Errorf("onchfs: not a device-local onchfs source")
+			return nil, nil, done, fmt.Errorf("onchfs: not a device-local onchfs source")
 		}
 		if m.onchfs == nil {
-			return nil, nil, fmt.Errorf("%w: onchfs", errNoResolver)
+			return nil, nil, done, fmt.Errorf("%w: onchfs", errNoResolver)
 		}
 		tree, err := m.onchfs.Resolve(ctx, o.Root, o.Chain)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, done, err
 		}
-		return onchfsResources(o, source, tree, freshUntil)
+		resources, blobs, err = onchfsResources(o, source, tree, freshUntil)
+		return resources, blobs, done, err
 	case contentpath.SchemeWeb3:
 		w, ok := contentpath.ParseWeb3SourceURL(source)
 		if !ok {
-			return nil, nil, fmt.Errorf("web3: not a device-local web3 source")
+			return nil, nil, done, fmt.Errorf("web3: not a device-local web3 source")
 		}
 		if m.web3 == nil {
-			return nil, nil, fmt.Errorf("%w: web3", errNoResolver)
+			return nil, nil, done, fmt.Errorf("%w: web3", errNoResolver)
 		}
 		// HasPath and HasQuery travel with the parts: manual mode sends
 		// mPathQuery verbatim, so whether the URL carried "/" and "?" at all
@@ -530,11 +639,14 @@ func (m *DeviceLocalMaterializer) resources(ctx context.Context, source string, 
 			HasQuery: w.HasQuery,
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, done, err
 		}
-		return web3Resources(w, source, work, freshUntil)
+		resources, blobs, err = web3Resources(w, source, work, freshUntil)
+		return resources, blobs, done, err
+	case contentpath.SchemeIPFS:
+		return m.ipfsWork(ctx, source)
 	}
-	return nil, nil, fmt.Errorf("device-local: %s is not a device-local source", truncateSourceForLog(source))
+	return nil, nil, done, fmt.Errorf("device-local: %s is not a device-local source", truncateSourceForLog(source))
 }
 
 // cleared reports a clear of source that started after barrier.
@@ -632,10 +744,10 @@ func (m *DeviceLocalMaterializer) deviceLocalRecords() []deviceLocalRecord {
 // check after SaveItem covers every order: a clear that started before the
 // check is seen and the record just saved is deleted again; one that starts
 // after it deletes the saved record itself.
-func (m *DeviceLocalMaterializer) write(rec *ItemRecord, blobs map[string][]byte, barrier uint64) error {
+func (m *DeviceLocalMaterializer) write(rec *ItemRecord, blobs map[string]blobBody, barrier uint64) error {
 	publish := func() error {
 		for _, body := range blobs {
-			if _, err := m.store.WriteBlob(bytes.NewReader(body), 0); err != nil {
+			if err := body.writeTo(m.store); err != nil {
 				return fmt.Errorf("device-local: writing a blob: %w", err)
 			}
 		}
@@ -652,7 +764,7 @@ func (m *DeviceLocalMaterializer) write(rec *ItemRecord, blobs map[string][]byte
 			if _, err := m.store.BlobSize(sha); err == nil {
 				continue
 			}
-			if _, err := m.store.WriteBlob(bytes.NewReader(body), 0); err != nil {
+			if err := body.writeTo(m.store); err != nil {
 				return fmt.Errorf("device-local: rewriting a missing blob: %w", err)
 			}
 		}
@@ -706,22 +818,44 @@ func (m *DeviceLocalMaterializer) prune(keep string) {
 // (see the comment at the top of this file), and the blobs they name by
 // sha256. Bodies are the plain bytes: a declared gzip content-encoding was
 // decoded when the tree was read, and Content-Encoding is never replayed.
-func onchfsResources(o contentpath.Onchfs, source string, tree *onchfs.Tree, freshUntil time.Time) ([]Resource, map[string][]byte, error) {
-	origin := o.Origin()
-	blobs := map[string][]byte{}
+func onchfsResources(o contentpath.Onchfs, source string, tree *onchfs.Tree, freshUntil time.Time) ([]Resource, map[string]blobBody, error) {
+	blobs := map[string]blobBody{}
+	files := make(map[string]treeFile, len(tree.Files))
+	for p, f := range tree.Files {
+		sum := sha256.Sum256(f.Plain)
+		sha := hex.EncodeToString(sum[:]) // the key WriteBlob stores it under
+		blobs[sha] = blobBody{bytes: f.Plain}
+		files[p] = treeFile{sha: sha, contentType: f.ContentType}
+	}
+	resources, err := treeResources(o.Origin(), o.Path, source, files, freshUntil)
+	if errors.Is(err, errNothingToOpen) {
+		return nil, nil, fmt.Errorf("%w: %w", onchfs.ErrNotFound, err)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return resources, blobs, nil
+}
+
+// treeFile is one file of a verified tree.
+type treeFile struct{ sha, contentType string }
+
+// errNothingToOpen reports a tree that holds no file at the entry path.
+var errNothingToOpen = errors.New("device-local: the tree has nothing to open")
+
+// treeResources maps the files of a verified tree served at origin to
+// resources, entryPath being the escaped path the source opens.
+func treeResources(origin, entryPath, source string, files map[string]treeFile, freshUntil time.Time) ([]Resource, error) {
 	byPath := map[string]Resource{}
-	paths := make([]string, 0, len(tree.Files))
-	for p := range tree.Files {
+	paths := make([]string, 0, len(files))
+	for p := range files {
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
 	for _, p := range paths {
-		f := tree.Files[p]
-		sum := sha256.Sum256(f.Plain)
-		sha := hex.EncodeToString(sum[:]) // the key WriteBlob stores it under
-		blobs[sha] = f.Plain
+		f := files[p]
 		byPath[p] = Resource{
-			URL: origin + "/" + escapeTreePath(p), Status: 200, SHA256: sha, ContentType: f.ContentType,
+			URL: origin + "/" + escapeTreePath(p), Status: 200, SHA256: f.sha, ContentType: f.contentType,
 			// The player probes a work's content type with a cross-origin
 			// HEAD from its own origin before mounting it.
 			Headers:    map[string]string{"Access-Control-Allow-Origin": "*"},
@@ -732,7 +866,7 @@ func onchfsResources(o contentpath.Onchfs, source string, tree *onchfs.Tree, fre
 	urls := map[string]bool{}
 	add := func(r Resource) {
 		// The virtual origin's complete response policy is synthesized here from
-		// the verified onchfs tree. No artist HTTP headers were discarded.
+		// the verified tree. No artist HTTP headers were discarded.
 		r.BrowserPolicyVersion = deviceLocalBrowserPolicyVersion
 		r.HeaderFields = []HeaderField{{Name: "Access-Control-Allow-Origin", Value: "*"}}
 		if r.ContentType != "" {
@@ -789,9 +923,9 @@ func onchfsResources(o contentpath.Onchfs, source string, tree *onchfs.Tree, fre
 	}
 
 	entry := entryURL(source)
-	target, err := url.PathUnescape(o.Path)
+	target, err := url.PathUnescape(entryPath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("onchfs: entry path %q: %w", o.Path, err)
+		return nil, fmt.Errorf("device-local: entry path %q: %w", entryPath, err)
 	}
 	rootFile, singleFile := byPath[""]
 	switch {
@@ -816,9 +950,9 @@ func onchfsResources(o contentpath.Onchfs, source string, tree *onchfs.Tree, fre
 		index.URL = slashed
 		add(index)
 	default:
-		return nil, nil, fmt.Errorf("%w: the tree has no %q to open", onchfs.ErrNotFound, entryFile(target))
+		return nil, fmt.Errorf("%w: no %q", errNothingToOpen, entryFile(target))
 	}
-	return resources, blobs, nil
+	return resources, nil
 }
 
 func hasPath(byPath map[string]Resource, p string) bool {

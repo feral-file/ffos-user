@@ -84,6 +84,20 @@ if [ -n "$first_blocking_line" ]; then
     fail "controld --no-block start (line $controld_line) must precede the first blocking service start (line $first_blocking_line): a failed blocking start aborts the script under set -e before recovery starts"
 fi
 
+# The IPFS node is never waited for, gives way to the artwork, and its socket
+# path is the one feral-controld dials (ipfs.DefaultSocketPath).
+ipfs_unit="$units_dir/feral-ipfs.service"
+ipfs_script="$user_root/scripts/start-ipfs.sh"
+assert_contains "$start_services" 'systemctl --user start --no-block "feral-ipfs.service"'
+assert_contains "$ipfs_unit" "RuntimeDirectory=feral-ipfs"
+assert_contains "$ipfs_unit" "MemoryMax="
+assert_contains "$ipfs_script" '${RUNTIME_DIRECTORY:?}/api.sock'
+assert_contains "$repo_root/components/feral-controld/ipfs/ipfs.go" '"feral-ipfs", "api.sock"'
+# No gateway is used or served, and nothing accepts a connection.
+assert_contains "$ipfs_script" "set_json HTTPRetrieval.Enabled false"
+assert_contains "$ipfs_script" '\"Gateway\":[],\"Swarm\":[]'
+assert_contains "$ipfs_script" "set_json AutoConf.Enabled false"
+
 # --- 3. chromium-ready.target stays a pure signal -----------------------------
 
 [ -f "$units_dir/chromium-ready.target" ] || fail "chromium-ready.target unit missing"

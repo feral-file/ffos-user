@@ -2,6 +2,7 @@
 #include "ff/media_kind.hpp"
 #include <filesystem>
 #include <iostream>
+#include <set>
 
 namespace {
 void check(bool condition,const char* reason){if(!condition)throw std::runtime_error(reason);}
@@ -101,10 +102,74 @@ void check_offline_slot_timing(const std::filesystem::path& directory) {
   }
 }
 }
+// A work read by its IPFS address can take minutes to arrive. The art on screen
+// stays, works that are ready go first, and waiting is never a failed load.
+void check_waiting_for_local_copies(const std::filesystem::path& directory) {
+  ff::Store store((directory / "local-wait.sqlite").string());
+  ff::Playback p(store);
+  std::set<std::string> stored;
+  p.set_local_ready([&](const std::string& source) { return stored.contains(source); });
+  auto tick = [&](int64_t now) { p.tick(now, now); };
+  auto local = [](const std::string& name) { return "https://" + name + ".ipfs.invalid/"; };
+  auto item = [&](const std::string& name) {
+    return ff::Json{{"source", "https://ipfs.io/ipfs/" + name}, {"ffLocalSource", local(name)}, {"duration", 10}};
+  };
+  // What the host does each time it looks for the selected work.
+  auto look = [&] {
+    const auto id = p.desired()->id;
+    if (!stored.contains(ff::loaded_item(p.desired()->item)["source"])) { p.awaiting_local(id); return false; }
+    p.local_found(id);
+    p.committed(id);
+    p.presented(id);
+    return true;
+  };
+  tick(0);
+  p.command("connectivity.set", {{"online", true}});
+  p.command("playback.replace", {{"playlist", {{"items", {item("a"), item("b"), item("c")}}}}});
+  check(p.desired()->item["source"] == "https://ipfs.io/ipfs/a", "A work keeps its own source");
+  stored.insert(local("a"));
+  check(look(), "A stored work plays at once");
+  const auto first = p.visible()->id;
+  tick(10000);
+  check(p.desired()->index == 1 && !look() && p.awaiting_local(), "The next work waits for its copy");
+  for (int64_t now = 11000; now <= 130000; now += 1000) { tick(now); look(); }
+  check(p.desired()->index == 1 && p.desired()->stage == "loading" && p.visible() && p.visible()->id == first,
+        "With nothing else ready the art on screen stays and no load deadline fires");
+  stored.insert(local("c"));
+  tick(140000);
+  check(p.desired()->index == 2 && p.visible()->id == first, "A work that is ready goes ahead of one that is not");
+  check(look() && !p.awaiting_local(), "The ready work is shown");
+  stored.insert(local("b"));
+  tick(150000); check(look() && p.desired()->index == 0, "The order goes on");
+  tick(160000); check(look() && p.desired()->index == 1, "And comes round to the work that was not ready");
+
+  p.command("playback.replace", {{"playlist", {{"items", {item("lost")}}}}});
+  check(!look(), "A lone work waits");
+  tick(400000); look();
+  tick(470000);
+  check(p.desired()->stage == "failed" && p.snapshot()["recovery"]["lastError"].get<std::string>().find("IPFS") != std::string::npos,
+        "After five minutes with nothing to show the viewer is told");
+  for (int64_t now = 471000; now < 2400000; now += 1000) { tick(now); if (p.desired()->stage == "loading") look(); }
+  check(p.desired()->stage == "failed", "The retries end");
+  stored.insert(local("lost"));
+  tick(2406000);
+  check(p.desired()->stage == "loading" && look(), "It plays when it arrives after all");
+
+  auto refused = [&](ff::Json value) {
+    auto bad = item("x");
+    bad["ffLocalSource"] = std::move(value);
+    try { p.command("playback.replace", {{"playlist", {{"items", {bad}}}}}); } catch (const ff::Error&) { return true; }
+    return false;
+  };
+  check(refused("https://example.org/") && refused(7) && refused("https://a.onchfs.invalid/"),
+        "Only an IPFS copy can stand in for a source");
+}
+
 int main(){
   auto directory=std::filesystem::temp_directory_path()/("ff-recovery-test-"+ff::uuid());
   std::filesystem::create_directory(directory);
   try{
+    check_waiting_for_local_copies(directory);
     ff::Store store((directory/"state.sqlite").string());ff::Playback p(store);
     auto expect_no_artwork=[&]{
       auto before=p.snapshot();bool refused=false;

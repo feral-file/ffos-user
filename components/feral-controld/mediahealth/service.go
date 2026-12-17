@@ -33,6 +33,8 @@ type Service struct {
 	now        func() time.Time
 	online     func() bool
 	replayable func(source string) bool
+	// localSource is Config.LocalSource; nil when nothing is read by address.
+	localSource func(source string) (string, bool)
 	// wallCapture judges the wall's own frame (wall_capture.go); nil when
 	// off. Set once at wiring, before the poller starts (SetWallCapture).
 	wallCapture *WallCapture
@@ -127,8 +129,12 @@ type Config struct {
 	// the hint would make the player skip a work that replay interception
 	// could have shown (the same reason the display request rescue exists).
 	Replayable func(source string) bool
-	Logger     *zap.Logger
-	Now        func() time.Time
+	// LocalSource, when set, names the source the device reads a work from
+	// itself by content address. Such a work has no origin to judge, so it is
+	// looked up, probed and recorded as held by the device (IsDeviceHeld).
+	LocalSource func(source string) (string, bool)
+	Logger      *zap.Logger
+	Now         func() time.Time
 }
 
 // New wires a Service. The lookahead's Run must be driven by the caller.
@@ -143,6 +149,7 @@ func New(cfg Config) *Service {
 		now:           cfg.Now,
 		online:        cfg.Online,
 		replayable:    cfg.Replayable,
+		localSource:   cfg.LocalSource,
 		inferredIndex: -1,
 	}
 	if s.logger == nil {
@@ -180,7 +187,21 @@ func (s *Service) Store() *Store { return s.store }
 
 // Preflight is the accept-time pass; see Prober.Preflight.
 func (s *Service) Preflight(ctx context.Context, sources []string) []ProbeResult {
-	return s.prober.Preflight(ctx, sources)
+	held := make([]string, len(sources))
+	for i, source := range sources {
+		held[i] = s.heldSource(source)
+	}
+	return s.prober.Preflight(ctx, held)
+}
+
+// heldSource is the source a work is judged under (Config.LocalSource).
+func (s *Service) heldSource(source string) string {
+	if s.localSource != nil {
+		if local, ok := s.localSource(source); ok {
+			return local
+		}
+	}
+	return source
 }
 
 // PlayerSupportsHints reports whether the installed player declares the
@@ -238,7 +259,7 @@ func (s *Service) HintArgument(items []dp1playlist.PlaylistItem) interface{} {
 	}
 	sources := make([]string, len(items))
 	for i := range items {
-		sources[i] = items[i].Source
+		sources[i] = s.heldSource(items[i].Source)
 	}
 	hints := s.Hints(sources)
 	// The pusher's belief of what the player holds: exactly what this push
@@ -254,7 +275,7 @@ func (s *Service) HintArgument(items []dp1playlist.PlaylistItem) interface{} {
 func (s *Service) ItemHealths(items []dp1playlist.PlaylistItem, skipped []int) []ItemHealth {
 	sources := make([]string, len(items))
 	for i := range items {
-		sources[i] = items[i].Source
+		sources[i] = s.heldSource(items[i].Source)
 	}
 	records, err := s.store.GetMany(sources)
 	if err != nil {
@@ -309,7 +330,7 @@ func skippedSet(skipped []int) map[int]bool {
 func (s *Service) Report(items []dp1playlist.PlaylistItem, skipped []int) ([]ReportItem, error) {
 	in := make([]ReportInput, len(items))
 	for i := range items {
-		in[i] = ReportInput{ID: items[i].ID, Title: items[i].Title, Source: items[i].Source}
+		in[i] = ReportInput{ID: items[i].ID, Title: items[i].Title, Source: s.heldSource(items[i].Source)}
 	}
 	rows, err := s.store.Report(in)
 	if err != nil {
@@ -333,7 +354,7 @@ func (s *Service) Report(items []dp1playlist.PlaylistItem, skipped []int) ([]Rep
 func (s *Service) ObservePlayback(items []dp1playlist.PlaylistItem, index int, renderStatus *int, outcomes *Outcomes) {
 	sources := make([]string, len(items))
 	for i := range items {
-		sources[i] = items[i].Source
+		sources[i] = s.heldSource(items[i].Source)
 	}
 	if s.lookahead != nil {
 		s.lookahead.Observe(sources, index)
@@ -396,7 +417,7 @@ func (s *Service) ObservePlayback(items []dp1playlist.PlaylistItem, index int, r
 // rules and into the store, and reports whether it counted toward a
 // verdict. Caller holds s.mu.
 func (s *Service) applyEntry(o Outcome, online bool) bool {
-	if contentpath.IsDeviceLocalSource(o.Source) {
+	if contentpath.IsDeviceLocalSource(s.heldSource(o.Source)) {
 		// A device-local work (onchfs, web3) plays only once the device has
 		// resolved it from chain (offlinecache's materializers); until then
 		// the player fails it for want of bytes, not because the work is

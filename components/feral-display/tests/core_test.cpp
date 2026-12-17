@@ -17,6 +17,12 @@ ff::Json playlist() { return {{"id", "test"}, {"title", "Two occurrences"}, {"it
 int main(int argc, char** argv) {
   try {
     check(argc == 2, "Fixture path required"); std::ifstream f(argv[1]); auto fixtures = ff::Json::parse(f);
+    for (const auto* host : {"abc.onchfs", "c0.1.web3", "bafy.ipfs"}) {
+      const auto source = "https://" + std::string(host) + ".invalid/work.png?v=1";
+      check(ff::virtual_cache_source(source), "Every scheme controld reads is served from the store");
+      check(ff::isolated_source(source) == (source.find("onchfs") != source.npos), "Only a chain tree runs without a network");
+      check(ff::addressed_source(source) == (source.find(".ipfs.") != source.npos), "IPFS sources are told apart");
+    }
     check(ff::virtual_cache_source("https://abc.onchfs.invalid/work.png")&&!ff::virtual_cache_source("https://abc.onchfs.invalid.evil/work.png"),"Virtual chain sources always use the owned cache broker");
     check(ff::native_media({{"source","https://example.org/movie.MP4?token=x"}}),"MP4 uses native media despite query");
     check(ff::native_media({{"source","https://example.org/opaque"},{"mimeType","video/mp4"}}),"MIME-resolved video uses native media");

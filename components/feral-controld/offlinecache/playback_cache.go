@@ -48,7 +48,7 @@ func (p *playbackCache) protectedKeys() map[string]bool {
 	keys := make(map[string]bool, len(p.sources))
 	for _, source := range p.sources {
 		if source != "" {
-			keys[SourceKey(source)] = true
+			keys[SourceKey(p.heldSource(source))] = true
 		}
 	}
 	return keys
@@ -83,13 +83,27 @@ func (p *playbackCache) completed(source string, err error) {
 	p.attempts[key] = attempt
 }
 
+// heldSource is the source the store keeps source's playing copy under. An
+// IPFS work plays from the copy read by its address, unless the user
+// downloaded it under its own source (DeviceLocalMaterializer.LocalSource).
+func (p *playbackCache) heldSource(source string) string {
+	local, ok := contentpath.IPFSLocalSource(source)
+	if !ok {
+		return source
+	}
+	if rec, err := p.s.store.LoadItem(SourceKey(source)); err == nil && rec != nil && !rec.Automatic {
+		return source
+	}
+	return local
+}
+
 func (p *playbackCache) currentKey() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.ready || len(p.sources) == 0 || p.sources[p.index] == "" {
 		return ""
 	}
-	return SourceKey(p.sources[p.index])
+	return SourceKey(p.heldSource(p.sources[p.index]))
 }
 
 func (p *playbackCache) observe(items []dp1playlist.PlaylistItem, index int, ready bool) {
@@ -169,9 +183,10 @@ func (p *playbackCache) prepare(ctx context.Context) {
 	now := p.s.clock.Now()
 	if touch {
 		// An expired automatic entry is not what rendered; the network was.
-		rec, err := p.s.store.LoadItem(SourceKey(current))
+		key := SourceKey(p.heldSource(current))
+		rec, err := p.s.store.LoadItem(key)
 		if err == nil && rec.freshForPlayback(now) {
-			err = p.s.store.TouchItem(SourceKey(current), now)
+			err = p.s.store.TouchItem(key, now)
 		}
 		if err != nil && !errors.Is(err, ErrItemNotFound) {
 			p.s.logger.Warn("automatic cache: recording playback failed", zap.Error(err))
@@ -184,6 +199,9 @@ func (p *playbackCache) prepare(ctx context.Context) {
 		if source == "" || p.s.ClearedSinceBarrier("", barrier, source) {
 			continue
 		}
+		if contentpath.IsDeviceLocalSource(p.heldSource(source)) {
+			continue // written by its materializer, never captured
+		}
 		key := SourceKey(source)
 		rec, loadErr := p.s.store.LoadItem(key)
 		if loadErr == nil && rec.freshForPlayback(now) {
@@ -195,9 +213,6 @@ func (p *playbackCache) prepare(ctx context.Context) {
 			}
 			p.mu.Unlock()
 			continue
-		}
-		if contentpath.IsDeviceLocalSource(source) {
-			continue // written by its materializer, never captured
 		}
 		p.mu.Lock()
 		if p.generation != generation {

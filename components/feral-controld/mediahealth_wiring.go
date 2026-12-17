@@ -51,7 +51,7 @@ const mediaHealthMinFreeBytes = offlinecache.DefaultMinFreeDiskBytes
 //
 // overrideActive says the kiosk interceptor runs and will load a work
 // through the fallback gateway the probe found serving it.
-func wireMediaHealth(cfg config.MediaHealthConfig, rewriter *uarewrite.Policy, overrideActive bool, kioskUA func() string, online func() bool, replayable func(string) bool, pushHints mediahealth.HintSender, logger *zap.Logger) (*mediahealth.Service, *mediahealth.Lookahead, *mediahealth.HintPusher) {
+func wireMediaHealth(cfg config.MediaHealthConfig, rewriter *uarewrite.Policy, overrideActive bool, kioskUA func() string, online func() bool, replayable func(string) bool, localSource func(string) (string, bool), pushHints mediahealth.HintSender, logger *zap.Logger) (*mediahealth.Service, *mediahealth.Lookahead, *mediahealth.HintPusher) {
 	gateways := mediahealth.NewGateways(cfg.IPFSGateways, cfg.ArweaveGateways)
 	if cfg.Disabled {
 		logger.Warn("media health disabled by config; display requests are forwarded unprobed and carry no hints")
@@ -116,14 +116,15 @@ func wireMediaHealth(cfg config.MediaHealthConfig, rewriter *uarewrite.Policy, o
 		pusher = &mediahealth.HintPusher{Send: pushHints, Supported: contract.SupportsHintPush, Logger: logger}
 	}
 	svc := mediahealth.New(mediahealth.Config{
-		Store:      store,
-		Prober:     prober,
-		Contract:   contract,
-		Lookahead:  lookahead,
-		Pusher:     pusher,
-		Online:     online,
-		Replayable: replayable,
-		Logger:     logger,
+		Store:       store,
+		Prober:      prober,
+		Contract:    contract,
+		Lookahead:   lookahead,
+		Pusher:      pusher,
+		Online:      online,
+		Replayable:  replayable,
+		LocalSource: localSource,
+		Logger:      logger,
 	})
 	count, _ := store.Count()
 	logger.Info("media health store opened",

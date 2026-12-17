@@ -359,7 +359,9 @@ std::optional<FrameSubmission> Presentation::draw(const Surface* artwork, const 
   // The cover also goes over the outgoing work while
   // the selected work has no frame to present. Failure cards, setup and
   // pairing panels, the rejection notice and sleep all take precedence.
-  const bool loading=playback.desired() && !overlay_panel && !playback.display_rejected() &&
+  // A work still being fetched by its address can take minutes: the art on
+  // screen stays uncovered until there is something to load.
+  const bool loading=playback.desired() && !overlay_panel && !(artwork && playback.awaiting_local()) && !playback.display_rejected() &&
                      playback.state()["sleeping"]==false &&
                      (!artwork ||
                       (!work_ready && (awaiting_frame(*playback.desired()) ||

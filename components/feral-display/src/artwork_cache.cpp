@@ -61,7 +61,7 @@ bool http_url(const std::string& url) {
     std::transform(host.begin(), host.end(), host.begin(), [](unsigned char c){ return g_ascii_tolower(c); });
     if (host.ends_with('.')) host.pop_back();
     eligible = host != "localhost" && !host.ends_with(".localhost") && host != "[::1]" &&
-               !host.starts_with("127.") && host != "ff-player.internal" && !host.ends_with(".onchfs.invalid");
+               !host.starts_with("127.") && host != "ff-player.internal" && !host.ends_with(".invalid");
   }
   curl_free(name);
   curl_url_cleanup(parsed);
