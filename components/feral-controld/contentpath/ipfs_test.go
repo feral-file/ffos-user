@@ -54,6 +54,20 @@ func TestIPFSSourceRoundTrips(t *testing.T) {
 	}
 }
 
+// The CID in the host names the work; the path stays inside it (PR #606 F6).
+func TestIPFSHostCIDKeepsItsWholePath(t *testing.T) {
+	const other = "bafybeicv3y2hxzao6arvz64vkrviw4ghzrzowsx2kgyfzdqpjajjfuoptm"
+	want := "https://" + tramaV1 + ".ipfs.invalid/ipfs/" + other + "/art.png"
+	for _, raw := range []string{"https://" + tramaV1 + ".ipfs.dweb.link/ipfs/" + other + "/art.png", want} {
+		if got, ok := contentpath.IPFSLocalSource(raw); !ok || got != want {
+			t.Errorf("IPFSLocalSource(%q) = %q, %v; want %q", raw, got, ok, want)
+		}
+	}
+	if got, _ := contentpath.IPFSLocalSource("https://cdn.ipfs.example/ipfs/" + other + "/art.png"); got != "https://"+other+".ipfs.invalid/art.png" {
+		t.Errorf("a host that names no CID is a path gateway: %q", got)
+	}
+}
+
 func TestIPFSRefusesWhatItCannotName(t *testing.T) {
 	sha512 := "f0170134" + "0" + strings.Repeat("ab", 64) // too long for a host label, and malformed besides
 	for _, raw := range []string{

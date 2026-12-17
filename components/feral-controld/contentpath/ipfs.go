@@ -74,13 +74,16 @@ func ParseIPFS(raw string) (IPFSRef, bool) {
 		if authority == "" || strings.Contains(authority, "@") {
 			return IPFSRef{}, false
 		}
+		// The host first: under <cid>.ipfs.<host> the whole path is inside
+		// that CID, even one that itself begins /ipfs/<another cid>.
+		label, parent, _ := strings.Cut(strings.ToLower(authority), ".")
+		if strings.HasPrefix(parent, "ipfs.") && IsCID(label) {
+			cid, path = label, "/"+after
+			break
+		}
 		var ok bool
 		if cid, path, ok = IPFS("/" + after); !ok {
-			label, parent, _ := strings.Cut(strings.ToLower(authority), ".")
-			if !strings.HasPrefix(parent, "ipfs.") {
-				return IPFSRef{}, false
-			}
-			cid, path = label, "/"+after
+			return IPFSRef{}, false
 		}
 	default:
 		return IPFSRef{}, false

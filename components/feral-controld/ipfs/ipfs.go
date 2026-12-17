@@ -25,6 +25,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -251,13 +252,25 @@ func (r *Reader) fetch(ctx context.Context, w *watch, room *claim, ref contentpa
 	if err != nil {
 		return nil, err
 	}
-	folder := needsFolder(target, contentType)
-	if !folder && target != "" && strings.HasPrefix(contentType, "image/svg+xml") {
-		if folder, err = r.svgNamesFiles(ctx, w, full); err != nil {
+	if target != "" && strings.HasPrefix(contentType, "image/svg+xml") {
+		names, err := r.svgNamesFiles(ctx, w, full)
+		if err != nil {
 			return nil, err
 		}
+		if names {
+			tree, err := r.get(ctx, w, room, root, dir, true, "")
+			if !errors.Is(err, ErrTooLarge) {
+				return tree, err
+			}
+			// What the drawing names is a guess, and it can sit in a folder
+			// of thousands: rather it alone than not at all.
+			room.sub(room.n)
+			if err := empty(dir); err != nil {
+				return nil, err
+			}
+		}
 	}
-	if target != "" && folder {
+	if target != "" && needsFolder(target, contentType) {
 		return r.get(ctx, w, room, root, dir, true, "")
 	}
 	if st.Size > r.limits.MaxFileBytes {
@@ -276,10 +289,11 @@ func needsFolder(name, contentType string) bool {
 // is taken to name some.
 const maxSVGScan = 8 << 20
 
-// svgReference finds what an SVG can load another file with: an href or src, a
-// CSS url(), an @import, or a script, which can load anything. References
+// svgReference finds what an SVG can load another file with: a script, which
+// can load anything and captures nothing, an @import, an href or src, or a CSS
+// url(). References
 // inside the file (#id), inlined (data:) and to other hosts are not siblings.
-var svgReference = regexp.MustCompile(`(?i)<script|@import|(?:href|src)\s*=\s*["']\s*([^"'#\s][^"']*)|url\(\s*["']?\s*([^"'#)\s][^"')]*)`)
+var svgReference = regexp.MustCompile(`(?i)<script|@import\s+(?:url\(\s*)?["']?\s*([^"')\s;]+)|(?:href|src)\s*=\s*["']\s*([^"'#\s][^"']*)|url\(\s*["']?\s*([^"'#)\s][^"')]*)`)
 
 // hasHost matches a reference that names its own scheme or host.
 var hasHost = regexp.MustCompile(`(?i)^(?:[a-z][a-z0-9+.-]*:|//)`)
@@ -298,11 +312,23 @@ func (r *Reader) svgNamesFiles(ctx context.Context, w *watch, p string) (bool, e
 		return true, nil
 	}
 	for _, m := range svgReference.FindAllSubmatch(b, -1) {
-		if ref := append(m[1], m[2]...); len(ref) == 0 || !hasHost.Match(ref) {
+		if ref := slices.Concat(m[1:]...); len(ref) == 0 || !hasHost.Match(ref) {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// empty removes what a fetch left in dir.
+func empty(dir string) error {
+	entries, err := os.ReadDir(dir)
+	for _, e := range entries {
+		err = errors.Join(err, os.Remove(filepath.Join(dir, e.Name())))
+	}
+	if err != nil {
+		return fmt.Errorf("ipfs: emptying the staging folder: %w", err)
+	}
+	return nil
 }
 
 type stat struct {
