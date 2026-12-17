@@ -192,7 +192,11 @@ class Playback {
   std::optional<int64_t> local_wait_started_;
   int64_t local_scan_at_ = 0;
   std::function<bool(const std::string&)> local_ready_;
-  bool select_ready();
+  // Items given up on because their copy never came, not because they failed
+  // to play: these are worth another try once it does.
+  std::set<int> unarrived_items_;
+  // Selects the next item that can load now. wrap ignores "loop: none".
+  bool select_ready(bool wrap = false);
   bool clock_started_ = false;
   int64_t rejection_until_ = 0;
   uint64_t rejection_generation_ = 0;

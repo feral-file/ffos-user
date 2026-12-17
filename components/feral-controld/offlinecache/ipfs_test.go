@@ -33,6 +33,8 @@ type fakeIPFS struct {
 	err   error
 	order []string
 	gate  chan struct{}
+	// full, when set, is asked before each read and may refuse it.
+	full func() error
 }
 
 func (f *fakeIPFS) Fetch(ctx context.Context, ref contentpath.IPFSRef, dir string) (*ipfs.Tree, error) {
@@ -46,6 +48,9 @@ func (f *fakeIPFS) Fetch(ctx context.Context, ref contentpath.IPFSRef, dir strin
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
+	}
+	if err == nil && f.full != nil {
+		err = f.full()
 	}
 	if err != nil {
 		return nil, err
@@ -225,4 +230,39 @@ func TestIPFSFailureIsTriedAgainWhileItCouldWork(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A full disk gives way to the work on the playlist, oldest played first, and
+// only as far as it has to (PR #606 review F2).
+func TestIPFSMakesRoomByDroppingOlderWorks(t *testing.T) {
+	store, _ := newTestStore(t)
+	reader := &fakeIPFS{files: map[string]string{"index.html": "0123456789"}}
+	m := newTestMaterializer(t, store, nil, offlinecache.DeviceLocalMaterializerConfig{IPFS: reader, StagingDir: t.TempDir()})
+	source := func(q string) string { return "ipfs://" + ipfsCID + "/?" + q }
+	has := func(q string) bool {
+		_, err := store.LoadItem(offlinecache.SourceKey(ipfsLocal(t, source(q))))
+		return err == nil
+	}
+	for _, q := range []string{"oldest", "older", "shown"} {
+		m.Ensure(t.Context(), []dp1playlist.PlaylistItem{{Source: source(q)}}, 0)
+		m.DrainForTest()
+		require.True(t, has(q))
+	}
+	reader.full = func() error {
+		if has("oldest") {
+			return &ipfs.DiskFullError{Need: 10}
+		}
+		return nil
+	}
+	m.Ensure(t.Context(), []dp1playlist.PlaylistItem{{Source: source("shown")}, {Source: source("new")}}, 0)
+	m.DrainForTest()
+	assert.True(t, has("new"), "without waiting for a retry")
+	assert.False(t, has("oldest"))
+	assert.True(t, has("older"), "no more than needed")
+
+	reader.full = func() error { return &ipfs.DiskFullError{Need: 1 << 40} }
+	m.Ensure(t.Context(), []dp1playlist.PlaylistItem{{Source: source("shown")}, {Source: source("new")}, {Source: source("huge")}}, 0)
+	m.DrainForTest()
+	assert.True(t, has("shown") && has("new"), "the playlist's own works are never dropped")
+	assert.False(t, has("huge"))
 }

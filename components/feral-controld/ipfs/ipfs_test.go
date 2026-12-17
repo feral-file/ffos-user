@@ -183,6 +183,44 @@ func TestFetchHoldsTheLimits(t *testing.T) {
 	require.ErrorIs(t, err, ErrDiskFull)
 }
 
+// Fetches that run together share one disk: what one was promised is not free
+// for the next, until it is written or given back (PR #606 review F1).
+func TestFetchesTogetherKeepTheReserve(t *testing.T) {
+	l := DefaultLimits
+	l.MinFreeBytes = 1000
+	body := strings.Repeat("x", 100)
+	r := testReader(t, &node{files: []entry{{"clip.mp4", body}}}, l)
+	r.free = func(string) (int64, error) { return 1000 + 2*100 + 50, nil } // room for one, staged and stored
+	first, err := fetch(t, r, "/clip.mp4")
+	require.NoError(t, err)
+	assert.EqualValues(t, 100, r.claimed, "the store's copy is still to come")
+	_, err = fetch(t, r, "/clip.mp4")
+	var full *DiskFullError
+	require.ErrorAs(t, err, &full)
+	assert.EqualValues(t, 50, full.Need)
+	assert.EqualValues(t, 100, r.claimed, "a refused fetch holds nothing")
+	first.Release()
+	first.Release()
+	assert.Zero(t, r.claimed)
+	_, err = fetch(t, r, "/clip.mp4")
+	require.NoError(t, err)
+}
+
+// The node and the rest of the device write too, so a long write looks again.
+func TestFetchStopsWhenTheDiskFillsMeanwhile(t *testing.T) {
+	r := testReader(t, &node{files: []entry{{"clip.mp4", strings.Repeat("x", spaceCheckBytes+1)}}}, DefaultLimits)
+	looks := 0
+	r.free = func(string) (int64, error) {
+		if looks++; looks == 1 {
+			return 1 << 50, nil
+		}
+		return DefaultLimits.MinFreeBytes - 1, nil
+	}
+	_, err := fetch(t, r, "/clip.mp4")
+	require.ErrorIs(t, err, ErrDiskFull)
+	assert.Zero(t, r.claimed)
+}
+
 // The content is untrusted: its names never choose where a file lands.
 func TestFetchRefusesNamesThatLeaveTheWork(t *testing.T) {
 	for _, name := range []string{root + "/../../evil", root + "//x", root + "/a/../b", "loose"} {

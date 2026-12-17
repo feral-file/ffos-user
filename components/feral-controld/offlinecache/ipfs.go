@@ -205,9 +205,14 @@ func (m *DeviceLocalMaterializer) ipfsWork(ctx context.Context, source string) (
 			m.logger.Warn("device-local: removing staged files failed", zap.Error(err))
 		}
 	}
-	tree, err := m.ipfs.Fetch(ctx, ref, dir)
+	tree, err := m.fetchWithRoom(ctx, ref, source, dir)
 	if err != nil {
-		return nil, nil, done, err //nolint:wrapcheck // already names itself
+		return nil, nil, done, err
+	}
+	removeStaged := done
+	done = func() {
+		removeStaged()
+		tree.Release()
 	}
 	blobs = make(map[string]blobBody, len(tree.Files))
 	files := make(map[string]treeFile, len(tree.Files))
@@ -217,6 +222,56 @@ func (m *DeviceLocalMaterializer) ipfsWork(ctx context.Context, source string) (
 	}
 	resources, err = treeResources(ref.Origin(), ref.Path, source, files, ipfsFreshUntil)
 	return resources, blobs, done, err
+}
+
+// ipfsReclaimRounds bounds how often one read makes room and starts again.
+// What was already read comes back from the node's own cache.
+const ipfsReclaimRounds = 3
+
+// fetchWithRoom fetches ref, dropping older works while the disk is too full
+// for it: oldest played first, never one the current playlist shows.
+func (m *DeviceLocalMaterializer) fetchWithRoom(ctx context.Context, ref contentpath.IPFSRef, source, dir string) (*ipfs.Tree, error) {
+	for round := 0; ; round++ {
+		tree, err := m.ipfs.Fetch(ctx, ref, dir)
+		var full *ipfs.DiskFullError
+		if !errors.As(err, &full) || round == ipfsReclaimRounds || !m.reclaim(full.Need, SourceKey(source)) {
+			return tree, err //nolint:wrapcheck // already names itself
+		}
+		// The reader needs an empty folder.
+		if err := os.RemoveAll(dir); err != nil {
+			return nil, fmt.Errorf("ipfs: emptying the staging folder: %w", err)
+		}
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("ipfs: creating a staging folder: %w", err)
+		}
+	}
+}
+
+// reclaim evicts records until about need bytes are free again, and reports
+// whether it evicted any.
+func (m *DeviceLocalMaterializer) reclaim(need int64, keep string) bool {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	m.mu.Lock()
+	protected := m.protected
+	m.mu.Unlock()
+	evicted := false
+	for _, r := range m.deviceLocalRecords() {
+		if need <= 0 {
+			break
+		}
+		if r.key == keep || protected[r.key] {
+			continue
+		}
+		if err := m.evict(r.source); err != nil {
+			m.logger.Warn("device-local: evicting a record to make room failed", zap.Error(err))
+			break
+		}
+		m.logger.Info("device-local: evicted an older work to make room", zap.String("source", truncateSourceForLog(r.source)))
+		need -= r.bytes
+		evicted = true
+	}
+	return evicted
 }
 
 func ipfsResult(err error) string {

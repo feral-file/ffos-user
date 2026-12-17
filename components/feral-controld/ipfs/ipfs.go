@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -48,6 +49,16 @@ var (
 	// ErrDiskFull: fetching on would take the space the device keeps free.
 	ErrDiskFull = errors.New("ipfs: not enough free space")
 )
+
+// DiskFullError is ErrDiskFull with how much more room the work needs.
+type DiskFullError struct{ Need int64 }
+
+func (e *DiskFullError) Error() string {
+	return fmt.Sprintf("%s: %d more bytes needed", ErrDiskFull, e.Need)
+}
+
+// Is makes errors.Is(err, ErrDiskFull) hold.
+func (e *DiskFullError) Is(target error) bool { return target == ErrDiskFull }
 
 // Limits bound one work. The address is untrusted input: without them one
 // playlist item could fill the disk.
@@ -95,6 +106,17 @@ type File struct {
 // "" when the CID itself is a file.
 type Tree struct {
 	Files map[string]File
+	// release gives back the room held for the store's copy.
+	release func()
+}
+
+// Release says the files have been taken or are no longer wanted. Until then
+// their room counts as used for every other fetch.
+func (t *Tree) Release() {
+	if t != nil && t.release != nil {
+		t.release()
+		t.release = nil
+	}
 }
 
 // Reader reads works through one node.
@@ -102,6 +124,68 @@ type Reader struct {
 	client *http.Client
 	limits Limits
 	free   func(dir string) (int64, error)
+
+	// claimed is room promised to fetches that is not yet on the disk, over
+	// every fetch in flight: free space alone would admit them all against
+	// the same bytes.
+	mu      sync.Mutex
+	claimed int64
+}
+
+// claim is one fetch's share of Reader.claimed.
+type claim struct {
+	r *Reader
+	n int64
+}
+
+// add claims n bytes, or reports how many are missing.
+func (c *claim) add(dir string, n int64) error {
+	c.r.mu.Lock()
+	defer c.r.mu.Unlock()
+	free, err := c.r.free(dir)
+	if err != nil {
+		return fmt.Errorf("ipfs: checking free space: %w", err)
+	}
+	if short := c.r.limits.MinFreeBytes + c.r.claimed + n - free; short > 0 {
+		return &DiskFullError{Need: short}
+	}
+	c.r.claimed += n
+	c.n += n
+	return nil
+}
+
+// sub gives back n bytes, which are on the disk now or not needed.
+func (c *claim) sub(n int64) {
+	c.r.mu.Lock()
+	c.r.claimed -= n
+	c.n -= n
+	c.r.mu.Unlock()
+}
+
+// spaceCheckBytes is how often a write looks at the disk again: the node and
+// the rest of the device write too, and no claim covers them.
+const spaceCheckBytes = 32 << 20
+
+// guardedWriter stops a write that reaches the space the device keeps free.
+type guardedWriter struct {
+	w     io.Writer
+	r     *Reader
+	dir   string
+	since int64
+}
+
+func (g *guardedWriter) Write(b []byte) (int, error) {
+	if g.since += int64(len(b)); g.since >= spaceCheckBytes {
+		g.since = 0
+		free, err := g.r.free(g.dir)
+		if err != nil {
+			return 0, fmt.Errorf("checking free space: %w", err)
+		}
+		if short := g.r.limits.MinFreeBytes - free; short > 0 {
+			return 0, &DiskFullError{Need: short + spaceCheckBytes}
+		}
+	}
+	return g.w.Write(b) //nolint:wrapcheck // io.Writer passes the error through
 }
 
 // NewReader returns a reader over the node's API socket.
@@ -127,7 +211,13 @@ func (r *Reader) Fetch(ctx context.Context, ref contentpath.IPFSRef, dir string)
 	defer cancel(nil)
 	w := &watch{timer: time.AfterFunc(r.limits.Stall, func() { cancel(ErrStalled) }), stall: r.limits.Stall}
 	defer w.timer.Stop()
-	tree, err := r.fetch(ctx, w, ref, dir)
+	room := &claim{r: r}
+	tree, err := r.fetch(ctx, w, room, ref, dir)
+	if err != nil {
+		room.sub(room.n)
+	} else {
+		tree.release = func() { room.sub(room.n) }
+	}
 	// The HTTP client reports a canceled request, not why.
 	if cause := context.Cause(ctx); err != nil && errors.Is(cause, ErrStalled) {
 		return nil, fmt.Errorf("%w for %s", ErrStalled, r.limits.Stall)
@@ -135,7 +225,7 @@ func (r *Reader) Fetch(ctx context.Context, ref contentpath.IPFSRef, dir string)
 	return tree, err
 }
 
-func (r *Reader) fetch(ctx context.Context, w *watch, ref contentpath.IPFSRef, dir string) (*Tree, error) {
+func (r *Reader) fetch(ctx context.Context, w *watch, room *claim, ref contentpath.IPFSRef, dir string) (*Tree, error) {
 	target, err := url.PathUnescape(ref.Path)
 	if err != nil {
 		return nil, fmt.Errorf("%w: path %q", ErrNotFound, ref.Path)
@@ -152,19 +242,19 @@ func (r *Reader) fetch(ctx context.Context, w *watch, ref contentpath.IPFSRef, d
 		if _, err := r.stat(ctx, w, path.Join(full, "index.html")); err != nil {
 			return nil, err
 		}
-		return r.get(ctx, w, root, dir, true, "")
+		return r.get(ctx, w, room, root, dir, true, "")
 	}
 	contentType, err := r.contentType(ctx, w, full, target)
 	if err != nil {
 		return nil, err
 	}
 	if target != "" && needsFolder(target, contentType) {
-		return r.get(ctx, w, root, dir, true, "")
+		return r.get(ctx, w, room, root, dir, true, "")
 	}
 	if st.Size > r.limits.MaxFileBytes {
 		return nil, fmt.Errorf("%w: %d bytes", ErrTooLarge, st.Size)
 	}
-	return r.get(ctx, w, full, dir, false, target)
+	return r.get(ctx, w, room, full, dir, false, target)
 }
 
 // needsFolder reports whether a file opens others beside it.
@@ -212,7 +302,7 @@ func (r *Reader) contentType(ctx context.Context, w *watch, p, name string) (str
 // get reads p as a tar stream, which carries one file or a whole folder in a
 // single request, and writes each file into dir under a generated name: the
 // names in the content are untrusted and never reach the file system.
-func (r *Reader) get(ctx context.Context, w *watch, p, dir string, folder bool, key string) (*Tree, error) {
+func (r *Reader) get(ctx context.Context, w *watch, room *claim, p, dir string, folder bool, key string) (*Tree, error) {
 	resp, err := r.request(ctx, w, "get", url.Values{"arg": {p}, "archive": {"true"}})
 	if err != nil {
 		return nil, err
@@ -257,7 +347,7 @@ func (r *Reader) get(ctx context.Context, w *watch, p, dir string, folder bool, 
 			return nil, fmt.Errorf("%w: past %d bytes", ErrTooLarge, left)
 		}
 		left -= h.Size
-		f, err := r.store(tr, filepath.Join(dir, fmt.Sprintf("%d", paths)), name, h.Size)
+		f, err := r.store(tr, room, filepath.Join(dir, fmt.Sprintf("%d", paths)), name, h.Size)
 		if err != nil {
 			return nil, err
 		}
@@ -278,14 +368,11 @@ func (r *Reader) get(ctx context.Context, w *watch, p, dir string, folder bool, 
 }
 
 // store writes one file, hashing it as the offline store will name it.
-func (r *Reader) store(src io.Reader, disk, name string, size int64) (File, error) {
-	free, err := r.free(filepath.Dir(disk))
-	if err != nil {
-		return File{}, fmt.Errorf("ipfs: checking free space: %w", err)
-	}
+func (r *Reader) store(src io.Reader, room *claim, disk, name string, size int64) (File, error) {
+	dir := filepath.Dir(disk)
 	// Twice: the offline store takes its own copy before this one goes.
-	if free-2*size < r.limits.MinFreeBytes {
-		return File{}, ErrDiskFull
+	if err := room.add(dir, 2*size); err != nil {
+		return File{}, err
 	}
 	out, err := os.OpenFile(disk, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // a name generated under our own directory
 	if err != nil {
@@ -293,13 +380,14 @@ func (r *Reader) store(src io.Reader, disk, name string, size int64) (File, erro
 	}
 	head := &headWriter{}
 	sum := sha256.New()
-	n, err := io.Copy(io.MultiWriter(out, sum, head), src)
+	n, err := io.Copy(io.MultiWriter(&guardedWriter{w: out, r: r, dir: dir}, sum, head), src)
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		return File{}, fmt.Errorf("ipfs: staging a file: %w", err)
 	}
+	room.sub(size) // this copy is on the disk now
 	t := typeByExtension(name)
 	if t == "" {
 		t = sniff(head.b)

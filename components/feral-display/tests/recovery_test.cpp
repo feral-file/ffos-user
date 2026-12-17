@@ -155,6 +155,27 @@ void check_waiting_for_local_copies(const std::filesystem::path& directory) {
   tick(2406000);
   check(p.desired()->stage == "loading" && look(), "It plays when it arrives after all");
 
+  // Both give up with neither here. Whichever arrives first plays, though the
+  // list stopped on the other.
+  for (const auto* loop : {"playlist", "none"}) {
+    int64_t now = 3000000;
+    if (std::string(loop) == "none") now = 8000000;
+    tick(now);
+    const auto a = std::string("late-a-") + loop, b = std::string("late-b-") + loop;
+    p.command("playback.replace", {{"playlist", {{"items", {item(a), item(b)}}}}});
+    p.command("playback.mode", {{"loop", loop}});
+    for (const auto end = now + 3000000; now < end; now += 1000) {
+      tick(now);
+      if (p.desired()->stage == "loading") look();
+    }
+    check(p.desired()->stage == "failed", "Both works are given up on");
+    const bool on_b = p.desired()->index == 1;
+    stored.insert(local(on_b ? a : b));
+    tick(now += 6000);
+    check(p.desired()->index == (on_b ? 0 : 1) && p.desired()->stage == "loading" && look(),
+          "The other work plays when its copy arrives");
+  }
+
   auto refused = [&](ff::Json value) {
     auto bad = item("x");
     bad["ffLocalSource"] = std::move(value);
