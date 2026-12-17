@@ -4,8 +4,10 @@ controld reads an `ipfs://<cid>[/<path>]` work itself, checks every block
 against the CID, and serves it from the offline cache under
 `https://<cid>.ipfs.invalid/…`. Not released.
 
-Gateway links (`https://host/ipfs/<cid>…`) are **not** covered: the kiosk still
-loads them from their gateway and trusts what it sends.
+A gateway link (`https://<host>/ipfs/<cid>…` or `https://<cid>.ipfs.<host>…`)
+is read the same way, by its CID with the host ignored, when
+`ipfs.readGatewayLinks` is on. It is off by default: such a link is then loaded
+from its gateway and the device trusts what it sends.
 
 ## What is checked
 
@@ -34,8 +36,8 @@ directory, and absolute `/ipfs/…` URLs inside a page, do not resolve.
 | file bytes per work | 1 GiB, read to disk (ar:// stays 16 MiB, in memory) |
 | files per directory work | 2000 |
 | one CAR block | 4 MiB |
-| silence from a gateway | 20 s, then the next one |
-| whole read | the materializer's 10 min |
+| silence from a gateway | 60 s, then the next one |
+| whole read | 2 h backstop; a read that keeps receiving is not cut off |
 
 Also refused: hashes other than sha2-256 and identity, codecs other than raw
 and dag-pb, symlinks, entry names that are empty, `.`, `..` or contain `/`.
@@ -47,11 +49,15 @@ Blocks and assembled files are written under `<cache root>/ipfs-tmp` (not
 twice the work's size there, plus the stored copy. That directory is emptied at
 start. Replay still loads a blob whole when it serves it through the browser.
 
+A work near its 30-day expiry is not fetched again: the stored files are hashed
+again and kept for another 30 days (also onchfs and `ar://`). `ipfs` reads have
+their own limit on how many run at once, apart from the other schemes.
+
 Content type: UnixFS records none. File extension, else the first bytes.
 
 ## Config
 
-`controld.json` → `ipfs: {disabled, gateways, stallTimeoutSeconds}`.
+`controld.json` → `ipfs: {disabled, readGatewayLinks, gateways, stallTimeoutSeconds}`.
 `mediaHealth.ipfsGateways` is a separate list and unchanged.
 
 ## Measured (2026-12-16, from a Mac, not an FF1)

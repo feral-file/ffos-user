@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"path"
 	"slices"
 	"sort"
@@ -87,6 +88,11 @@ const DefaultDeviceLocalStoreBytes = 512 << 20
 // chain works read in under 5 s; an ipfs work of hundreds of megabytes is what
 // needs the rest.
 const deviceLocalJobTimeout = 10 * time.Minute
+
+// deviceLocalIPFSJobTimeout is only a backstop for an ipfs work: what ends a
+// bad read is the reader's own limit on silence, and a healthy read of a large
+// work on a slow link takes far longer than any chain read.
+const deviceLocalIPFSJobTimeout = 2 * time.Hour
 
 // deviceLocalConcurrentJobs bounds works read at once, foreground and background
 // together; deviceLocalBackgroundJobs of them may be background reads. The slot
@@ -213,7 +219,10 @@ type DeviceLocalMaterializer struct {
 	// after it started (materialize).
 	fence ClearFence
 
-	admission *deviceLocalAdmission
+	// ipfsAdmission is separate, so slow files from the network never hold back
+	// the works read from chain.
+	admission     *deviceLocalAdmission
+	ipfsAdmission *deviceLocalAdmission
 
 	mu       sync.Mutex
 	inflight map[string]*deviceLocalJob // by SourceKey; guarded by mu
@@ -315,6 +324,7 @@ func NewDeviceLocalMaterializer(cfg DeviceLocalMaterializerConfig) *DeviceLocalM
 		m.base = context.Background()
 	}
 	m.admission = newDeviceLocalAdmission(m.base)
+	m.ipfsAdmission = newDeviceLocalAdmission(m.base)
 	return m
 }
 
@@ -458,6 +468,7 @@ func (m *DeviceLocalMaterializer) start(item dp1playlist.PlaylistItem, foregroun
 		m.mu.Unlock()
 		if foreground && !job.foreground.Swap(true) {
 			m.admission.wake()
+			m.ipfsAdmission.wake()
 		}
 		return job
 	}
@@ -479,12 +490,16 @@ func (m *DeviceLocalMaterializer) start(item dp1playlist.PlaylistItem, foregroun
 			m.mu.Unlock()
 			close(job.done)
 		}()
-		if !m.admission.acquire(m.base, job) {
+		admission, timeout := m.admission, deviceLocalJobTimeout
+		if contentpath.DeviceLocalSourceScheme(item.Source) == contentpath.SchemeIPFS {
+			admission, timeout = m.ipfsAdmission, deviceLocalIPFSJobTimeout
+		}
+		if !admission.acquire(m.base, job) {
 			job.err = m.base.Err()
 			return
 		}
-		defer m.admission.release()
-		ctx, cancel := context.WithTimeout(m.base, deviceLocalJobTimeout)
+		defer admission.release()
+		ctx, cancel := context.WithTimeout(m.base, timeout)
 		defer cancel()
 		started := m.now()
 		job.err = m.materialize(ctx, item, job.barrier, func(s *ipfs.Stream) {
@@ -510,6 +525,9 @@ func (m *DeviceLocalMaterializer) start(item dp1playlist.PlaylistItem, foregroun
 // materialize resolves item and writes it as a record.
 func (m *DeviceLocalMaterializer) materialize(ctx context.Context, item dp1playlist.PlaylistItem, barrier uint64, onStream func(*ipfs.Stream)) error {
 	now := m.now()
+	if m.extend(item.Source, barrier, now) {
+		return nil
+	}
 	release := func() {}
 	resources, blobs, err := m.resources(ctx, item.Source, now.Add(deviceLocalFreshFor), &release, onStream)
 	defer func() { release() }()
@@ -563,6 +581,54 @@ func (m *DeviceLocalMaterializer) materialize(ctx context.Context, item dp1playl
 		m.prune(key)
 	}
 	return nil
+}
+
+// extend keeps a work already on disk for another deviceLocalFreshFor when its
+// address is the hash of its bytes: the stored copy is hashed again, so nothing
+// is asked of the network and a good copy does not lapse because its holders are
+// gone. A web3 work is a contract's answer, which can change, and is read again.
+func (m *DeviceLocalMaterializer) extend(source string, barrier uint64, now time.Time) bool {
+	switch contentpath.DeviceLocalSourceScheme(source) {
+	case contentpath.SchemeOnchfs, contentpath.SchemeArweave, contentpath.SchemeIPFS:
+	default:
+		return false
+	}
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	key := SourceKey(source)
+	rec, err := m.store.LoadItem(key)
+	if err != nil || rec == nil || !rec.Coverage.Complete || len(rec.Resources) == 0 || m.cleared(source, barrier) {
+		return false
+	}
+	checked := map[string]bool{}
+	for i, res := range rec.Resources {
+		if res.BrowserPolicyVersion < deviceLocalBrowserPolicyVersion {
+			return false
+		}
+		if res.SHA256 != "" && !checked[res.SHA256] {
+			if !blobMatches(m.store.BlobPath(res.SHA256), res.SHA256) {
+				return false
+			}
+			checked[res.SHA256] = true
+		}
+		rec.Resources[i].FreshUntil = now.Add(deviceLocalFreshFor)
+	}
+	if err := m.write(rec, blobSet{}, barrier); err != nil {
+		m.logger.Warn("device-local: extending a stored work failed", zap.Error(err))
+		return false
+	}
+	return true
+}
+
+func blobMatches(path, sha string) bool {
+	f, err := os.Open(path) // #nosec G304 -- the store's own blob path
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	_, err = io.Copy(h, f)
+	return err == nil && hex.EncodeToString(h.Sum(nil)) == sha
 }
 
 // resources resolves source by its scheme and returns what replay will serve

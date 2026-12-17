@@ -27,7 +27,7 @@ var DefaultEndpoints = []string{"https://ipfs.filebase.io", "https://gateway.pin
 // DefaultStallTimeout is how long a gateway may send nothing before it is
 // given up on. There is no timeout on the whole answer: a large work takes as
 // long as it takes, inside the caller's deadline.
-const DefaultStallTimeout = 20 * time.Second
+const DefaultStallTimeout = 60 * time.Second
 
 const (
 	// maxBlockBytes bounds one block of a CAR.

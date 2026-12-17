@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -62,4 +63,54 @@ func TestIPFSMaterializerStoresTheTreeAndTheEntry(t *testing.T) {
 	for _, want := range []string{ref.Origin() + "/?seed=7", ref.Origin() + "/", ref.Origin() + "/index.html", ref.Origin() + "/js/a.js"} {
 		assert.True(t, urls[want], want)
 	}
+}
+
+type countingIPFSResolver struct {
+	fakeIPFSResolver
+	calls atomic.Int32
+}
+
+func (r *countingIPFSResolver) Resolve(ctx context.Context, req ipfs.Request) (*ipfs.Tree, error) {
+	r.calls.Add(1)
+	return r.fakeIPFSResolver.Resolve(ctx, req)
+}
+
+// A work near its expiry is kept from the bytes on disk, without a fetch; a
+// damaged copy is fetched again.
+func TestIPFSMaterializerExtendsAStoredWorkWithoutReading(t *testing.T) {
+	store, _ := newTestStore(t)
+	ref, ok := contentpath.ParseIPFS("ipfs://QmfLEdx86ZWbktM3ZQy8P19M5xJrnwwN9U95iZHs5X48zk/")
+	require.True(t, ok)
+	source := ref.SourceURL()
+	resolver := &countingIPFSResolver{fakeIPFSResolver: fakeIPFSResolver{&ipfs.Tree{Files: map[string]ipfs.File{
+		"index.html": ipfsFile(t, "<html></html>", "text/html"),
+	}}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	m := offlinecache.NewDeviceLocalMaterializer(offlinecache.DeviceLocalMaterializerConfig{
+		Store: store, IPFS: resolver, Logger: zaptest.NewLogger(t), Base: ctx,
+	})
+	t.Cleanup(func() { cancel(); m.DrainForTest() })
+	items := []dp1playlist.PlaylistItem{{ID: "a", Source: source}}
+	require.Equal(t, 1, m.Ensure(context.Background(), items, 5*time.Second))
+
+	age := func() *offlinecache.ItemRecord {
+		rec, err := store.LoadItem(offlinecache.SourceKey(source))
+		require.NoError(t, err)
+		for i := range rec.Resources {
+			rec.Resources[i].FreshUntil = time.Now().Add(time.Hour)
+		}
+		require.NoError(t, store.SaveItem(rec))
+		return rec
+	}
+	rec := age()
+	require.Equal(t, 1, m.Ensure(context.Background(), items, 5*time.Second))
+	assert.Equal(t, int32(1), resolver.calls.Load(), "the stored bytes were enough")
+	after, err := store.LoadItem(offlinecache.SourceKey(source))
+	require.NoError(t, err)
+	assert.True(t, after.Resources[0].FreshUntil.After(time.Now().Add(20*24*time.Hour)))
+
+	age()
+	require.NoError(t, os.WriteFile(store.BlobPath(rec.Resources[0].SHA256), []byte("damaged"), 0o600))
+	require.Equal(t, 1, m.Ensure(context.Background(), items, 5*time.Second))
+	assert.Equal(t, int32(2), resolver.calls.Load(), "a damaged copy is read again")
 }

@@ -49,3 +49,36 @@ func TestParseIPFS(t *testing.T) {
 		assert.False(t, ok, raw)
 	}
 }
+
+func TestParseGatewayIPFS(t *testing.T) {
+	const cid = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"
+	want, ok := contentpath.ParseIPFS("ipfs://" + cid + "/a/b.html?fxhash=oo%20x#f")
+	require.True(t, ok)
+	label := want.Label
+	for _, link := range []string{
+		"https://ipfs.io/ipfs/" + cid + "/a/b.html?fxhash=oo%20x#f",
+		"http://ipfs.io/ipfs/ipfs/" + cid + "/a/b.html?fxhash=oo%20x#f",
+		"https://any.host:8443//ipfs/" + cid + "/a/b.html?fxhash=oo%20x#f",
+		"https://" + label + ".ipfs.dweb.link/a/b.html?fxhash=oo%20x#f",
+	} {
+		got, ok := contentpath.ParseGatewayIPFS(link)
+		require.True(t, ok, link)
+		assert.Equal(t, want, got, link)
+	}
+	withFragment, ok := contentpath.ParseGatewayIPFS("https://ipfs.io/ipfs/" + cid + "#a?b")
+	require.True(t, ok)
+	assert.Equal(t, "a?b", withFragment.Fragment)
+	assert.False(t, withFragment.HasQuery)
+	for _, link := range []string{
+		"ipfs://" + cid,
+		"https://example.com/ipfs/not-a-cid",
+		"https://example.com/art/" + cid,
+		"https://user@ipfs.io/ipfs/" + cid,
+		want.SourceURL(),
+		"https://x.onchfs.invalid/ipfs/" + cid,
+		"https://ipfs.io/ipfs/" + cid + "/../x",
+	} {
+		_, ok := contentpath.ParseGatewayIPFS(link)
+		assert.False(t, ok, link)
+	}
+}

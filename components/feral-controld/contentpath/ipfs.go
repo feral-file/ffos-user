@@ -17,8 +17,8 @@ import (
 //	https://<cid>.ipfs.invalid/<path>?<query>#<fragment>
 //
 // A CID too long for one DNS label is refused (sha2-512 and the like, which the
-// reader does not verify either). Gateway links (https://host/ipfs/<cid>) are
-// not this scheme and are left alone.
+// reader does not verify either). A gateway link names the same work by its CID
+// (ParseGatewayIPFS).
 
 // IPFSHostSuffix ends every device-local ipfs source host.
 const IPFSHostSuffix = ".ipfs.invalid"
@@ -71,6 +71,39 @@ func ParseIPFS(raw string) (IPFSRef, bool) {
 		return IPFSRef{}, false
 	}
 	return r, true
+}
+
+// ParseGatewayIPFS reads an http(s) link that names a work by CID on some host,
+// in either gateway form:
+//
+//	https://<any host>/ipfs/<cid>[/<path>]
+//	https://<cid>.ipfs.<any host>[/<path>]
+//
+// The host is ignored: the CID is the work. Query and fragment are kept byte for
+// byte (fxhash works read their seed from the query). A `.invalid` host is
+// already device-local and is not a gateway.
+func ParseGatewayIPFS(raw string) (IPFSRef, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Opaque != "" {
+		return IPFSRef{}, false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" || strings.HasSuffix(host, ".invalid") {
+		return IPFSRef{}, false
+	}
+	var id, rest string
+	if label, gateway, ok := strings.Cut(host, ".ipfs."); ok && gateway != "" && IsCID(label) {
+		id, rest = label, u.EscapedPath()
+	} else if id, rest, ok = IPFS(u.EscapedPath()); !ok {
+		return IPFSRef{}, false
+	}
+	s := ipfsScheme + id + rest
+	if _, after, found := strings.Cut(raw, "?"); found && !strings.Contains(raw[:len(raw)-len(after)], "#") {
+		s += "?" + after
+	} else if _, frag, found := strings.Cut(raw, "#"); found {
+		s += "#" + frag
+	}
+	return ParseIPFS(s)
 }
 
 // cleanPath refuses empty and dot segments; a single trailing slash is fine.

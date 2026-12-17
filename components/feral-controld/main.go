@@ -988,6 +988,9 @@ func initializeApp(
 	// the guard is what keeps a playlist off the hub, and a development image
 	// runs the hub with the control protocol off, where any command runs.
 	dp1Client := offlinecache.NewGuardedHTTPClient(net.DefaultResolver, wrapper.HTTPClientTimeout)
+	// Before the first playlist is decoded: sources are mapped there.
+	gatewayLinks := config.Get().IPFSTuning(logger)
+	dp1.SetReadGatewayLinks(gatewayLinks.ReadGatewayLinks && !gatewayLinks.Disabled)
 	dp1 := dp1.New(dp1Client, json, io, logger, debug, sigVerifyEnabled)
 	wireHostLimits(dp1)
 

@@ -839,10 +839,14 @@ func (c *Config) ArweaveTuning(logger *zap.Logger) ArweaveConfig {
 }
 
 // IPFSConfig tunes the device's own ipfs:// reader. Every field is optional.
-// It does not affect gateway links, nor mediaHealth.ipfsGateways.
+// It does not affect mediaHealth.ipfsGateways.
 type IPFSConfig struct {
 	// Disabled turns the reader off: ipfs:// works are then left unplayable.
 	Disabled bool `json:"disabled,omitempty"`
+	// ReadGatewayLinks makes the device read `https://<host>/ipfs/<cid>` and
+	// `https://<cid>.ipfs.<host>` links by their CID, ignoring the host. Off by
+	// default: such a link is then loaded from its gateway.
+	ReadGatewayLinks bool `json:"readGatewayLinks,omitempty"`
 	// Gateways replaces the default list, in order of preference. They are not
 	// trusted with the bytes; they must serve CAR responses.
 	Gateways []string `json:"gateways,omitempty"`
