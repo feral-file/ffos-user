@@ -133,3 +133,14 @@ or the media worker. Host socket/timer work runs independently at a bounded
 bounded outstanding-feedback set and dispatches its own event queue on the host
 thread. Its timestamps distinguish compositor output from renderer rAF timing;
 see `PACING.md` for measured tradeoffs and limits.
+
+## Playing a video while controld reads it
+
+For a selected item whose source is on `*.ipfs.invalid` and has no cache record
+yet, the host connects to `<bundle root>/.stream.sock`, names the source
+(`src/artwork_stream.cpp`) and passes the connected descriptor to a native media
+worker, which runs without network access and reads it through a libmpv stream
+callback (`ffstream://`). The host announces the capability `artworkStream.v1`;
+controld releases a held cast early only to a player that announces it. The
+sandbox mounts and the egress rules are unchanged.
+

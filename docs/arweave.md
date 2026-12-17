@@ -1,10 +1,11 @@
-# `ar://` — prototype (feral-file#3599)
+# `ar://` works verified on the device (feral-file#3599)
 
-Status: **experiment, working, not proposed for merge.** Built 2026-12-16 on a
-local branch cut from `origin/develop` (`94a05427`); not pushed, no PR (owner:
-"try implementing a client for ar://"). It is the third device-local scheme
-after onchfs (ffos-user#427) and web3 (ffos-user#481), and follows the same
-seam (`contentpath/devicelocal.go`, five places).
+controld reads an `ar://<id>` work itself, verifies it against the id, and
+serves it from the offline cache under `https://<id>.arweave.invalid/…`. It is
+the third device-local scheme after onchfs (ffos-user#427) and web3
+(ffos-user#481), and follows the same seam (`contentpath/devicelocal.go`, five
+places). Arweave gateway links (`https://host/<id>`) are not covered. Not
+released.
 
 **There is nothing for it to play today.** A scan of the production catalog
 (61 channels, 10,133 items, 2026-12-16) found 0 items whose playable source is
@@ -254,8 +255,8 @@ node/`arweave-js` source were **not** read.
   the signature types.
 - `arweave/` — `arweave.go` (errors, types, content type, refusals),
   `verify.go` (header, deep hash, merkle path, chunk), `node.go` (HTTP node),
-  `resolver.go` (node order, cooldown, read). `live_test.go` is behind the
-  `arweave_live` build tag and is the only code that dials the network.
+  `resolver.go` (node order, cooldown, read). No test dials the
+  network.
 - `contentpath/arweave.go` — `ArweaveTx`, `ParseArweave`,
   `SourceURL`/`ParseArweaveSourceURL` inverse pair, round-trip checked on parse;
   `SchemeArweave` and its case in `contentpath/devicelocal.go`, and
@@ -269,8 +270,8 @@ node/`arweave-js` source were **not** read.
 
 ## 6. Not done / unknown
 
-- Chunks are fetched sequentially. Parallel prefetch is the obvious change if
-  this ships; the proof checks do not depend on order.
+- Chunks are fetched sequentially. Parallel prefetch is the obvious next
+  change; the proof checks do not depend on order.
 - No live lying gateway was found; wrong-bytes detection is proven with
   tampered real fixtures only.
 - Inclusion of a data item in a mined bundle is not proven (§1.1).
@@ -280,4 +281,4 @@ node/`arweave-js` source were **not** read.
 - The two "objkt labs" zips in the catalog are data items of 73 and 85 MB, so
   they are refused as too large (`ErrTooLarge`) and were not verified.
 - Rebased merkle trees and ECDSA/other signature types: not seen, not handled.
-- Not run on a device; no FF1 touched.
+- `ar://` works are not streamed: the player gets them after the whole read.

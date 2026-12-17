@@ -450,6 +450,11 @@ item field. The field binds the ordinary offline capture to an archive
 SHA-256 at source resolution. A missing or mismatched record fails the
 occurrence before the renderer starts.
 
+`artworkStream.v1` says the host can play a `*.ipfs.invalid` video while
+controld is still reading it, over controld's stream socket
+(`docs/ipfs.md`). Controld holds such a cast until the whole work is on disk
+for a player without it.
+
 `playback.replace` accepts `playlistUrl`, `index`, `boot` and
 `onlyIfNoPlaylist`. Boot intent and current cast commit atomically. Conditional
 fallback checks current state at the serialized commit boundary, after fetching.

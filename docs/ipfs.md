@@ -1,8 +1,8 @@
-# ipfs:// works verified on the device (prototype)
+# ipfs:// works verified on the device
 
 controld reads an `ipfs://<cid>[/<path>]` work itself, checks every block
 against the CID, and serves it from the offline cache under
-`https://<cid>.ipfs.invalid/…`. Not released; never run on a device.
+`https://<cid>.ipfs.invalid/…`. Not released.
 
 Gateway links (`https://host/ipfs/<cid>…`) are **not** covered: the kiosk still
 loads them from their gateway and trusts what it sends.
@@ -67,6 +67,13 @@ Sample exhibition S01:E01 (35 items, 34 distinct paths, all as
 verified, 0.4 to 19 s each, largest 98 MB (video) and 108 MB (a 53-file
 directory). Refused: "World is Turning" — its CID is a directory of 240 MB.
 
+## Measured on one FF1 (2026-12-17, one cold cast each, Wi-Fi 4 to 25 Mbit/s)
+
+A 104 MB video that needs 11.1 Mbit/s showed its first picture 6 to 15 s after
+the cast and froze until the read caught up (the https link of the same file
+also froze). A 40 MB GIF, a 31 MB GLB and a web directory were shown when the
+read ended (110 s, 84 to 165 s, 5 to 7 s).
+
 ## Contracts read
 
 | Fact | Where |
@@ -88,4 +95,7 @@ The player cannot show a device-local source (`.ipfs.invalid`, `.arweave.invalid
 A video larger than 8 MiB plays while it is read, when the player announces `artworkStream.v1`: the held cast is sent as soon as the start of the file is on disk. Only MP4/QuickTime with the `moov` index before the media, WebM and Matroska qualify; anything else (web works, 3D models, still images and GIF, `ar://`) waits for the whole work as above.
 
 The player host connects to `<offline cache root>/.stream.sock`, names one source and hands the connected descriptor to the media worker, which has no network. The only requests on it are "offset, length" about that file, and only bytes from blocks that hash to the CID are sent (`offlinecache/streamserver.go`). The artwork sandbox's network rules are unchanged. A read that fails after playback started fails the work on screen.
+
+The prefix is a fixed size, not a rate estimate: a link slower than the video
+freezes until the read catches up.
 
