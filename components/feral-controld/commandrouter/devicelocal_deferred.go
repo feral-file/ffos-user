@@ -12,47 +12,45 @@ import (
 )
 
 // A display request whose opening work is still being read onto the disk is
-// held here rather than sent to the player.
+// held here rather than sent to the player, so the previous work stays on the
+// screen until the new one can be shown. Nothing is drawn over it.
 //
 // Why: the player cannot serve a device-local source that has no record yet.
 // It navigates to the `.invalid` host, fails, spends its three retries in a few
 // seconds and stays failed; a large ipfs or ar work takes minutes to read, so
-// every first display of one failed and the second "worked" only because the
-// read had finished by then. The player has no "not ready yet" answer for a
-// source, so readiness is decided before it is told about the work.
+// every first display of one failed. The player has no "not ready yet" answer
+// for a source, so readiness is decided before it is told about the work.
 //
-// Present-when-ready rather than streaming while verifying: the store publishes
-// only complete, verified records, and both renderers read files from it, not a
-// growing stream. Streaming would need the player to read partial files and a
-// block-ordered writer; it is the way to shorten the wait, not done here.
+// Present-when-ready rather than streaming while verifying: the player reads
+// complete blobs only, and its artwork sandbox cannot reach a server on this
+// device, so streaming is a feral-display change and not done here.
 //
 // What must stay true: a held request never replaces something newer. It is
-// dropped when another display request arrives (displaySeq) or the player's
-// generation moves (stop, a cast from elsewhere, a scheduled playlist).
-const (
-	deferredOverlayOwner = "offline_cache"
-	deferredPollInterval = 2 * time.Second
-)
+// dropped by a newer display or disconnect request (displaySeq) and by the
+// player being stopped. The player's generation is NOT that signal: it also
+// moves when the previous playlist advances to its next work, which happens
+// many times during a long read. Background re-sends of the previous playlist
+// (refresher, scheduler) reach the player without passing through Process, so
+// they neither drop the held request nor need to.
+const deferredPollInterval = 2 * time.Second
 
-// deferredReplayKey marks the re-entry of a held request, so it is sent on
-// whatever the read's outcome was instead of being held again.
+// deferredReplayKey marks the re-entry of a held request with the displaySeq it
+// was held under, so it is sent on whatever the read's outcome was instead of
+// being held again.
 type deferredReplayKey struct{}
 
-// supersedeDeferred drops any held display request and clears its overlay.
-func (h *handler) supersedeDeferred(ctx context.Context) {
-	h.deferredMu.Lock()
-	defer h.deferredMu.Unlock()
-	h.displaySeq++
-	if h.deferredHeld {
-		h.deferredHeld = false
-		h.setDownloadingOverlay(ctx, "hidden", "")
-	}
-}
+// supersedeDeferred drops any held display request.
+func (h *handler) supersedeDeferred() { h.displaySeq.Add(1) }
 
 // deferDisplay holds the display request when its opening work is still being
-// read, and reports whether it did. original is the request as received.
+// read, and reports whether the caller must stop here. original is the request
+// as received.
 func (h *handler) deferDisplay(ctx context.Context, original commands.Command, opening dp1playlist.PlaylistItem) bool {
-	if h.nativeControls == nil || h.onchfs == nil || ctx.Value(deferredReplayKey{}) != nil {
+	if seq, replay := ctx.Value(deferredReplayKey{}).(uint64); replay {
+		// A newer request arrived while this one was being prepared again.
+		return h.displaySeq.Load() != seq
+	}
+	if h.nativeControls == nil || h.onchfs == nil {
 		return false
 	}
 	wait, pending := h.onchfs.Pending(opening.Source)
@@ -63,19 +61,14 @@ func (h *handler) deferDisplay(ctx context.Context, original commands.Command, o
 	if err != nil {
 		return false
 	}
-	h.deferredMu.Lock()
-	seq := h.displaySeq
-	h.deferredHeld = true
-	h.setDownloadingOverlay(ctx, "downloading", opening.Title)
-	h.deferredMu.Unlock()
-
+	seq := h.displaySeq.Load()
 	// The request outlives its caller; its values (the controller) still apply.
-	replayCtx := context.WithValue(context.WithoutCancel(ctx), deferredReplayKey{}, true)
-	go h.finishDeferred(replayCtx, original, wait, seq, before.Generation)
+	replayCtx := context.WithValue(context.WithoutCancel(ctx), deferredReplayKey{}, seq)
+	go h.finishDeferred(replayCtx, original, wait, seq, before.Stopped)
 	return true
 }
 
-func (h *handler) finishDeferred(ctx context.Context, command commands.Command, wait func() error, seq, generation uint64) {
+func (h *handler) finishDeferred(ctx context.Context, command commands.Command, wait func() error, seq uint64, wasStopped bool) {
 	done := make(chan error, 1)
 	go func() { done <- wait() }()
 	ticker := time.NewTicker(deferredPollInterval)
@@ -88,20 +81,16 @@ func (h *handler) finishDeferred(ctx context.Context, command commands.Command, 
 			finished = true
 		case <-ticker.C:
 		}
-		h.deferredMu.Lock()
-		if h.displaySeq != seq {
-			h.deferredMu.Unlock()
+		if h.displaySeq.Load() != seq {
 			return
 		}
-		now, err := h.nativeControls.Snapshot(ctx)
-		moved := err == nil && now.Generation != generation
-		if moved || finished {
-			h.deferredHeld = false
-			h.setDownloadingOverlay(ctx, "hidden", "")
-		}
-		h.deferredMu.Unlock()
-		if moved {
-			return
+		// Polled, not only read at the end: a stop followed by another start
+		// during the read must still drop the request.
+		if now, err := h.nativeControls.Snapshot(ctx); err == nil {
+			if now.Stopped && !wasStopped {
+				return
+			}
+			wasStopped = now.Stopped
 		}
 	}
 	if readErr != nil {
@@ -115,30 +104,4 @@ func (h *handler) finishDeferred(ctx context.Context, command commands.Command, 
 	if _, err := h.Process(ctx, command); err != nil {
 		h.logger.Warn("displayPlaylist: the held request failed once its work was ready", zap.Error(err))
 	}
-}
-
-func (h *handler) setDownloadingOverlay(ctx context.Context, state, title string) {
-	params := map[string]any{"owner": deferredOverlayOwner, "state": state}
-	if title != "" {
-		params["fields"] = map[string]any{"reason": truncateTitle(title)}
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-	defer cancel()
-	if err := h.nativeControls.Call(ctx, "overlay.set", params, nil, nil); err != nil {
-		h.logger.Warn("Player could not change the downloading overlay", zap.String("state", state), zap.Error(err))
-	}
-}
-
-// truncateTitle keeps a title inside the player's overlay text limit.
-func truncateTitle(title string) string {
-	if r := []rune(title); len(r) > 200 {
-		return string(r[:200])
-	}
-	return title
-}
-
-// ClearDownloadingOverlay removes an overlay a previous process left behind:
-// the player keeps it across a controld restart and nothing else would.
-func ClearDownloadingOverlay(ctx context.Context, player NativeControlPlayer) error {
-	return player.Call(ctx, "overlay.set", map[string]any{"owner": deferredOverlayOwner, "state": "hidden"}, nil, nil)
 }

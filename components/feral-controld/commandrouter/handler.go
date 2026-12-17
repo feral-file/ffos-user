@@ -8,7 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -114,9 +114,7 @@ type handler struct {
 	onchfs DeviceLocalMaterializer
 	// deferredMu guards the display request held until its opening work is on
 	// disk (devicelocal_deferred.go).
-	deferredMu   sync.Mutex
-	displaySeq   uint64
-	deferredHeld bool
+	displaySeq atomic.Uint64
 	// seriesPlayback is the device-level series-playback override store
 	// (feral-file/ffos-user#425). nil (tests, a build wired before the seam)
 	// makes getSeriesPlayback/setSeriesPlayback answer unavailable and makes
@@ -517,9 +515,11 @@ func (h *handler) Process(ctx context.Context, command commands.Command) (interf
 	original := command
 	original.Arguments = maps.Clone(command.Arguments)
 	switch commandType {
-	case commands.CMD_DISPLAY_PLAYLIST, commands.CMD_DISPLAY_DEFAULT_PLAYLIST, commands.CMD_DISPLAY_CAPSULE:
-		if ctx.Value(deferredReplayKey{}) == nil {
-			h.supersedeDeferred(ctx)
+	case commands.CMD_DISPLAY_PLAYLIST, commands.CMD_DISPLAY_DEFAULT_PLAYLIST, commands.CMD_DISPLAY_CAPSULE, "disconnect":
+		// A boot or reset fallback (onlyIfNoPlaylist) yields to whatever was
+		// asked for, a held request included.
+		if only, _ := command.Arguments["onlyIfNoPlaylist"].(bool); !only && ctx.Value(deferredReplayKey{}) == nil {
+			h.supersedeDeferred()
 		}
 	}
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/feral-file/ffos-user/components/feral-controld/commandrouter"
+	"github.com/feral-file/ffos-user/components/feral-controld/commands"
 	"github.com/feral-file/ffos-user/components/feral-controld/dp1"
 	"github.com/feral-file/ffos-user/components/feral-controld/mediahealth"
 	"github.com/feral-file/ffos-user/components/feral-controld/playerlink"
@@ -84,25 +86,29 @@ func TestCommandHandler_Process_DisplayPlaylist_ReadsOnchfsWorksBeforeThePreflig
 type overlayPlayer struct {
 	mu         sync.Mutex
 	generation uint64
+	stopped    bool
 	calls      []string
+}
+
+func (p *overlayPlayer) set(change func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	change()
 }
 
 func (p *overlayPlayer) Snapshot(context.Context) (playerlink.Snapshot, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return playerlink.Snapshot{Generation: p.generation}, nil
+	return playerlink.Snapshot{Generation: p.generation, Stopped: p.stopped}, nil
 }
 
 func (p *overlayPlayer) SnapshotWithPlaylists(ctx context.Context) (playerlink.Snapshot, error) {
 	return p.Snapshot(ctx)
 }
 
-func (p *overlayPlayer) Call(_ context.Context, method string, params, _ any, _ *playerlink.Preconditions) error {
+func (p *overlayPlayer) Call(_ context.Context, method string, _, _ any, _ *playerlink.Preconditions) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if m, ok := params.(map[string]any); ok && method == "overlay.set" {
-		method, _ = m["state"].(string)
-	}
 	p.calls = append(p.calls, method)
 	return nil
 }
@@ -113,30 +119,45 @@ func (p *overlayPlayer) seen() []string {
 	return append([]string(nil), p.calls...)
 }
 
-// A display whose opening work is still being read is not sent to the player:
-// the wall says it is downloading, and the request goes on when the read ends.
+// The previous work stays on screen while a cast is held: nothing is sent to the
+// player until the read ends.
 func TestCommandHandler_Process_DisplayPlaylist_HeldUntilTheOpeningWorkIsRead(t *testing.T) {
 	source := dp1.OnchfsSource("onchfs://1639e8c989cddd2c0f9e951b126a21b1964309854c0a8e0a9b1193a655c6712a")
 	for name, tc := range map[string]struct {
 		readErr error
-		moved   bool
+		// during runs while the read is still going on.
+		during  func(t *testing.T, ts *testSetup, player *overlayPlayer)
 		want    []string
 		replays int
 	}{
-		"read ok":         {want: []string{"downloading", "hidden"}, replays: 1},
-		"read failed":     {readErr: errors.New("gateway"), want: []string{"downloading", "hidden", "display.rejected"}},
-		"player moved on": {moved: true, want: []string{"downloading", "hidden"}},
+		"read ok":     {replays: 1, want: []string{"display.rejected"}},
+		"read failed": {readErr: errors.New("gateway"), want: []string{"display.rejected"}},
+		"previous playlist advanced": {during: func(_ *testing.T, _ *testSetup, p *overlayPlayer) {
+			p.set(func() { p.generation++ })
+		}, replays: 1, want: []string{"display.rejected"}},
+		"player stopped": {during: func(_ *testing.T, _ *testSetup, p *overlayPlayer) {
+			p.set(func() { p.stopped = true })
+		}},
+		"disconnected": {during: func(t *testing.T, ts *testSetup, _ *overlayPlayer) {
+			// Only the supersede matters here, not what the command then does.
+			ts.mockCDP.EXPECT().Send(gomock.Any(), gomock.Any()).AnyTimes()
+			ts.mockStatusPoller.EXPECT().ForceRefresh().AnyTimes()
+			_, _ = ts.handler.Process(ts.ctx, commands.Command{Type: "disconnect", Arguments: map[string]any{}})
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ts := setup(t)
 			defer ts.teardown()
 			url := "https://example.com/playlist.json"
 			// The second load is the held request going on; a dead source ends it
-			// before the player, which is all this test needs to see of it.
+			// before the player with a rejection, which is all this test needs to see of it.
+			var loads atomic.Int32
 			ts.mockDP1.EXPECT().ProcessPlaylistURLForCast(gomock.Any(), url, gomock.Any()).
 				DoAndReturn(func(context.Context, string, any) (*dp1.Playlist, dp1.CastPlan, error) {
+					loads.Add(1)
 					return probeTestPlaylist(source), dp1.CastPlan{}, nil
 				}).Times(1 + tc.replays)
+			ts.mockExecutor.EXPECT().Execute(gomock.Any(), gomock.Any()).AnyTimes()
 
 			release := make(chan struct{})
 			var order []string
@@ -148,26 +169,24 @@ func TestCommandHandler_Process_DisplayPlaylist_HeldUntilTheOpeningWorkIsRead(t 
 			result, err := ts.handler.Process(ts.ctx, displayPlaylistURLCommand(url))
 			require.NoError(t, err)
 			assert.Equal(t, map[string]any{"message": map[string]any{"ok": true, "deferred": true}}, result)
-			assert.Equal(t, []string{"downloading"}, player.seen())
+			assert.Empty(t, player.seen(), "nothing may reach the screen while the work is read")
 
-			if tc.moved {
-				player.mu.Lock()
-				player.generation++
-				player.mu.Unlock()
-			} else {
-				if tc.replays > 0 {
-					commandrouter.SetMediaHealth(ts.handler, &fakeMediaHealth{results: []mediahealth.ProbeResult{
-						{Source: source, Verdict: mediahealth.VerdictDead, Status: 404},
-					}}, ts.logger)
-				}
-				close(release)
+			if tc.replays > 0 {
+				commandrouter.SetMediaHealth(ts.handler, &fakeMediaHealth{results: []mediahealth.ProbeResult{
+					{Source: source, Verdict: mediahealth.VerdictDead, Status: 404},
+				}}, ts.logger)
 			}
-			assert.Eventually(t, func() bool { return len(player.seen()) >= len(tc.want) }, 5*time.Second, 10*time.Millisecond)
+			if tc.during != nil {
+				tc.during(t, ts, player)
+				time.Sleep(2500 * time.Millisecond) // one poll of the player
+			}
+			close(release)
+			assert.Eventually(t, func() bool {
+				return int(loads.Load()) == 1+tc.replays && len(player.seen()) == len(tc.want)
+			}, 5*time.Second, 10*time.Millisecond)
 			time.Sleep(100 * time.Millisecond)
-			assert.Equal(t, tc.want, player.seen()[:len(tc.want)])
-			if tc.moved {
-				close(release)
-			}
+			assert.Equal(t, 1+tc.replays, int(loads.Load()))
+			assert.Equal(t, tc.want, player.seen())
 		})
 	}
 }

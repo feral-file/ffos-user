@@ -83,5 +83,7 @@ when they are absent).
 
 ## Casting a work that is not on disk yet
 
-The player cannot show a device-local source (`.ipfs.invalid`, `.arweave.invalid`, …) before its record is complete. A `displayPlaylist` whose opening work is still being read after 5 s answers `{ok: true, deferred: true}`, the wall shows "Downloading for offline display" with the work's title, and controld sends the request to the player when the read ends. A failed read shows the player's "could not be displayed" notice. A newer cast or a stop drops the held request. Works later in a playlist are still read in the background with no such hold.
+The player cannot show a device-local source (`.ipfs.invalid`, `.arweave.invalid`, …) before its record is complete. A `displayPlaylist` whose opening work is still being read after 5 s answers `{ok: true, deferred: true}`, and controld sends the request to the player when the read ends. Until then the previous work stays on screen with nothing drawn over it; one cast is enough. A failed read shows the player's "could not be displayed" notice. A newer cast, `disconnect` or a stopped player drops the held request. Works later in a playlist, and `displayAt` playlists, are still read in the background with no such hold.
+
+This is not playing while downloading. The player reads complete blobs only, and its artwork sandbox cannot reach a server on the device, so streaming needs a `feral-display` change.
 
