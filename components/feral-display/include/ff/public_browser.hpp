@@ -1,4 +1,7 @@
 #pragma once
+#include <thread>
+#include <mutex>
+#include <map>
 #include <optional>
 #include "ff/cef_health_probe.hpp"
 #include <sys/types.h>
@@ -124,6 +127,21 @@ class PublicBrowser {
   std::optional<bool> hinted_fill_;
   bool hint_stale_ = false;
   std::map<std::string, Json> mixed_requests_;
+  // Files asked for by CID while the artwork runs, being read by controld.
+  struct Fetched {
+    uint64_t id = 0;
+    std::string session, request;
+    Json network;
+    std::optional<std::string> source;
+  };
+  struct FetchInbox {
+    std::mutex mutex;
+    std::deque<Fetched> done;
+  };
+  std::shared_ptr<FetchInbox> fetched_ = std::make_shared<FetchInbox>();
+  std::map<uint64_t, std::jthread> fetches_;
+  uint64_t fetch_ids_ = 0;
+  void route_request(const std::string& request, const std::string& session, const Json& network);
   bool loaded_ = false, failed_ = false, offline_ = false, cache_coverage_ = false,
        bundled_ = false;
   std::string bundle_prefix_, resources_ = "/usr/share/feral-display/renderers";

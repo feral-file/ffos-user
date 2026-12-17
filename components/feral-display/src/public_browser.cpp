@@ -22,6 +22,7 @@
 #include <iostream>
 
 #include "ff/display.hpp"
+#include "ff/artwork_stream.hpp"
 #include "ff/media_kind.hpp"
 #include "ff/profile_gc.hpp"
 extern char** environ;
@@ -194,6 +195,8 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
 }
 PublicBrowser::~PublicBrowser() {
   cache_->active = false;
+  // Stop them all before the map joins them one by one.
+  for (auto& [_, fetch] : fetches_) fetch.request_stop();
   if (pid_ > 0) {
     kill(-pid_, SIGKILL);
     retiring.push_back({pid_, profile_});
@@ -376,6 +379,27 @@ bool PublicBrowser::continue_mixed_request(const std::string& session, const std
   continue_live(request, session, pending.mapped());
   return true;
 }
+void PublicBrowser::route_request(const std::string& request, const std::string& session,
+                                  const Json& network) {
+  const auto url = network.value("url", "");
+  const bool local_chain = virtual_cache_source(url);
+  if (!capture_replay_ && !local_chain && !mixed_cache_) {
+    continue_live(request, session, network);
+    return;
+  }
+  Json query = {{"source", occurrence_.item.at("source")},
+                {"url", url == hinted_request_ ? unhinted_request_ : url},
+                {"method", network.value("method", "GET")},
+                {"online", !offline_},
+                {"headers", network.value("headers", Json::object())}};
+  if (mixed_cache_ && !offline_ && !local_chain) mixed_requests_[session + "\n" + request] = query;
+  if (cache_queue_.size() + cache_reading_ >= 64) {
+    if (continue_mixed_request(session, request)) return;
+    send("Fetch.failRequest", {{"requestId", request}, {"errorReason", "InsufficientResources"}}, session);
+  } else {
+    cache_queue_.push_back({session, request, std::move(query)});
+  }
+}
 void PublicBrowser::message(const Json& m) {
   if (m.contains("id")) {
     auto it = replies_.find(m["id"].get<uint64_t>());
@@ -413,6 +437,9 @@ void PublicBrowser::message(const Json& m) {
     if (bundled_ || mixed_cache_ || capture_replay_) {
       patterns.push_back({{"urlPattern", "*"}});
     } else {
+      // A file named by CID is asked of controld first, on any host.
+      patterns.push_back({{"urlPattern", "*://*/ipfs/*"}});
+      patterns.push_back({{"urlPattern", "*://*.ipfs.*/*"}});
       auto hosts = playback_.artwork_sources().value("gatewayHosts", Json::array());
       if (occurrence_.item.contains("ffObservedGateway")) {
         auto source = occurrence_.item.at("source").get<std::string>();
@@ -579,25 +606,18 @@ void PublicBrowser::message(const Json& m) {
       send("Fetch.continueRequest", {{"requestId", request}}, session);
       return;
     }
-    const bool local_chain = virtual_cache_source(url);
-    const bool replay = capture_replay_ || local_chain || mixed_cache_;
-    if (!replay) {
-      continue_live(request, session, network);
+    if (network.value("method", "GET") == "GET" && !capture_ && !capture_replay_ && ipfs_link(url) &&
+        url != occurrence_.item.at("source").get<std::string>() && fetches_.size() < 8) {
+      const auto id = ++fetch_ids_;
+      fetches_.emplace(id, std::jthread([inbox = fetched_, socket = bundle_root_ + "/.stream.sock", id,
+                                         session, request, network, url](std::stop_token stop) {
+        auto source = fetch_artwork_file(socket, url, stop);
+        std::lock_guard lock(inbox->mutex);
+        inbox->done.push_back({id, session, request, network, std::move(source)});
+      }));
       return;
     }
-    Json query = {{"source", occurrence_.item.at("source")},
-                  {"url", url == hinted_request_ ? unhinted_request_ : url},
-                  {"method", network.value("method", "GET")},
-                  {"online", !offline_},
-                  {"headers", network.value("headers", Json::object())}};
-    if (mixed_cache_ && !offline_ && !local_chain)
-      mixed_requests_[session + "\n" + request] = query;
-    if (cache_queue_.size() + cache_reading_ >= 64) {
-      if (continue_mixed_request(session, request)) return;
-      send("Fetch.failRequest", {{"requestId", request}, {"errorReason", "InsufficientResources"}}, session);
-    } else {
-      cache_queue_.push_back({session, request, std::move(query)});
-    }
+    route_request(request, session, network);
   } else if (method == "Network.dataReceived") {
     // Any frame's bytes count: a slow sub-resource is still a loading work.
     // Before `load` this also holds off the 30 s navigation deadline below;
@@ -860,9 +880,29 @@ void PublicBrowser::poll() {
     // Only materialize one archived response at a time. A 32 MiB range
     // expands to almost 43 MiB on the pipe; drain it before admitting the
     // next response so parallel fetches cannot exhaust the output budget.
+    std::deque<Fetched> fetched;
+    {
+      std::lock_guard lock(fetched_->mutex);
+      fetched.swap(fetched_->done);
+    }
+    for (auto& file : fetched) {
+      fetches_.erase(file.id);
+      if (file.source) {
+        // Should the stored copy not answer, the request still goes where it was going.
+        mixed_requests_[file.session + "\n" + file.request] = file.network;
+        // A subresource: never a hand-off to the native media worker.
+        cache_queue_.push_back({file.session, file.request,
+                                {{"source", *file.source}, {"url", *file.source}, {"method", "GET"},
+                                 {"online", !offline_}, {"subresource", true},
+                                 {"headers", file.network.value("headers", Json::object())}}});
+      } else {
+        route_request(file.request, file.session, file.network);
+      }
+    }
     if (!cache_reading_ && !cache_queue_.empty() && queued_bytes_ < 1024 * 1024) {
       auto& next = cache_queue_.front();
-      if (cache_request(cache_, bundle_root_, next.session, next.request, next.query, false, false, capture_)) {
+      if (cache_request(cache_, bundle_root_, next.session, next.request, next.query, false, false,
+                        next.query.value("subresource", false) ? nullptr : capture_)) {
         cache_reading_ = true;
       } else if (!continue_mixed_request(next.session, next.request)) {
         send("Fetch.failRequest", {{"requestId", next.request}, {"errorReason", "InsufficientResources"}}, next.session);

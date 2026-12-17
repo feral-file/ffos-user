@@ -1413,6 +1413,18 @@ void Playback::failed(const std::string& id, std::string reason) {
   if (presented_ && presented_->id == id) presented_.reset();
   ++revision_;
 }
+void Playback::not_ready(const std::string& id) {
+  if (!selected_ || selected_->id != id || selected_->stage == "failed") return;
+  if (!offline_capture_active_ && !state_.value("paused", false)) {
+    const int index = selected_->index;
+    exhausted_items_.insert(index);
+    advance(true);
+    if (!selected_ || selected_->id != id) return;
+    // Nothing else to show: fail it like any other work, which retries.
+    exhausted_items_.erase(index);
+  }
+  failed(id, "Artwork is not downloaded yet");
+}
 // DP-1 core 3.1-3.2 and 4.1: the item's own duration, then its override, then
 // the playlist default. Zero or absent holds the slot. Resolved at the point
 // of use and never written into the item, which is re-emitted as admitted.

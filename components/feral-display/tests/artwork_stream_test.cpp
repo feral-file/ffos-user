@@ -60,6 +60,20 @@ int main() {
     check(!ff::streamable_source(other), other);
   char directory[] = "/tmp/ffsXXXXXX";
   check(mkdtemp(directory), "temporary directory");
+  check(ff::ipfs_link("https://ipfs.io/ipfs/bafy/a.png"), "gateway path");
+  check(ff::ipfs_link("https://bafy.ipfs.dweb.link/a.png"), "gateway subdomain");
+  for (const char* other : {"https://bafy.ipfs.invalid/a", "https://example.com/a.js",
+                            "https://example.com/x?u=/ipfs/bafy", "data:text/plain,/ipfs/"})
+    check(!ff::ipfs_link(other), other);
+  {
+    Server server(directory, "ok https://bafy.ipfs.invalid/a.png\n");
+    auto fetched = ff::fetch_artwork_file(server.path, "https://ipfs.io/ipfs/bafy/a.png", {});
+    check(fetched && *fetched == "https://bafy.ipfs.invalid/a.png", "fetched");
+  }
+  {
+    Server server(directory, "no\n");
+    check(!ff::fetch_artwork_file(server.path, "https://ipfs.io/ipfs/bafy/a.png", {}), "refused");
+  }
   {
     Server server(directory, "ok 1234 video/mp4\n");
     auto stream = ff::open_artwork_stream(server.path, source);

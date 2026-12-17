@@ -105,3 +105,11 @@ The player host connects to `<offline cache root>/.stream.sock`, names one sourc
 The prefix is a fixed size, not a rate estimate: a link slower than the video
 freezes until the read catches up.
 
+
+## A playlist that is still being read
+
+The opening work holds the display command; the rest are read in play order. When playback reaches a work whose record is not on disk yet, the player moves to the next one without spending its retries and comes back to it on the next round; a paused or one-item playlist reports the failure instead. With the offline cache feature off, device-local records share a 512 MiB store, so a long playlist of large works keeps only what fits.
+
+## Files a running work asks for
+
+While an artwork runs, a `GET` for `/ipfs/<cid>` on any host, or for `<cid>.ipfs.<host>`, is first offered to controld over `.stream.sock` (`ff-fetch 1 <url>`). controld reads and verifies the file, stores it, and answers with its device-local source; the player serves the request from the store. controld maps such links only with `ipfs.readGatewayLinks` on; otherwise, and on any failure, the request goes where it was going. The player waits for at most 8 of these at a time, and a cached reply larger than 32 MiB falls back to the original request.

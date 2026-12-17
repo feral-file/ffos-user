@@ -12,7 +12,9 @@ bool virtual_cache_source(const std::string& source) {
   auto start=scheme+3;auto end=source.find_first_of("/:?#",start);
   auto host=source.substr(start,end-start);
   std::transform(host.begin(),host.end(),host.begin(),[](unsigned char c){return std::tolower(c);});
-  return host.ends_with(".onchfs.invalid");
+  // The hosts of the works controld reads itself (contentpath/devicelocal.go).
+  for(auto suffix:{".onchfs.invalid",".web3.invalid",".arweave.invalid",".ipfs.invalid"})if(host.ends_with(suffix))return true;
+  return false;
 }
 
 bool native_raster(const Json& item) {

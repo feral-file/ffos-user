@@ -81,6 +81,39 @@ func webmStream(t *testing.T, size int) (*ipfs.Stream, []byte) {
 	return stream, data
 }
 
+func (s streamSources) Fetch(context.Context, string) error { return nil }
+
+// gatewayOnly maps the one link the test asks for, as the config switch would.
+func gatewayOnly(raw string) string {
+	if raw == "https://gateway.example/ipfs/x" {
+		return "https://x.ipfs.invalid/"
+	}
+	return raw
+}
+
+func TestFetchSocket(t *testing.T) {
+	root, err := os.MkdirTemp("", "ffs")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	require.NoError(t, ServeStreams(ctx, root, streamSources{}, gatewayOnly, zap.NewNop()))
+	for request, want := range map[string]string{
+		"https://gateway.example/ipfs/x": "ok https://x.ipfs.invalid/\n",
+		"https://example.com/script.js":  "no\n",
+	} {
+		c, err := net.Dial("unix", filepath.Join(root, StreamSocketName))
+		require.NoError(t, err)
+		require.NoError(t, c.SetDeadline(time.Now().Add(10*time.Second)))
+		_, err = io.WriteString(c, "ff-fetch 1 "+request+"\n")
+		require.NoError(t, err)
+		got, err := io.ReadAll(c)
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got))
+		_ = c.Close()
+	}
+}
+
 func TestStreamSocket(t *testing.T) {
 	stream, data := webmStream(t, 9<<20)
 	// A short directory: a unix socket path has a small limit.
@@ -89,7 +122,7 @@ func TestStreamSocket(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	require.NoError(t, ServeStreams(ctx, root, streamSources{"ipfs-source": stream}, zap.NewNop()))
+	require.NoError(t, ServeStreams(ctx, root, streamSources{"ipfs-source": stream}, gatewayOnly, zap.NewNop()))
 	info, err := os.Stat(filepath.Join(root, StreamSocketName))
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())

@@ -86,6 +86,9 @@ class Playback {
   void composed(const std::string& occurrence, uint64_t display_revision,
                 const Json* transition_stage = nullptr);
   void failed(const std::string& occurrence, std::string reason);
+  // A device-local work controld has not finished reading: go on to the next
+  // item without spending retries on it. It is tried again on the next round.
+  void not_ready(const std::string& occurrence);
   void ended(const std::string& occurrence);
   const std::optional<Occurrence>& desired() const { return selected_; }
   const std::optional<Occurrence>& visible() const { return presented_; }

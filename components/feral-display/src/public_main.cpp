@@ -10,6 +10,7 @@
 #include <thread>
 #include <utility>
 
+#include "ff/media_kind.hpp"
 #include "ff/loop_wait.hpp"
 #include "ff/artwork_fade.hpp"
 #include "ff/media_client.hpp"
@@ -161,6 +162,7 @@ extern "C" int ff_host(int argc, char** argv) {
       std::chrono::steady_clock::time_point started;
       ff::Json streams;
       std::shared_ptr<const ff::CaptureSnapshot> capture;
+      bool missing = false;
     } resolution{};
     // The occurrence whose response turned out to be a 3D model, and its type.
     std::pair<std::string, std::string> model_mime;
@@ -200,6 +202,7 @@ extern "C" int ff_host(int argc, char** argv) {
                       "bundle", "Required capsule capture is unavailable");
           resolution.capture = reply.capture;
           resolution.streams = reply.metadata.value("streams", ff::Json::object());
+          resolution.missing = reply.metadata.value("missing", false);
           resolution.mode = mode;
         } else if (std::chrono::steady_clock::now() - resolution.started > std::chrono::seconds(6))
           throw ff::Error("cache_policy_unavailable", "Timed out resolving artwork cache mode");
@@ -307,7 +310,10 @@ extern "C" int ff_host(int argc, char** argv) {
               stream.reset();
             }
           }
-          if (stream)
+          if (!stream && cache_mode && !live_capture && resolution.missing &&
+              ff::virtual_cache_source(desired->item.at("source")))
+            playback.not_ready(desired->id);
+          else if (stream)
             media.emplace(desired->id,
                           std::make_unique<ff::MediaClient>(playback, presentation, *desired,
                                                             worker, bundle_root, "", &artwork_cache, nullptr, stream));

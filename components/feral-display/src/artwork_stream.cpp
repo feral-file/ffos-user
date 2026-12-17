@@ -1,6 +1,7 @@
 #include "ff/artwork_stream.hpp"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -58,5 +59,44 @@ std::optional<ArtworkStream> open_artwork_stream(const std::string& socket_path,
   bound = {};
   if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &bound, sizeof(bound))) return refuse();
   return ArtworkStream{fd, std::stoll(digits), line.substr(space + 1)};
+}
+
+bool ipfs_link(const std::string& url) {
+  const auto scheme = url.starts_with("https://") ? 8 : url.starts_with("http://") ? 7 : 0;
+  if (!scheme) return false;
+  const auto end = std::min(url.find_first_of("/?#", scheme), url.size());
+  const auto host = url.substr(scheme, end - scheme);
+  if (host.find(".invalid") != host.npos) return false;
+  const auto path = url.substr(end, url.find_first_of("?#", end) - end);
+  return host.find(".ipfs.") != host.npos || path.starts_with("/ipfs/");
+}
+
+std::optional<std::string> fetch_artwork_file(const std::string& socket_path, const std::string& url,
+                                              std::stop_token stop) {
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  if (socket_path.size() >= sizeof(address.sun_path) || url.find('\n') != url.npos || url.size() > 8192)
+    return std::nullopt;
+  std::memcpy(address.sun_path, socket_path.c_str(), socket_path.size() + 1);
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return std::nullopt;
+  std::string line;
+  const std::string hello = "ff-fetch 1 " + url + "\n";
+  if (!fcntl(fd, F_SETFD, FD_CLOEXEC) &&
+      !connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) &&
+      send(fd, hello.data(), hello.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(hello.size())) {
+    pollfd ready{fd, POLLIN, 0};
+    while (!stop.stop_requested() && line.size() <= 16384) {
+      const int n = poll(&ready, 1, 200);
+      if (n < 0 && errno != EINTR) break;
+      if (n <= 0) continue;
+      char c = 0;
+      if (recv(fd, &c, 1, 0) != 1 || c == '\n') break;
+      line += c;
+    }
+  }
+  close(fd);
+  if (!line.starts_with("ok https://")) return std::nullopt;
+  return line.substr(3);
 }
 }

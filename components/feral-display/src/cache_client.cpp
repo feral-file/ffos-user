@@ -194,7 +194,10 @@ struct Pool {
       auto path = root / "items" / (std::string(key) + ".json");
       g_free(key);
       std::ifstream stream(path, std::ios::binary);
-      if (!stream && errno == ENOENT && job.policy && capsule_id.empty()) return;
+      if (!stream && errno == ENOENT && job.policy && capsule_id.empty()) {
+        reply.metadata["missing"] = true;
+        return;
+      }
       require(stream.good() && std::filesystem::file_size(path) <= 16 * 1024 * 1024, "bundle", "Cannot read capture manifest");
       auto manifest = Json::parse(stream);
       const bool wrapped = manifest.value("automaticCacheVersion", 0) != 0;
@@ -374,7 +377,7 @@ struct Pool {
     // Controld's older manifests omit CSP and repeated response headers.
     // They can supply native media bytes, but never synthesize a browser response.
     auto mime = found->value("contentType", found->value("sniffedContentType", ""));
-    if (!job.open_file && !found->contains("redirectTo") && method == "GET" && url == source && native_media(Json{{"source", source}, {"mimeType", mime}})) {
+    if (!job.open_file && !found->contains("redirectTo") && method == "GET" && url == source && !query.value("subresource", false) && native_media(Json{{"source", source}, {"mimeType", mime}})) {
       reply.metadata = {{"nativeMime", mime}};
       return;
     }

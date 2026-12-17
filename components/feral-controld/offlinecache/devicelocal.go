@@ -115,10 +115,13 @@ type deviceLocalAdmission struct {
 	cond      *sync.Cond
 	running   int
 	waitingFG int
+	// waitingBG are the queued background jobs: the earliest asked for goes
+	// first, so a playlist is fetched in the order it plays.
+	waitingBG map[uint64]bool
 }
 
 func newDeviceLocalAdmission(base context.Context) *deviceLocalAdmission {
-	a := &deviceLocalAdmission{}
+	a := &deviceLocalAdmission{waitingBG: map[uint64]bool{}}
 	a.cond = sync.NewCond(&a.mu)
 	context.AfterFunc(base, a.wake)
 	return a
@@ -135,10 +138,13 @@ func (a *deviceLocalAdmission) acquire(ctx context.Context, j *deviceLocalJob) b
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	counted := false
+	a.waitingBG[j.seq] = true
 	defer func() {
 		if counted {
 			a.waitingFG--
 		}
+		delete(a.waitingBG, j.seq)
+		a.cond.Broadcast()
 	}()
 	for ctx.Err() == nil {
 		fg := j.foreground.Load()
@@ -147,13 +153,24 @@ func (a *deviceLocalAdmission) acquire(ctx context.Context, j *deviceLocalJob) b
 			counted = true
 		}
 		if (fg && a.running < deviceLocalConcurrentJobs) ||
-			(!fg && a.running < deviceLocalBackgroundJobs && a.waitingFG == 0) {
+			(!fg && a.running < deviceLocalBackgroundJobs && a.waitingFG == 0 && a.firstWaiting(j.seq)) {
 			a.running++
 			return true
 		}
 		a.cond.Wait()
 	}
 	return false
+}
+
+// firstWaiting reports that no queued job was asked for before seq. Called with
+// mu held.
+func (a *deviceLocalAdmission) firstWaiting(seq uint64) bool {
+	for other := range a.waitingBG {
+		if other < seq {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *deviceLocalAdmission) release() {
@@ -226,6 +243,7 @@ type DeviceLocalMaterializer struct {
 
 	mu       sync.Mutex
 	inflight map[string]*deviceLocalJob // by SourceKey; guarded by mu
+	jobs     uint64                     // jobs started; guarded by mu
 	// protected are the SourceKeys of the playlist last passed to Ensure:
 	// reclaiming space never evicts a work the wall is about to show.
 	protected map[string]bool // guarded by mu
@@ -237,6 +255,8 @@ type DeviceLocalMaterializer struct {
 }
 
 type deviceLocalJob struct {
+	// seq is the order the job was asked for in.
+	seq  uint64
 	done chan struct{}
 	err  error
 	// foreground marks the work a display request is waiting to show; admission puts
@@ -411,6 +431,21 @@ func (m *DeviceLocalMaterializer) Pending(source string, streaming bool) (wait f
 	}, true
 }
 
+// Fetch stores one work an artwork asked for while running and waits for it.
+// It leaves the protected set alone: that names the playlist on the wall.
+func (m *DeviceLocalMaterializer) Fetch(ctx context.Context, source string) error {
+	if m.fresh(source, 0) {
+		return nil
+	}
+	job := m.start(dp1playlist.PlaylistItem{Source: source}, true)
+	select {
+	case <-job.done:
+		return job.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Stream returns the playable prefix of a read still running, retained for the
 // caller to Release.
 func (m *DeviceLocalMaterializer) Stream(source string) (*ipfs.Stream, bool) {
@@ -474,6 +509,8 @@ func (m *DeviceLocalMaterializer) start(item dp1playlist.PlaylistItem, foregroun
 	}
 	job := &deviceLocalJob{done: make(chan struct{}), ready: make(chan struct{})}
 	job.foreground.Store(foreground)
+	m.jobs++
+	job.seq = m.jobs
 	if m.fence != nil {
 		job.barrier = m.fence.ClearBarrier()
 	}

@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <optional>
+#include <stop_token>
 #include <string>
 
 // A work controld is still reading, offered over its stream socket
@@ -22,4 +23,11 @@ bool streamable_source(const std::string& source);
 // Nothing when controld is not there or has no readable prefix of source.
 // Bounded: controld is local, and this is called on the frame loop.
 std::optional<ArtworkStream> open_artwork_stream(const std::string& socket_path, const std::string& source);
+// A link that names a file by CID on some host; controld decides whether it reads it.
+bool ipfs_link(const std::string& url);
+// Asks controld to store the file url names and returns its device-local
+// source, or nothing to let the request go where it was going. Blocks until
+// controld has read it, so it is not for the frame loop.
+std::optional<std::string> fetch_artwork_file(const std::string& socket_path, const std::string& url,
+                                              std::stop_token stop);
 }

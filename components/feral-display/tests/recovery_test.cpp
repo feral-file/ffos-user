@@ -101,6 +101,21 @@ void check_offline_slot_timing(const std::filesystem::path& directory) {
   }
 }
 }
+// A work still being read is passed over at once, comes back on the next
+// round, and fails like any other when there is nothing else to show.
+void check_not_ready(const std::filesystem::path& directory) {
+  ff::Store store((directory / "not-ready.sqlite").string());
+  ff::Playback p(store);
+  auto list = playlist();
+  list["items"].push_back({{"source", "https://example.org/next"}, {"duration", 0}});
+  p.tick(1000, 1000);
+  p.command("playback.replace", {{"playlist", list}});
+  p.not_ready(p.desired()->id);
+  check(p.desired()->index == 1, "A work that is not downloaded must be skipped at once");
+  p.not_ready(p.desired()->id);
+  check(p.desired()->index == 1 && p.desired()->stage == "failed", "With nothing ready the work must fail");
+}
+
 int main(){
   auto directory=std::filesystem::temp_directory_path()/("ff-recovery-test-"+ff::uuid());
   std::filesystem::create_directory(directory);
@@ -220,6 +235,7 @@ int main(){
     }
     check(p.desired()->index==1,"A yielded advisory must allow failed offline artwork to advance");
     check_offline_slot_timing(directory);
+    check_not_ready(directory);
     std::filesystem::remove_all(directory);std::cout<<"Bounded renderer recovery checks passed\n";
   }catch(const std::exception& error){std::filesystem::remove_all(directory);std::cerr<<error.what()<<'\n';return 1;}
 }

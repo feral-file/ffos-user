@@ -1,3 +1,4 @@
+#include "ff/media_kind.hpp"
 #include "ff/artwork_cache.hpp"
 #include "ff/cache_path.hpp"
 
@@ -61,7 +62,7 @@ bool http_url(const std::string& url) {
     std::transform(host.begin(), host.end(), host.begin(), [](unsigned char c){ return g_ascii_tolower(c); });
     if (host.ends_with('.')) host.pop_back();
     eligible = host != "localhost" && !host.ends_with(".localhost") && host != "[::1]" &&
-               !host.starts_with("127.") && host != "ff-player.internal" && !host.ends_with(".onchfs.invalid");
+               !host.starts_with("127.") && host != "ff-player.internal" && !virtual_cache_source(url);
   }
   curl_free(name);
   curl_url_cleanup(parsed);

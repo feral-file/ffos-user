@@ -991,6 +991,7 @@ func initializeApp(
 	// Before the first playlist is decoded: sources are mapped there.
 	gatewayLinks := config.Get().IPFSTuning(logger)
 	dp1.SetReadGatewayLinks(gatewayLinks.ReadGatewayLinks && !gatewayLinks.Disabled)
+	ipfsSource := dp1.IPFSSource
 	dp1 := dp1.New(dp1Client, json, io, logger, debug, sigVerifyEnabled)
 	wireHostLimits(dp1)
 
@@ -1223,7 +1224,7 @@ func initializeApp(
 		deviceLocalMaterializer = offlinecache.NewDeviceLocalMaterializer(cfg)
 		if ipfsResolver != nil {
 			// Without the socket a work plays once it has been read whole.
-			if err := offlinecache.ServeStreams(context, offlinecache.OptionsFromConfig(offlineCacheConfig).RootDir, deviceLocalMaterializer, logger); err != nil {
+			if err := offlinecache.ServeStreams(context, offlinecache.OptionsFromConfig(offlineCacheConfig).RootDir, deviceLocalMaterializer, ipfsSource, logger); err != nil {
 				logger.Warn("artwork streaming is off", zap.Error(err))
 			}
 		}
