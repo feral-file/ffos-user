@@ -34,14 +34,13 @@ func ipfsFile(t *testing.T, body, contentType string) ipfs.File {
 }
 
 func TestIPFSMaterializerStoresTheTreeAndTheEntry(t *testing.T) {
-	ts := setupReplay(t, offlinecache.MissPolicyFailClosed)
-	defer ts.ctrl.Finish()
+	store, _ := newTestStore(t)
 	ref, ok := contentpath.ParseIPFS("ipfs://QmfLEdx86ZWbktM3ZQy8P19M5xJrnwwN9U95iZHs5X48zk/?seed=7")
 	require.True(t, ok)
 	source := ref.SourceURL()
 	ctx, cancel := context.WithCancel(context.Background())
 	m := offlinecache.NewDeviceLocalMaterializer(offlinecache.DeviceLocalMaterializerConfig{
-		Store: ts.store, Logger: zaptest.NewLogger(t), Base: ctx,
+		Store: store, Logger: zaptest.NewLogger(t), Base: ctx,
 		IPFS: fakeIPFSResolver{&ipfs.Tree{Files: map[string]ipfs.File{
 			"index.html": ipfsFile(t, "<html></html>", "text/html"),
 			"js/a.js":    ipfsFile(t, "1", "text/javascript"),
@@ -50,13 +49,13 @@ func TestIPFSMaterializerStoresTheTreeAndTheEntry(t *testing.T) {
 	t.Cleanup(func() { cancel(); m.DrainForTest() })
 
 	require.Equal(t, 1, m.Ensure(context.Background(), []dp1playlist.PlaylistItem{{ID: "a", Source: source}}, 5*time.Second))
-	rec, err := ts.store.LoadItem(offlinecache.SourceKey(source))
+	rec, err := store.LoadItem(offlinecache.SourceKey(source))
 	require.NoError(t, err)
 	urls := map[string]bool{}
 	for _, res := range rec.Resources {
 		urls[res.URL] = true
 		if res.SHA256 != "" {
-			_, err := ts.store.ReadBlob(res.SHA256)
+			_, err := store.ReadBlob(res.SHA256)
 			assert.NoError(t, err, res.URL)
 		}
 	}

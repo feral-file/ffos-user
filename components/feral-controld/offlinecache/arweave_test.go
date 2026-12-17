@@ -50,13 +50,12 @@ func newArweaveMaterializer(t *testing.T, store offlinecache.Store, r offlinecac
 }
 
 func TestArweaveMaterializerStoresTheVerifiedWork(t *testing.T) {
-	ts := setupReplay(t, offlinecache.MissPolicyFailClosed)
-	defer ts.ctrl.Finish()
+	store, _ := newTestStore(t)
 	a, ok := contentpath.ParseArweave("ar://" + arTxID + "?seed=7")
 	require.True(t, ok)
 	source := a.SourceURL()
 	resolver := &fakeArweaveResolver{body: "<html>hi</html>", contentType: "text/html; charset=utf-8"}
-	m := newArweaveMaterializer(t, ts.store, resolver)
+	m := newArweaveMaterializer(t, store, resolver)
 
 	items := []dp1playlist.PlaylistItem{{ID: "a", Source: source}}
 	require.Equal(t, 1, m.Ensure(context.Background(), items, 5*time.Second))
@@ -64,7 +63,7 @@ func TestArweaveMaterializerStoresTheVerifiedWork(t *testing.T) {
 	req, _ := resolver.lastReq.Load().(arweave.Request)
 	assert.Equal(t, arTxID, req.TxID, "the resolver is asked for the id and nothing else")
 
-	rec, err := ts.store.LoadItem(offlinecache.SourceKey(source))
+	rec, err := store.LoadItem(offlinecache.SourceKey(source))
 	require.NoError(t, err)
 	assert.True(t, rec.Automatic)
 	assert.True(t, rec.Coverage.Complete)
@@ -86,18 +85,17 @@ func TestArweaveMaterializerStoresTheVerifiedWork(t *testing.T) {
 }
 
 func TestArweaveMaterializerFailuresLeaveNoRecord(t *testing.T) {
-	ts := setupReplay(t, offlinecache.MissPolicyFailClosed)
-	defer ts.ctrl.Finish()
+	store, _ := newTestStore(t)
 	a, _ := contentpath.ParseArweave("ar://" + arTxID)
 	source := a.SourceURL()
 	items := []dp1playlist.PlaylistItem{{ID: "a", Source: source}}
 
-	m := newArweaveMaterializer(t, ts.store, &fakeArweaveResolver{err: arweave.ErrBadProof})
+	m := newArweaveMaterializer(t, store, &fakeArweaveResolver{err: arweave.ErrBadProof})
 	assert.Equal(t, 0, m.Ensure(context.Background(), items, 5*time.Second))
-	_, err := ts.store.LoadItem(offlinecache.SourceKey(source))
+	_, err := store.LoadItem(offlinecache.SourceKey(source))
 	assert.ErrorIs(t, err, offlinecache.ErrItemNotFound, "bytes that failed verification are never stored")
 
 	// A disabled reader (no resolver) leaves the work unplayable, not broken.
-	m = newArweaveMaterializer(t, ts.store, nil)
+	m = newArweaveMaterializer(t, store, nil)
 	assert.Equal(t, 0, m.Ensure(context.Background(), items, 5*time.Second))
 }
