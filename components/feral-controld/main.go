@@ -690,8 +690,7 @@ func getConnectivityStatus(ctx context.Context, dc dbus.DBus, logger *zap.Logger
 	return connected, nil
 }
 
-// sleepInvalidateReconciler / playlistRecomputeReconciler /
-// statusForceRefreshReconciler builds the
+// sleepInvalidateReconciler / statusForceRefreshReconciler builds the
 // session.RegisterReconciler closures initializeApp wires (design doc §4).
 // Defined at FILE scope, not as inline closures inside initializeApp, for the
 // same reason externalLinkProbe lives in provisioning_wiring.go:

@@ -50,7 +50,7 @@ func writeBlobString(t *testing.T, store offlinecache.Store, content string) str
 	return hash
 }
 
-// sourceFor derives the deterministic source URL seedItem stores a record
+// sourceFor derives the deterministic source URL a seeded record is stored
 // under for a short test-local name, so tests can reference a seeded item
 // by name while still exercising the real source-keyed lookups
 // (offlinecache.SourceKey(sourceFor(name)) is the record's key).

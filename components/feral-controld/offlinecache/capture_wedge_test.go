@@ -350,7 +350,7 @@ func TestCapturer_CDPDiscoveryClientIsNotTheGuardedOne(t *testing.T) {
 }
 
 // fakePausedSession records Fetch verdicts so the capture-side guard can
-// be exercised without a browser. Send is what decidePausedRequest calls
+// be exercised without a browser. Send is what the capture guard calls
 // to answer a paused request.
 type fakePausedSession struct {
 	mu       sync.Mutex
