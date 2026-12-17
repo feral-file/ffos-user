@@ -100,3 +100,12 @@ Scope every command to what you touched. Each `components/<name>` is its own Go 
 - Shell hooks enforcing the ISO build guardrail: `.claude/settings.json`, `.codex/hooks.json`, `.cursor/hooks.json`, `.gemini/settings.json`, `.opencode/plugins/iso-build-guard.js`, all running `scripts/agent-iso-build-guard.sh`
 
 A repository-wide rule change lands here, and in `.cursor/rules/` when it is glob-scoped or always-on, in the same change. `CLAUDE.md` and `GEMINI.md` point here and name the two guardrail sections by title, so renaming either section means updating both.
+
+## Interfaces with other repositories
+
+Before changing something another repository may use (an HTTP route, a message or event, a schema, a config key, a published package), read this repository's entries in Canon's interface map. Each entry names the other repository and one file on each side. The map is a lead, not the answer: open both files before acting.
+
+```sh
+gh api repos/feral-file/canon/contents/reference/interface-map.json -H 'Accept: application/vnd.github.raw' \
+  | jq -c '.relationships[] | select(.status != "retired") | select(.producer == "feral-file/ffos-user" or .consumer == "feral-file/ffos-user") | {producer, consumer, kind, contract, status, producer_evidence, consumer_evidence}'
+```
