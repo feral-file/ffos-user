@@ -1,5 +1,11 @@
 # FFOS-USER - Component and User Data Repository
 
+> **This repository is merged into [feral-file/ffos](https://github.com/feral-file/ffos).**
+> `components/` and `users/` live there with their full history since 2026-12-17 (feral-file/ffos#210).
+> Open changes and issues in `ffos`. Images built from `ffos` `develop` no longer read this repository.
+> Until `ffos` `staging` and `release` are promoted, their image workflow still checks it out
+> (`ffos_user_ref`, default `develop`), so do not merge here.
+
 ## Overall State
 
 [![Code Coverage](https://img.shields.io/codecov/c/github/feral-file/ffos-user/develop?label=code%20coverage&logo=codecov)](https://codecov.io/gh/feral-file/ffos-user)
