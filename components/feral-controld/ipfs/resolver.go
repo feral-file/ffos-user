@@ -64,6 +64,9 @@ type Resolver struct {
 	limits    Limits
 	spill     string
 	logger    *zap.Logger
+	// kubo is the local node, asked before any gateway; nil when none is
+	// configured.
+	kubo *kubo
 }
 
 // File is one verified file, on disk until its Tree is closed.
@@ -114,6 +117,24 @@ func NewResolver(endpoints []string, spill string, stall time.Duration, logger *
 	}
 }
 
+// WithKubo makes the node whose API is on the unix socket the first source,
+// ahead of the gateways. An empty socket leaves the gateways alone.
+func (r *Resolver) WithKubo(socket string) *Resolver {
+	if socket != "" {
+		r.kubo = newKubo(socket)
+	}
+	return r
+}
+
+// Sources lists where a read is tried, in order.
+func (r *Resolver) Sources() []string {
+	var out []string
+	if r.kubo != nil {
+		out = append(out, kuboSource)
+	}
+	return append(out, r.endpoints...)
+}
+
 // Endpoints returns the gateways in use.
 func (r *Resolver) Endpoints() []string { return r.endpoints }
 
@@ -146,7 +167,7 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Tree, error) {
 		}
 	}()
 	tooLarge, notFound := 0, 0
-	for _, endpoint := range r.endpoints {
+	for _, endpoint := range r.Sources() {
 		tree, err := r.readFrom(ctx, endpoint, req, root, dir, &stream)
 		if err == nil {
 			outcome = nil
@@ -200,7 +221,11 @@ func (r *Resolver) readFrom(ctx context.Context, endpoint string, req Request, r
 				r.streamFile(bs, root, req.Path, stream, req.OnStream)
 			}()
 		}
-		err = r.fetch(ctx, bs, endpoint, req.CIDString, dir)
+		if endpoint == kuboSource {
+			err = r.fetchKubo(ctx, bs, root, req.CIDString, dir)
+		} else {
+			err = r.fetch(ctx, bs, endpoint, req.CIDString, dir)
+		}
 		bs.finish()
 		streaming.Wait()
 		if err == nil {
@@ -324,6 +349,44 @@ func (r *Resolver) fetch(ctx context.Context, bs *blocks, endpoint, cidString, d
 		return fmt.Errorf("ipfs: %s: HTTP %d", u, resp.StatusCode)
 	}
 	return readCAR(bs, &progressReader{r: resp.Body, timer: stall, stall: r.stall}, r.limits.Bytes+carOverhead)
+}
+
+// fetchKubo reads the work from the local node. The directories on the way to
+// dir are asked for one block at a time (a few small blocks), so that the walk
+// to the target is done here, over blocks hashed here; the target's own DAG is
+// then exported as a CAR. Kubo checks what it fetches too, but nothing is
+// taken on its word.
+func (r *Resolver) fetchKubo(ctx context.Context, bs *blocks, root cid, cidString, dir string) error {
+	target := cidString
+	if dir != "" {
+		bs.setFetch(func(c cid) ([]byte, error) { return r.kubo.block(ctx, c.String(), r.stall) })
+		w := &walker{blocks: bs, limits: r.limits}
+		at, depth := root, 0
+		for _, name := range strings.Split(dir, "/") {
+			nd, err := w.visit(at, depth)
+			if err != nil {
+				bs.setFetch(nil)
+				return err
+			}
+			if at, err = w.lookup(nd, depth, name); err != nil {
+				bs.setFetch(nil)
+				return err
+			}
+			depth++
+		}
+		bs.setFetch(nil)
+		target = at.String()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stall := time.AfterFunc(r.stall, cancel)
+	defer stall.Stop()
+	body, err := r.kubo.export(ctx, target)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = body.Close() }()
+	return readCAR(bs, &progressReader{r: body, timer: stall, stall: r.stall}, r.limits.Bytes+carOverhead)
 }
 
 // progressReader pushes the stall deadline back each time bytes arrive.

@@ -82,6 +82,11 @@ systemctl --user start --no-block "feral-controld.service" || echo "WARN: feral-
 # NetworkManager, or sudo call cannot delay the rest of FF OS startup.
 systemctl --user start --no-block "enable-wake-on-lan.service" || echo "WARN: enable-wake-on-lan.service failed to start"
 
+# feral-ipfs is a cache for controld's ipfs:// reader and nothing in boot waits
+# on it: --no-block, and controld falls back to its other sources when it is
+# down.
+systemctl --user start --no-block "feral-ipfs.service" || echo "WARN: feral-ipfs.service failed to start"
+
 # Every blocking start/enable below is best-effort (|| echo WARN): this script
 # runs under set -euo pipefail, so without that ONE failed unit (e.g.
 # feral-player on a bad bundle) aborts the script here and nothing after it

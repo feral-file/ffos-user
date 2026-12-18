@@ -1189,7 +1189,14 @@ func initializeApp(
 			// Works are read to the cache's own filesystem: /tmp is memory.
 			spill := filepath.Join(offlinecache.OptionsFromConfig(offlineCacheConfig).RootDir, "ipfs-tmp")
 			ipfsResolver = ipfs.NewResolver(ipfsConfig.Gateways, spill, time.Duration(ipfsConfig.StallTimeoutSeconds)*time.Second, logger)
-			logger.Info("ipfs reader ready", zap.Strings("gateways", ipfsResolver.Endpoints()))
+			if !ipfsConfig.KuboDisabled {
+				socket := ipfsConfig.KuboSocket
+				if socket == "" {
+					socket = ipfs.DefaultKuboSocket
+				}
+				ipfsResolver.WithKubo(socket)
+			}
+			logger.Info("ipfs reader ready", zap.Strings("sources", ipfsResolver.Sources()))
 		}
 		cfg := offlinecache.DeviceLocalMaterializerConfig{
 			Store: offlineCacheStore, Logger: logger, Base: context,

@@ -847,9 +847,16 @@ type IPFSConfig struct {
 	// `https://<cid>.ipfs.<host>` links by their CID, ignoring the host. Off by
 	// default: such a link is then loaded from its gateway.
 	ReadGatewayLinks bool `json:"readGatewayLinks,omitempty"`
-	// Gateways replaces the default list, in order of preference. They are not
-	// trusted with the bytes; they must serve CAR responses.
+	// Gateways replaces the default list of fallback gateways, asked in order
+	// after the local node. They are not trusted with the bytes; they must
+	// serve CAR responses.
 	Gateways []string `json:"gateways,omitempty"`
+	// KuboDisabled leaves the local feral-ipfs node out, so only Gateways are
+	// asked.
+	KuboDisabled bool `json:"kuboDisabled,omitempty"`
+	// KuboSocket replaces the unix socket of the local node's API; empty is
+	// the default (ipfs.DefaultKuboSocket).
+	KuboSocket string `json:"kuboSocket,omitempty"`
 	// StallTimeoutSeconds is how long a gateway may send nothing; 0 is the
 	// default.
 	StallTimeoutSeconds int `json:"stallTimeoutSeconds,omitempty"`

@@ -1,0 +1,23 @@
+[Unit]
+Description=Feral File IPFS node (fetch only, for controld)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/home/feralfile/scripts/run-ipfs.sh
+Restart=always
+RestartSec=10
+# The node must never take the display's memory or CPU. GOMEMLIMIT keeps the Go
+# heap under the cgroup cap; the page cache the cap also counts is reclaimable.
+Environment="GOMEMLIMIT=384MiB"
+MemoryMax=512M
+CPUWeight=20
+IOWeight=20
+Nice=10
+StandardOutput=append:/home/feralfile/.logs/ipfs.log
+StandardError=append:/home/feralfile/.logs/ipfs.log
+
+# Activation is the explicit --no-block start in .start-services.sh; see
+# feral-controld.service.
+[Install]
+WantedBy=default.target

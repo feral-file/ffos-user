@@ -82,6 +82,9 @@ type blocks struct {
 	off      int64
 	index    map[string]span
 	finished bool
+	// fetch, when set, supplies a block the answer does not carry. What it
+	// returns is hashed here like any other block.
+	fetch func(c cid) ([]byte, error)
 }
 
 type span struct {
@@ -121,6 +124,28 @@ func (bs *blocks) add(data []byte) error {
 	return nil
 }
 
+// setFetch sets or clears the supplier of blocks the answer lacks.
+func (bs *blocks) setFetch(fn func(c cid) ([]byte, error)) {
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	bs.fetch = fn
+}
+
+// canFetch says whether a missing block can still be supplied.
+func (bs *blocks) canFetch() bool {
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	return bs.fetch != nil
+}
+
+// has says whether the block is here.
+func (bs *blocks) has(c cid) bool {
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	_, ok := bs.index[c.digest]
+	return ok
+}
+
 // finish says no more blocks are coming.
 func (bs *blocks) finish() {
 	bs.mu.Lock()
@@ -153,7 +178,20 @@ func (bs *blocks) get(c cid) ([]byte, error) {
 	}
 	bs.mu.Lock()
 	at, ok := bs.index[c.digest]
+	fetch := bs.fetch
 	bs.mu.Unlock()
+	if !ok && fetch != nil {
+		raw, err := fetch(c)
+		if err != nil {
+			return nil, err
+		}
+		if err := bs.add(raw); err != nil {
+			return nil, err
+		}
+		bs.mu.Lock()
+		at, ok = bs.index[c.digest]
+		bs.mu.Unlock()
+	}
 	if !ok {
 		return nil, ErrIncomplete
 	}
@@ -412,7 +450,9 @@ func (w *walker) entries(nd *node, depth int, partial bool, fn func(name string,
 					return err
 				}
 			default:
-				if _, ok := w.blocks.index[l.to.digest]; partial && !ok {
+				// A gateway sends only the shards on the path; a block
+				// supplier can be asked for the rest.
+				if partial && !w.blocks.has(l.to) && !w.blocks.canFetch() {
 					continue
 				}
 				child, err := w.visit(l.to, depth+1)
