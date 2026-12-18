@@ -19,14 +19,14 @@ func TestIPFSSourceMapsOnlyTheScheme(t *testing.T) {
 	assert.True(t, dp1.SameDeviceLocalWork("ipfs://"+cid+"/27/1x.gif", mapped))
 
 	link := "https://ipfs.io/ipfs/" + cid + "/27/1x.gif"
-	assert.Equal(t, link, dp1.DeviceLocalSource(link), "a gateway link is loaded from its gateway, as before")
+	assert.True(t, contentpath.IsIPFSSourceURL(dp1.DeviceLocalSource(link)), "a gateway link naming a CID is read by the device")
 }
 
-func TestIPFSSourceReadsGatewayLinksOnlyWhenOn(t *testing.T) {
+func TestIPFSSourceReadsGatewayLinksUnlessOff(t *testing.T) {
 	const link = "https://ipfs.io/ipfs/QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG?seed=1"
+	dp1.SetReadGatewayLinks(false)
 	assert.Equal(t, link, dp1.IPFSSource(link))
 	dp1.SetReadGatewayLinks(true)
-	t.Cleanup(func() { dp1.SetReadGatewayLinks(false) })
 	mapped := dp1.IPFSSource(link)
 	assert.True(t, contentpath.IsIPFSSourceURL(mapped), mapped)
 	assert.True(t, dp1.SameIPFSWork(link, mapped))

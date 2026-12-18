@@ -77,7 +77,7 @@ methods={
     'artworkCache.clear':obj(),'artworkPermissions.set':ref('artworkPermissions'),'settings.set':ref('settings'),'policy.set':ref('policy'),
     'display.rejected':obj(),
     'health.set':{**obj({'thermal':boolean,'serviceFailure':boolean}),'minProperties':1},
-    'connectivity.set':obj({'online':boolean,'sources':obj({'bundleRoot':text(4096),'gateway':text(4096),'userAgent':text(1024),'gatewayHosts':{'type':'array','maxItems':1024,'items':text(253)}},('bundleRoot',))},('online',)),
+    'connectivity.set':obj({'online':boolean,'sources':obj({'bundleRoot':text(4096)},('bundleRoot',))},('online',)),
     'overlay.set':obj({'owner':enum('setup','pairing','recovery','offline_cache'),'state':identifier,'fields':{'type':'object','additionalProperties':True}},('owner','state')),
     'offlineCapture.set':{'oneOf':[obj({'stop':{'const':True}},('stop',)),obj({'item':ref('item'),'current':{'type':'integer','minimum':1,'maximum':max_items},'total':{'type':'integer','minimum':1,'maximum':max_items},'afterOccurrence':identifier},('item','current','total'))]},
     'input.dispatch':{'oneOf':inputs},

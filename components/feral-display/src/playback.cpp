@@ -919,14 +919,8 @@ Json Playback::dispatch(std::string_view method, const Json& p) {
     bool sources_changed = false;
     if (p.contains("sources")) {
       const auto& sources = p.at("sources");
-      fields(sources, {"bundleRoot", "gatewayHosts", "gateway", "userAgent"});
+      fields(sources, {"bundleRoot"});
       require(string_field(sources, "bundleRoot", 4096).starts_with("/"), "invalid_params", "Expected an absolute bundle directory");
-      optional_text(sources, "gateway", 4096);
-      optional_text(sources, "userAgent", 1024);
-      if (sources.contains("gatewayHosts")) {
-        require(sources["gatewayHosts"].is_array() && sources["gatewayHosts"].size() <= 1024, "invalid_params", "Invalid gateway host list");
-        for (const auto& host : sources["gatewayHosts"]) require(host.is_string() && host.get_ref<const std::string&>().size() <= 253, "invalid_params", "Invalid gateway host");
-      }
       sources_changed = connectivity_known_ && !connectivity_assumed_ && sources != artwork_sources_;
       artwork_sources_ = sources;
     }

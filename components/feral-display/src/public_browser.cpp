@@ -78,8 +78,7 @@ PublicBrowser::PublicBrowser(Playback& p, Presentation& ui, Occurrence o,
     auto source = occurrence_.item.at("source").get<std::string>();
     capture_ = std::move(capture);
     if (!offline_ && !capture_) {
-      const auto route = artwork_route(playback_.artwork_sources(), occurrence_.item, source, true);
-      routed_document_ = route.url != source;
+      routed_document_ = artwork_route(occurrence_.item, source) != source;
       navigation_url_ = gateway_document_url(source);
     }
     if (capture_ && !capture_->file_entry.empty())
@@ -360,16 +359,9 @@ void PublicBrowser::record_observed_resource(const std::string& raw_url, const s
 }
 void PublicBrowser::continue_live(const std::string& request, const std::string& session, const Json& network) {
   auto url = network.at("url").get<std::string>();
-  auto route = artwork_route(playback_.artwork_sources(), occurrence_.item, url, true);
+  const auto route = artwork_route(occurrence_.item, url);
   Json params = {{"requestId", request}};
-  if (route.url != url) params["url"] = route.url;
-  if (!route.user_agent.empty()) {
-    Json headers = Json::array();
-    for (const auto& [name,value] : network.at("headers").items())
-      if (strcasecmp(name.c_str(), "User-Agent")) headers.push_back({{"name",name},{"value",value}});
-    headers.push_back({{"name","User-Agent"},{"value",route.user_agent}});
-    params["headers"] = headers;
-  }
+  if (route != url) params["url"] = route;
   send("Fetch.continueRequest", params, session);
 }
 bool PublicBrowser::continue_mixed_request(const std::string& session, const std::string& request) {
@@ -440,7 +432,7 @@ void PublicBrowser::message(const Json& m) {
       // A file named by CID is asked of controld first, on any host.
       patterns.push_back({{"urlPattern", "*://*/ipfs/*"}});
       patterns.push_back({{"urlPattern", "*://*.ipfs.*/*"}});
-      auto hosts = playback_.artwork_sources().value("gatewayHosts", Json::array());
+      Json hosts = Json::array();
       if (occurrence_.item.contains("ffObservedGateway")) {
         auto source = occurrence_.item.at("source").get<std::string>();
         auto uri = g_uri_parse(source.c_str(), G_URI_FLAGS_ENCODED, nullptr);

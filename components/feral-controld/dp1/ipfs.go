@@ -6,17 +6,18 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/contentpath"
 )
 
-// readGatewayLinks is the config switch `ipfs.readGatewayLinks`. A process-wide
-// value because sources are mapped while a playlist is decoded, where nothing
-// can be passed in.
-var readGatewayLinks atomic.Bool
+// gatewayLinksOff is set when the ipfs reader is disabled. A process-wide value
+// because sources are mapped while a playlist is decoded, where nothing can be
+// passed in.
+var gatewayLinksOff atomic.Bool
 
 // SetReadGatewayLinks chooses whether a gateway link naming a CID is read by the
-// device like an ipfs:// source. Set once at startup.
-func SetReadGatewayLinks(on bool) { readGatewayLinks.Store(on) }
+// device like an ipfs:// source. On unless the reader is disabled; set once at
+// startup.
+func SetReadGatewayLinks(on bool) { gatewayLinksOff.Store(!on) }
 
 // IPFSSource returns the device-local source for an ipfs:// source, and for a
-// gateway link when SetReadGatewayLinks is on, or source unchanged.
+// gateway link naming a CID, or source unchanged.
 func IPFSSource(source string) string {
 	if r, ok := parseIPFSURI(source); ok {
 		return r.SourceURL()
@@ -28,7 +29,7 @@ func parseIPFSURI(s string) (contentpath.IPFSRef, bool) {
 	if r, ok := contentpath.ParseIPFS(s); ok {
 		return r, true
 	}
-	if !readGatewayLinks.Load() {
+	if gatewayLinksOff.Load() {
 		return contentpath.IPFSRef{}, false
 	}
 	return contentpath.ParseGatewayIPFS(s)

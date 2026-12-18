@@ -4,15 +4,12 @@
 int main() {
   const std::string path = "/ipfs/QmePX7dqW9WFdm1rvNc5hmVmyJ2JdWbKxpCGzyEFPTCuRT/lib.js";
   const std::string source = "https://dweb.link" + path;
-  const std::string configured = "https://ipfs.raribleuserdata.com";
-  ff::Json sources = {{"gatewayHosts", {"dweb.link"}}, {"gateway", configured}};
+  // A work with no observed route loads from its own URL, whatever the host.
+  if (ff::artwork_route(ff::Json{{"source", source}}, source) != source) throw std::runtime_error("Unexpected route");
+  // controld's observed fallback for the same content is used, on the same CID only.
   for (const std::string observed : {"https://ipfs.filebase.io", "https://gateway.pinata.cloud"}) {
     ff::Json item = {{"source", source}, {"ffObservedGateway", observed + path}};
-    auto browser = ff::artwork_route(sources, item, source, true);
-    const auto wanted = observed == "https://ipfs.filebase.io" ? configured : observed;
-    if (browser.url != wanted + path) throw std::runtime_error("Unexpected browser gateway");
-    if (ff::artwork_route(sources, item, source).url != observed + path)
-      throw std::runtime_error("Native media lost its verified route");
+    if (ff::artwork_route(item, source) != observed + path) throw std::runtime_error("Lost the observed route");
   }
   const auto expect = [](const std::string& got, const std::string& wanted) {
     if (got != wanted) throw std::runtime_error("Unexpected document URL: " + got + " (wanted " + wanted + ")");

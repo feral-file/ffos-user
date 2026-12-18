@@ -62,7 +62,6 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/softap"
 	"github.com/feral-file/ffos-user/components/feral-controld/state"
 	"github.com/feral-file/ffos-user/components/feral-controld/status"
-	"github.com/feral-file/ffos-user/components/feral-controld/uarewrite"
 	"github.com/feral-file/ffos-user/components/feral-controld/watchdog"
 	"github.com/feral-file/ffos-user/components/feral-controld/web3"
 	"github.com/feral-file/ffos-user/components/feral-controld/wifictl"
@@ -126,7 +125,6 @@ type app struct {
 	// the narrower ProgressObserver interface, which has no Close method —
 	// see offlinecache.Runtime.Notifier's doc.
 	OfflineCacheNotifier *offlinecache.Notifier
-	GatewayPolicy        *uarewrite.Policy
 	Hub                  hub.Hub
 	LinkChecker          *status.LinkChecker
 	// Netlog is the WAN-outage flight recorder; nil when disabled by config,
@@ -222,7 +220,6 @@ func main() {
 		logger.StreamPlayerSampleRate(streamConfig),
 		config.MintPairingConfig,
 		config.OfflineCache,
-		config.GatewayUserAgentTuning(finalLogger),
 		config.Netlog,
 		provisioningTuningFromConfig(config.ProvisioningTuning(finalLogger), finalLogger),
 		config.ControlTuning(finalLogger),
@@ -854,7 +851,6 @@ func initializeApp(
 	playerLogSampleRate float64,
 	mintPairingConfig *config.MintPairingConfig,
 	offlineCacheConfig *config.OfflineCacheConfig,
-	gatewayUserAgentConfig *config.GatewayUserAgentConfig,
 	netlogConfig *config.NetlogConfig,
 	provTuning provisioning.Tuning,
 	controlConfig config.ControlConfig,
@@ -990,7 +986,7 @@ func initializeApp(
 	dp1Client := offlinecache.NewGuardedHTTPClient(net.DefaultResolver, wrapper.HTTPClientTimeout)
 	// Before the first playlist is decoded: sources are mapped there.
 	gatewayLinks := config.Get().IPFSTuning(logger)
-	dp1.SetReadGatewayLinks(gatewayLinks.ReadGatewayLinks && !gatewayLinks.Disabled)
+	dp1.SetReadGatewayLinks(!gatewayLinks.Disabled)
 	ipfsSource := dp1.IPFSSource
 	dp1 := dp1.New(dp1Client, json, io, logger, debug, sigVerifyEnabled)
 	wireHostLimits(dp1)
@@ -1240,48 +1236,6 @@ func initializeApp(
 			zap.Bool("offline_cache_feature", offlineCache != nil))
 	}
 
-	// Kiosk User-Agent rewrite (#296). Built independently of the offline
-	// cache above and defaulting ON: an artwork whose origin challenges
-	// browser User-Agents never renders at all, and a device whose config
-	// predates this key must still get the fix.
-	//
-	// A bad host entry is NOT fatal, and it must not take the WORKING
-	// entries down with it. config.Load failing is fatal under
-	// Restart=always and this daemon owns every recovery surface on the
-	// device, so nothing here may crash-loop the box out of reach — but
-	// "degrade" has to mean degrade, not switch off. Appending one typo'd
-	// gateway to a working list used to disable the rewrite entirely,
-	// re-opening #296 for ipfs.io and dweb.link over an edit about a
-	// different host; NewFromOperatorHosts drops only what it cannot use.
-	// The rejected entries are logged at Error individually because on a
-	// headless device this log is the only place the operator's mistake
-	// is visible at all.
-	// uaPolicy is the same policy, kept for the media health probe so it
-	// dials the wire the kiosk would (nil when the rewrite is off).
-	var uaPolicy *uarewrite.Policy
-	if gatewayUserAgentConfig.IsEnabled() {
-		var uaHosts []string
-		var uaAgent, uaGateway string
-		if gatewayUserAgentConfig != nil {
-			uaHosts = gatewayUserAgentConfig.Hosts
-			uaAgent = gatewayUserAgentConfig.UserAgent
-			uaGateway = gatewayUserAgentConfig.ReplacementGateway
-		}
-		policy, rejected, err := uarewrite.NewFromOperatorHosts(uaHosts, uaAgent, uaGateway)
-		if len(rejected) > 0 {
-			logger.Error("Ignoring unusable gatewayUserAgent entries; the rest of the block still applies",
-				zap.Strings("rejected", rejected))
-		}
-		if err != nil {
-			// Only reachable if the BUILT-IN host list is unusable, i.e. a
-			// programming error — still not worth crash-looping over.
-			logger.Error("Invalid gatewayUserAgent config; kiosk User-Agent rewrite disabled",
-				zap.Error(err))
-		} else {
-			uaPolicy = policy
-		}
-	}
-
 	// Command handler. The raw handler serves internal daemon lifecycle flows
 	// (e.g. OOM recovery) directly; external ingress (relayer + LAN hub) is
 	// wrapped with command-storm protection so both paths share one set of
@@ -1369,7 +1323,7 @@ func initializeApp(
 	// The probe sends the kiosk's own User-Agent (kiosk_useragent.go), read
 	// from the kiosk's DevTools endpoint for the app's lifetime.
 	kioskUA := newNativeKioskUserAgent(nativePlayer, logger)
-	mediaHealthSvc, mediaHealthLookahead, mediaHealthPusher := wireMediaHealth(mediaHealthCfg, uaPolicy, uaPolicy != nil, kioskUA.Get, mediaHealthOnline.Load, mediaHealthReplayable, nil, logger)
+	mediaHealthSvc, mediaHealthLookahead, mediaHealthPusher := wireMediaHealth(mediaHealthCfg, true, kioskUA.Get, mediaHealthOnline.Load, mediaHealthReplayable, nil, logger)
 	if mediaHealthSvc != nil {
 		nativeCommands.GatewayOverride = mediaHealthSvc.GatewayOverride
 		commandrouter.SetMediaHealth(rawCmdHandler, mediaHealthSvc, logger)
@@ -1401,11 +1355,7 @@ func initializeApp(
 		// typed-nil guard as wireMediaHealth.
 		var renderer mediahealth.Renderer
 		if offlineCacheRendererFactory != nil {
-			var routing offlinecache.MediaHealthRouting
-			if uaPolicy != nil {
-				routing = offlinecache.MediaHealthRouting{Policy: uaPolicy, Override: mediaHealthSvc.GatewayOverride, SlashBareCID: true}
-			}
-			renderer = offlineCacheRendererFactory(routing)
+			renderer = offlineCacheRendererFactory(offlinecache.MediaHealthRouting{Override: mediaHealthSvc.GatewayOverride, SlashBareCID: true})
 		}
 		if l1 := wireMediaHealthL1(config.Get().MediaHealthTuning(logger), mediaHealthSvc.Store(), renderer,
 			func() (time.Time, bool) { return devicectl.PlayerAsleepSince(executor) }, admit, logger); l1 != nil {
@@ -1746,11 +1696,6 @@ func initializeApp(
 	// Host connectivity is independent of CDP/page generations and reconnects
 	// with the native process. Remaining legacy consumers are migrated separately.
 	sources := &playerlink.ArtworkSources{BundleRoot: offlinecache.OptionsFromConfig(offlineCacheConfig).RootDir}
-	if uaPolicy != nil {
-		sources.GatewayHosts = uaPolicy.Hosts()
-		sources.UserAgent = uaPolicy.UserAgent()
-		sources.Gateway = uaPolicy.ReplacementGateway()
-	}
 	nativePlayer.Sources = sources
 	// Generation re-check seams (§4): a moved generation across an
 	// in-flight setSleepMode send or CDP command reply means the ack may not
@@ -1914,7 +1859,6 @@ func initializeApp(
 		PlaylistScheduler:       playlistScheduler,
 		MintPairing:             mintPairing,
 		KioskReplay:             kioskReplay,
-		GatewayPolicy:           uaPolicy,
 		OfflineCacheService:     offlineCache,
 		observeLiveSoftware:     observeLiveSoftware,
 		setLiveSoftwareObserver: setLiveSoftwareObserver,

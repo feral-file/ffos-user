@@ -111,28 +111,12 @@ const (
 	UnreachableServer Unreachable = "server_error"
 )
 
-// Rewriter is the kiosk's gateway policy, as this package needs it: which
-// wire URL and User-Agent the kiosk would actually use for a source. The
-// production value is *uarewrite.Policy; nil means "probe the source as
-// written with the client's default agent".
-type Rewriter interface {
-	// RewriteURL returns the URL a content-addressed request on a hostile
-	// gateway is redirected to, and whether a rewrite applies.
-	RewriteURL(rawURL string) (string, bool)
-	// Matches reports whether the host is one the policy rewrites the
-	// User-Agent for (when RewriteURL does not apply).
-	Matches(rawURL string) bool
-	// UserAgent is the replacement agent for a matching request.
-	UserAgent() string
-}
-
 // Probe performs ONE source's L0 probe: the data: shortcut, the kiosk
 // rewrite, the ranged GET with the indexer's 206/416/short-prefix rules,
 // the status table, then the content rules.
 type Probe struct {
 	Fetcher   Fetcher
 	Validator *ContentValidator
-	Rewriter  Rewriter
 	// MaxBytes is the probe window (DefaultProbeMaxBytes when 0).
 	MaxBytes int
 	// ItemTimeout bounds one source's WHOLE probe, guard DNS included
@@ -418,11 +402,6 @@ type fetchOutcome struct {
 
 func (p *Probe) fetch(ctx context.Context, wireURL, agent string, maxBytes int, ranged bool) (*fetchOutcome, error) {
 	req := FetchRequest{URL: wireURL, UserAgent: agent, MaxBodyBytes: maxBytes}
-	if p.Rewriter != nil {
-		// The same policy the initial URL went through, applied per hop
-		// by the fetcher (FetchRequest.Redirect).
-		req.Redirect = p.wire
-	}
 	if ranged {
 		req.RangeBytes = maxBytes
 	}
@@ -460,25 +439,11 @@ const LabelHeader = "X-Ffos-Media-Health-Label"
 // (contentpath.SlashBeforeQuery): the bare shape 301s to a page without
 // the query, and a verdict on that page would be about the wrong document.
 func (p *Probe) wire(source string) (string, string) {
-	wireURL, agent := p.policyWire(source)
+	wireURL, agent := source, p.kioskAgent()
 	if slashed, ok := contentpath.SlashBeforeQuery(wireURL); ok {
 		wireURL = slashed
 	}
 	return wireURL, agent
-}
-
-func (p *Probe) policyWire(source string) (string, string) {
-	kiosk := p.kioskAgent()
-	if p.Rewriter == nil {
-		return source, kiosk
-	}
-	if rewritten, ok := p.Rewriter.RewriteURL(source); ok {
-		return rewritten, kiosk
-	}
-	if p.Rewriter.Matches(source) {
-		return source, p.Rewriter.UserAgent()
-	}
-	return source, kiosk
 }
 
 // kioskAgent is the kiosk's own User-Agent, "" when unknown.

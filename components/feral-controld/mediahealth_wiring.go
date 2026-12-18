@@ -18,7 +18,6 @@ import (
 	"github.com/feral-file/ffos-user/components/feral-controld/offlinecache"
 	"github.com/feral-file/ffos-user/components/feral-controld/screenshot"
 	"github.com/feral-file/ffos-user/components/feral-controld/setupui"
-	"github.com/feral-file/ffos-user/components/feral-controld/uarewrite"
 )
 
 // mediaHealthMinFreeBytes is the free-space reserve below which the media
@@ -36,12 +35,6 @@ const mediaHealthMinFreeBytes = offlinecache.DefaultMinFreeDiskBytes
 // be opened — the daemon then runs exactly as before #392: display requests forwarded
 // unprobed, no hints, no per-item status.
 //
-// rewriter is the kiosk's gateway policy, so the probe sees the same wire
-// the player fetches (ipfs.io/dweb.link content-addressed paths go to the
-// replacement gateway; other paths on those hosts get the policy agent).
-// A nil *uarewrite.Policy must NOT be assigned to the interface field — a
-// typed nil would pass the nil check inside the probe — hence the guard.
-//
 // online is the device's applied internet verdict (the mediator's
 // connectivity edges, see main): play failures observed while it is false
 // are recorded but never counted, so an outage cannot mark the wall broken.
@@ -51,7 +44,7 @@ const mediaHealthMinFreeBytes = offlinecache.DefaultMinFreeDiskBytes
 //
 // overrideActive says the kiosk interceptor runs and will load a work
 // through the fallback gateway the probe found serving it.
-func wireMediaHealth(cfg config.MediaHealthConfig, rewriter *uarewrite.Policy, overrideActive bool, kioskUA func() string, online func() bool, replayable func(string) bool, pushHints mediahealth.HintSender, logger *zap.Logger) (*mediahealth.Service, *mediahealth.Lookahead, *mediahealth.HintPusher) {
+func wireMediaHealth(cfg config.MediaHealthConfig, overrideActive bool, kioskUA func() string, online func() bool, replayable func(string) bool, pushHints mediahealth.HintSender, logger *zap.Logger) (*mediahealth.Service, *mediahealth.Lookahead, *mediahealth.HintPusher) {
 	gateways := mediahealth.NewGateways(cfg.IPFSGateways, cfg.ArweaveGateways)
 	if cfg.Disabled {
 		logger.Warn("media health disabled by config; display requests are forwarded unprobed and carry no hints")
@@ -92,9 +85,6 @@ func wireMediaHealth(cfg config.MediaHealthConfig, rewriter *uarewrite.Policy, o
 		OverrideActive: overrideActive,
 		KioskUserAgent: kioskUA,
 	}
-	if rewriter != nil {
-		probe.Rewriter = rewriter
-	}
 	// One HostLimiter for the pass and the lookahead: per-host pacing and
 	// 429/503 cooldowns only work if both consumers see the same state.
 	prober := &mediahealth.Prober{
@@ -132,8 +122,7 @@ func wireMediaHealth(cfg config.MediaHealthConfig, rewriter *uarewrite.Policy, o
 		zap.Int("probe_max_bytes", maxBytes),
 		zap.Int("cast_items", cmp.Or(cfg.CastItems, mediahealth.DefaultPassItems)),
 		zap.Int("cast_concurrency", cmp.Or(cfg.CastConcurrency, mediahealth.DefaultConcurrency)),
-		zap.Bool("lookahead", lookahead != nil),
-		zap.Bool("rewriter", rewriter != nil))
+		zap.Bool("lookahead", lookahead != nil))
 	if pusher != nil {
 		// The Service computes the map exactly as every push does.
 		pusher.Hints = svc.Hints

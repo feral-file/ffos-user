@@ -61,6 +61,12 @@ done
 # under set -e: hence --no-block, with Restart=always as the recovery rail.
 assert_contains "$start_services" 'systemctl --user start --no-block "feral-controld.service"'
 assert_contains "$units_dir/feral-controld.service" "Restart=always"
+# feral-ipfs is a cache for controld's ipfs:// reader: never started blocking,
+# never tied to chromium-ready.target, and capped so it cannot take the
+# display's memory.
+assert_contains "$start_services" 'systemctl --user start --no-block "feral-ipfs.service"'
+assert_contains "$units_dir/feral-ipfs.service" "MemoryMax=512M"
+assert_contains "$units_dir/feral-ipfs.service" "GOMEMLIMIT=384MiB"
 
 # The old design tore controld down with every Chromium restart via
 # PartOf=chromium-ready.target, killing live recovery/provisioning sessions. It

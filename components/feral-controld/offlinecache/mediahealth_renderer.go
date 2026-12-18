@@ -10,7 +10,6 @@ import (
 	"image"
 	"image/png"
 	go_http "net/http"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -48,11 +47,6 @@ type mediaHealthRenderer struct {
 // must reproduce or it judges a page the wall never shows (PR #443 review,
 // F22, F29). The zero value renders every request as written.
 type MediaHealthRouting struct {
-	// Policy is the kiosk's static gateway policy (uarewrite.Policy):
-	// a content-addressed path on a hostile gateway goes to the
-	// replacement gateway, any other request to those hosts gets the
-	// policy agent.
-	Policy mediahealth.Rewriter
 	// Override is the media-health store's recorded fallback gateway
 	// (mediahealth.Service.GatewayOverride), consulted per request with
 	// its Referer BEFORE the static policy, exactly as the kiosk's
@@ -117,7 +111,7 @@ func (rt MediaHealthRouting) navigationURL(source string) string {
 // agent). nil when there is nothing to apply. The guard judges whatever
 // destination this returns.
 func renderRewrite(rt MediaHealthRouting) func(string, map[string]string) (string, []map[string]string, bool) {
-	if rt.Policy == nil && rt.Override == nil && !rt.SlashBareCID {
+	if rt.Override == nil && !rt.SlashBareCID {
 		return nil
 	}
 	return func(rawURL string, headers map[string]string) (string, []map[string]string, bool) {
@@ -131,12 +125,6 @@ func renderRewrite(rt MediaHealthRouting) func(string, map[string]string) (strin
 			if target, ok := rt.Override(reqURL, referrerHeader(headers)); ok {
 				return target, nil, true
 			}
-		}
-		if rt.Policy != nil && rt.Policy.Matches(reqURL) {
-			if target, ok := rt.Policy.RewriteURL(reqURL); ok {
-				return target, nil, true
-			}
-			return reqURL, userAgentHeaders(headers, rt.Policy.UserAgent()), true
 		}
 		if reqURL != rawURL {
 			return reqURL, nil, true
@@ -154,29 +142,6 @@ func referrerHeader(headers map[string]string) string {
 		}
 	}
 	return ""
-}
-
-// userAgentHeaders mirrors uarewrite.Policy.RewriteHeaders: the request's
-// headers with User-Agent replaced (or added), sorted by name.
-func userAgentHeaders(headers map[string]string, agent string) []map[string]string {
-	out := make([]map[string]string, 0, len(headers)+1)
-	replaced := false
-	for name, value := range headers {
-		if strings.EqualFold(name, "user-agent") {
-			if replaced {
-				continue
-			}
-			out = append(out, map[string]string{"name": name, "value": agent})
-			replaced = true
-			continue
-		}
-		out = append(out, map[string]string{"name": name, "value": value})
-	}
-	if !replaced {
-		out = append(out, map[string]string{"name": "User-Agent", "value": agent})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i]["name"] < out[j]["name"] })
-	return out
 }
 
 const (

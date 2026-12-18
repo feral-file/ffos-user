@@ -260,62 +260,25 @@ func TestProbeOne_DataURIPayloads(t *testing.T) {
 	assert.Equal(t, CategoryUnsupported, CategoryOf(ReasonUnsupportedMimeType, 0))
 }
 
-// fakeRewriter is a Rewriter double: one host is hostile, one CID path
-// redirects to a replacement gateway.
-type fakeRewriter struct{}
-
-func (fakeRewriter) RewriteURL(raw string) (string, bool) {
-	if strings.HasPrefix(raw, "https://ipfs.io/ipfs/") {
-		return "https://ipfs.filebase.io" + strings.TrimPrefix(raw, "https://ipfs.io"), true
-	}
-	return "", false
-}
-func (fakeRewriter) Matches(raw string) bool { return strings.HasPrefix(raw, "https://ipfs.io/") }
-func (fakeRewriter) UserAgent() string       { return "feral-player/2.0" }
-
-func TestProbeOne_ProbesTheRewrittenWire(t *testing.T) {
-	f := &scriptedFetcher{answers: []scriptedAnswer{ok(200, "image/png", minimalPNG(1, 1), -1), ok(200, "text/html", []byte("<html><body>x</body></html>"), -1)}}
-	p := newProbe(f)
-	p.Rewriter = fakeRewriter{}
-
-	res := p.ProbeOne(context.Background(), "https://ipfs.io/ipfs/bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/a.png")
-	require.Len(t, f.calls, 1)
-	assert.Equal(t, "https://ipfs.filebase.io/ipfs/bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/a.png", f.calls[0].URL)
-	assert.Empty(t, f.calls[0].UserAgent, "a redirected request keeps the kiosk's agent, as the kiosk interceptor does (unknown here)")
-	assert.Equal(t, f.calls[0].URL, res.WireURL)
-
-	p.ProbeOne(context.Background(), "https://ipfs.io/ipns/some.name/index.html")
-	require.Len(t, f.calls, 2)
-	assert.Equal(t, "https://ipfs.io/ipns/some.name/index.html", f.calls[1].URL)
-	assert.Equal(t, "feral-player/2.0", f.calls[1].UserAgent, "a non-CID path on a hostile host gets the policy agent")
-}
-
-// The probe sends the kiosk's own User-Agent wherever the wall does: on a
-// plain host, and on a CID the policy redirects (the interceptor keeps
-// Chromium's agent there). A policy host keeps the policy agent. A CDN that
-// refuses non-browser clients then answers the probe as it answers the
-// wall (bits.raster.art: 403 to Go's default agent, 200 to the kiosk).
+// The probe sends the kiosk's own User-Agent. A CDN that refuses non-browser
+// clients then answers the probe as it answers the wall (bits.raster.art: 403
+// to Go's default agent, 200 to the kiosk).
 func TestProbeOne_SendsTheKioskAgent(t *testing.T) {
 	const kiosk = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
 	page := []byte("<html><body>x</body></html>")
-	f := &scriptedFetcher{answers: []scriptedAnswer{ok(200, "text/html", page, -1), ok(200, "image/png", minimalPNG(1, 1), -1), ok(200, "text/html", page, -1)}}
+	f := &scriptedFetcher{answers: []scriptedAnswer{ok(200, "text/html", page, -1), ok(200, "text/html", page, -1)}}
 	p := newProbe(f)
-	p.Rewriter = fakeRewriter{}
 	p.KioskUserAgent = func() string { return kiosk }
 
 	p.ProbeOne(context.Background(), "https://bits.raster.art/09d7/abc/original")
-	p.ProbeOne(context.Background(), "https://ipfs.io/ipfs/bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/a.png")
-	p.ProbeOne(context.Background(), "https://ipfs.io/ipns/some.name/index.html")
-	require.Len(t, f.calls, 3)
+	require.Len(t, f.calls, 1)
 	assert.Equal(t, kiosk, f.calls[0].UserAgent, "a plain host: the kiosk's own agent")
-	assert.Equal(t, kiosk, f.calls[1].UserAgent, "a redirected CID keeps the kiosk's agent")
-	assert.Equal(t, "feral-player/2.0", f.calls[2].UserAgent, "a hostile host keeps the policy agent")
 
 	// Unknown (the kiosk not reachable yet): the client's default, as before.
 	p.KioskUserAgent = func() string { return "" }
 	p.ProbeOne(context.Background(), "https://bits.raster.art/09d7/abc/original")
-	require.Len(t, f.calls, 4)
-	assert.Empty(t, f.calls[3].UserAgent)
+	require.Len(t, f.calls, 2)
+	assert.Empty(t, f.calls[1].UserAgent)
 }
 
 func TestRedactForLog(t *testing.T) {
@@ -339,31 +302,6 @@ func TestParseContentRange(t *testing.T) {
 	assert.False(t, ok, "total must exceed end")
 }
 
-// F14 (PR #438 review, round 4): the probe hands its wire policy to the
-// fetcher for every redirect hop; without a policy there is no hook.
-func TestProbeOne_RedirectHookIsTheWirePolicy(t *testing.T) {
-	f := &scriptedFetcher{answers: []scriptedAnswer{ok(200, "image/png", minimalPNG(1, 1), -1)}}
-	p := newProbe(f)
-	p.Rewriter = fakeRewriter{}
-	p.ProbeOne(context.Background(), "https://cdn.example/art")
-	require.Len(t, f.calls, 1)
-	require.NotNil(t, f.calls[0].Redirect)
-	wire, agent := f.calls[0].Redirect("https://ipfs.io/ipfs/bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/a.png")
-	assert.Equal(t, "https://ipfs.filebase.io/ipfs/bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/a.png", wire)
-	assert.Empty(t, agent)
-	wire, agent = f.calls[0].Redirect("https://ipfs.io/ipns/name/x")
-	assert.Equal(t, "https://ipfs.io/ipns/name/x", wire)
-	assert.Equal(t, "feral-player/2.0", agent)
-	wire, agent = f.calls[0].Redirect("https://benign.example/x")
-	assert.Equal(t, "https://benign.example/x", wire)
-	assert.Empty(t, agent)
-
-	f = &scriptedFetcher{answers: []scriptedAnswer{ok(200, "image/png", minimalPNG(1, 1), -1)}}
-	newProbe(f).ProbeOne(context.Background(), "https://cdn.example/art")
-	require.Len(t, f.calls, 1)
-	assert.Nil(t, f.calls[0].Redirect, "no policy, no hook")
-}
-
 // The probe dials a bare CID with a query in its directory form, as the
 // kiosk's synthetic redirect makes the wall load it (PR #438 review): the
 // bare shape 301s to `/<cid>/` without the query, and a verdict on that
@@ -377,8 +315,4 @@ func TestWire_BareCIDWithQueryIsDialedSlashed(t *testing.T) {
 	assert.Equal(t, "https://ipfs.raribleuserdata.com/ipfs/"+cidA+"/?fxhash=abc", got, "the directory form is left alone")
 	got, _ = p.wire("https://ipfs.raribleuserdata.com/ipfs/" + cidA)
 	assert.Equal(t, "https://ipfs.raribleuserdata.com/ipfs/"+cidA, got, "no query, no slash")
-	p.Rewriter = fakeRewriter{}
-	got, agent := p.wire("https://ipfs.io/ipfs/" + cidA + "?fxhash=abc")
-	assert.Equal(t, "", agent)
-	assert.True(t, strings.HasSuffix(got, "/ipfs/"+cidA+"/?fxhash=abc"), "the retired-gateway rewrite is slashed too: %s", got)
 }

@@ -5,9 +5,23 @@ against the CID, and serves it from the offline cache under
 `https://<cid>.ipfs.invalid/…`. Not released.
 
 A gateway link (`https://<host>/ipfs/<cid>…` or `https://<cid>.ipfs.<host>…`)
-is read the same way, by its CID with the host ignored, when
-`ipfs.readGatewayLinks` is on. It is off by default: such a link is then loaded
-from its gateway and the device trusts what it sends.
+is read the same way, by its CID with the host ignored; no gateway host is
+loaded from. Only `ipfs.disabled` turns this off.
+
+## Where blocks come from
+
+A local Kubo node (`feral-ipfs.service`, `users/feralfile/scripts/run-ipfs.sh`)
+is asked first, over a unix socket (`/run/user/1000/feral-ipfs.sock`). It has
+no gateway, listens on nothing, announces nothing, and is capped at 512 MB. The
+directories on the way to a path are fetched one block at a time
+(`block/get`) and walked here; the target's own DAG is then read as a CAR
+(`dag/export`). Every block is hashed here, so the node is not trusted.
+
+When the node fails (down, nothing found within the stall timeout), the
+fallback gateways below are asked in order. They are the only gateways left in
+FF OS and are not needed once the node can find a work: Kubo did not find two
+of 35 works in the exhibition sample, which a gateway still serves. Removing
+them is a config change (`ipfs.gateways`) with no code change.
 
 ## What is checked
 
@@ -57,8 +71,9 @@ Content type: UnixFS records none. File extension, else the first bytes.
 
 ## Config
 
-`controld.json` → `ipfs: {disabled, readGatewayLinks, gateways, stallTimeoutSeconds}`.
-`mediaHealth.ipfsGateways` is a separate list and unchanged.
+`controld.json` → `ipfs: {disabled, gateways, kuboDisabled, kuboSocket, stallTimeoutSeconds}`.
+`mediaHealth.ipfsGateways` is a separate list and unchanged: with the reader on, an
+IPFS source is device-held and no longer reaches it.
 
 ## Measured (2026-12-16, from a Mac, not an FF1)
 

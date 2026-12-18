@@ -12,10 +12,9 @@
 namespace ff {
 // The host owns these jobs. A renderer receives only its media fd or its
 // per-source browser directory, and never sees the shared player cache.
-struct ArtworkRoute {
-  std::string url, user_agent;
-};
-ArtworkRoute artwork_route(const Json& sources, const Json& item, const std::string& url, bool browser = false);
+// The URL a work's request is loaded from: the fallback gateway controld
+// observed serving it (ffObservedGateway), else the request's own URL.
+std::string artwork_route(const Json& item, const std::string& url);
 
 std::string gateway_document_url(const std::string& source);
 std::string display_mode_url(const std::string& url, bool fill);

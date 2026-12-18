@@ -221,19 +221,14 @@ func pngOf(c color.Color, w, h int) []byte {
 
 func newTestRenderer(t *testing.T) *mediaHealthRenderer {
 	t.Helper()
-	return newTestRendererWithPolicy(t, nil)
-}
-
-// The guard resolves every name to a public address, so only a literal
-// reserved address is refused.
-func newTestRendererWithPolicy(t *testing.T, policy mediahealth.Rewriter) *mediaHealthRenderer {
-	t.Helper()
+	// The guard resolves every name to a public address, so only a literal
+	// reserved address is refused.
 	c := &capturer{
 		logger: zaptest.NewLogger(t),
 		json:   wrapper.NewJSON(),
 		guard:  sourceGuard{resolver: staticResolver{ip: "93.184.216.34"}},
 	}
-	return &mediaHealthRenderer{c: c, routing: MediaHealthRouting{Policy: policy}}
+	return &mediaHealthRenderer{c: c, routing: MediaHealthRouting{}}
 }
 
 func TestMediaHealthRenderer_ConversationAndFrame(t *testing.T) {
@@ -340,73 +335,6 @@ func TestNewMediaHealthRenderer_NilForForeignCapturer(t *testing.T) {
 	assert.Implements(t, (*mediahealth.Renderer)(nil), r)
 }
 
-// F22 (PR #443 review, round 2): the kiosk's gateway policy applies to
-// EVERY request of the render — the navigation, redirects, child frames,
-// subresources — through the guard, and the guard judges the rewritten
-// destination.
-func TestMediaHealthRenderer_PolicyAppliesToEveryRequest(t *testing.T) {
-	policy := hopRewriter{retired: "https://retired.example", replacement: "https://replacement.example"}
-	r := newTestRendererWithPolicy(t, policy)
-	s := newRenderSession()
-	s.shot = pngOf(color.White, 8, 8)
-	s.onNavigate = func(s *renderSession) {
-		// A subresource on the retired gateway, a plain request to it, an
-		// unrelated origin, and the same from a child frame's session.
-		s.emit("Fetch.requestPaused", `{"requestId":"r1","request":{"url":"https://retired.example/ipfs/bafy/a.js","headers":{"User-Agent":"Chromium","Accept":"*/*"}}}`)
-		s.emit("Fetch.requestPaused", `{"requestId":"r2","request":{"url":"https://elsewhere.example/b.js","headers":{"User-Agent":"Chromium"}}}`)
-		s.emit("Target.attachedToTarget", `{"sessionId":"child-1","targetInfo":{"targetId":"t1","type":"iframe"}}`)
-		// A real child target stays paused (waitForDebuggerOnStart) until
-		// the capturer's setup armed it; here that setup runs on its own
-		// goroutine, so wait for the arming before the child's first request.
-		s.armedChild(t, "child-1").emit("Fetch.requestPaused", `{"requestId":"r3","request":{"url":"https://retired.example/ipfs/bafy/frame.html","headers":{"User-Agent":"Chromium"}}}`)
-	}
-	_, err := r.renderOnSession(context.Background(), s, "https://art.example/p", time.Millisecond)
-	require.NoError(t, err)
-
-	cont := s.waitCalls(t, "Fetch.continueRequest", 2)
-	byID := map[string]map[string]interface{}{}
-	for _, c := range cont {
-		byID[c["requestId"].(string)] = c
-	}
-	assert.Equal(t, "https://replacement.example/ipfs/bafy/a.js", byID["r1"]["url"], "a retired-gateway request is redirected, as the kiosk does")
-	assert.Nil(t, byID["r1"]["headers"])
-	assert.Nil(t, byID["r2"]["url"], "an unmatched request continues as is")
-	assert.Nil(t, byID["r2"]["headers"])
-	child := s.child("child-1")
-	require.NotNil(t, child)
-	childCont := child.waitCalls(t, "Fetch.continueRequest", 1)
-	assert.Equal(t, "https://replacement.example/ipfs/bafy/frame.html", childCont[0]["url"], "the policy rides on the guard the capturer arms on child targets too")
-	assert.Empty(t, s.callsOf("Fetch.failRequest"))
-
-	// A matched host without a content-addressed path gets the policy
-	// agent; a rewrite that lands on a reserved address is refused by
-	// the guard — the rewritten destination is what it judges.
-	r = newTestRendererWithPolicy(t, agentOnlyRewriter{prefix: "https://hostile.example"})
-	s = newRenderSession()
-	s.shot = pngOf(color.White, 8, 8)
-	s.onNavigate = func(s *renderSession) {
-		s.emit("Fetch.requestPaused", `{"requestId":"ua","request":{"url":"https://hostile.example/ipns/name","headers":{"Accept":"*/*","user-agent":"Chromium"}}}`)
-	}
-	_, err = r.renderOnSession(context.Background(), s, "https://art.example/p", time.Millisecond)
-	require.NoError(t, err)
-	cont = s.waitCalls(t, "Fetch.continueRequest", 1)
-	assert.Nil(t, cont[0]["url"])
-	assert.Equal(t, []map[string]string{{"name": "Accept", "value": "*/*"}, {"name": "user-agent", "value": "feral-player/2.0"}}, cont[0]["headers"])
-
-	toReserved := hopRewriter{retired: "https://retired.example", replacement: "http://169.254.169.254"}
-	r = newTestRendererWithPolicy(t, toReserved)
-	s = newRenderSession()
-	s.shot = pngOf(color.White, 8, 8)
-	s.onNavigate = func(s *renderSession) {
-		s.emit("Fetch.requestPaused", `{"requestId":"bad","request":{"url":"https://retired.example/ipfs/bafy/x","headers":{}}}`)
-	}
-	_, err = r.renderOnSession(context.Background(), s, "https://art.example/p", time.Millisecond)
-	require.NoError(t, err)
-	failed := s.waitCalls(t, "Fetch.failRequest", 1)
-	assert.Equal(t, "bad", failed[0]["requestId"], "the guard judges the rewritten destination")
-	assert.Empty(t, s.callsOf("Fetch.continueRequest"))
-}
-
 // F29 (PR #443 review): L1 routes like the kiosk. The store's recorded
 // fallback wins over the static policy, for the navigation and for a work's
 // own files by Referer; a bare CID with a query is navigated in its
@@ -432,7 +360,6 @@ func TestMediaHealthRenderer_RoutesLikeTheKiosk(t *testing.T) {
 	}
 	r := newTestRenderer(t)
 	r.routing = MediaHealthRouting{
-		Policy:       hopRewriter{retired: "https://ipfs.pixura.io", replacement: "https://replacement.example"},
 		Override:     override,
 		SlashBareCID: true,
 	}
@@ -492,14 +419,6 @@ func TestMediaHealthRenderer_RoutesLikeTheKiosk(t *testing.T) {
 	}
 	assert.Empty(t, s.callsOf("Fetch.fulfillRequest"), "no redirect without the kiosk rule")
 }
-
-// agentOnlyRewriter matches a host without rewriting any URL: the policy's
-// User-Agent branch.
-type agentOnlyRewriter struct{ prefix string }
-
-func (agentOnlyRewriter) RewriteURL(string) (string, bool) { return "", false }
-func (r agentOnlyRewriter) Matches(raw string) bool        { return strings.HasPrefix(raw, r.prefix) }
-func (agentOnlyRewriter) UserAgent() string                { return "feral-player/2.0" }
 
 // F24 (round 3): a child target the guard could not contain (a worker has
 // no Fetch domain) is left paused by the capturer; the page then paints
